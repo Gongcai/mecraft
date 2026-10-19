@@ -44,7 +44,7 @@ layout(std140, binding = 10) uniform SceneCompositeParams {
 #define uWeatherWetness pAtmosphereComposite.z
 #define uCloudCompositeStrength pAtmosphereComposite.w
 #define uReflectionCompositeStrength pReflectionWater.x
-#define uWaterAbsorption pReflectionWater.yzw
+#define uUnderwaterFogDensity pReflectionWater.y
 #define uBlindness pStatus.x
 #define uDarknessFactor pStatus.y
 #define uPreExposure max(pStatus.z, 1e-6)
@@ -71,21 +71,22 @@ float luminance(vec3 color) {
 }
 
 void applyUnderwaterFog(inout vec3 color, float fogDistance, LightingEnvironment env) {
-    // DerivativeMain/lib/Water/WaterFog.glsl UnderwaterFog(), adapted for
-    // Mecraft's fullscreen scene composite where the camera is already underwater.
+    // Applies a bounded, color-preserving underwater haze to the fullscreen scene.
     const float waterSkylight = 0.75;
-    float fogDensity = (0.1 + 0.05 * uSkyWetness * waterSkylight) * max(fogDistance, 0.0);
+    const float maxFogAmount = 0.25;
+    float fogDensity = uUnderwaterFogDensity * (1.0 + 0.5 * uSkyWetness * waterSkylight) *
+                       max(fogDistance, 0.0);
+    float fogAmount = clamp(1.0 - exp(-max(fogDensity, 0.0)), 0.0, maxFogAmount);
 
     vec3 skyFogBase = mix(env.skyHorizonAvg, env.skyZenith, 0.3);
     vec3 fogColor = mix(skyFogBase * 0.4,
                         vec3(luminance(skyFogBase) * 0.1),
                         0.8 * uSkyWetness * waterSkylight) * (1.0 / 3.14159265359);
 
-    vec3 absorption = uWaterAbsorption * 8.0 + 0.03;
-    vec3 transmittance = exp(-absorption * max(fogDensity, 2.0) + 0.4);
-
-    color *= transmittance;
-    color += fogColor * clamp(waterSkylight + 0.2, 0.0, 1.0) * (1.0 - transmittance);
+    float fogLuminance = max(luminance(fogColor), 1e-5);
+    float sceneLuminance = max(luminance(max(color, vec3(0.0))), 0.0);
+    vec3 colorPreservingFog = fogColor * (sceneLuminance / fogLuminance);
+    color = mix(color, colorPreservingFog, fogAmount);
 }
 
 void main() {

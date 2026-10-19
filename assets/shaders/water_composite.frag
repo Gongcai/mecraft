@@ -376,21 +376,22 @@ void WaterFog(inout vec3 color, float waterSkylight, float LdotV, float waterDep
     color += fogColor * waterSkylight * (1.0 - transmittance);
 }
 
-// DerivativeMain UnderwaterFog (lib/Water/WaterFog.glsl line 19-32, exact port)
+// Applies the same bounded, color-preserving underwater haze used by the fullscreen scene composite.
 void UnderwaterFog(inout vec3 color, float waterDepth, LightingEnvironment env) {
     float skylight = cube(clamp(vSunlight, 0.0, 1.0));
     float fogDensity = uUnderwaterFogDensity * (1.0 + 0.5 * uSkyWetness * skylight) * waterDepth;
+    const float maxFogAmount = 0.25;
+    float fogAmount = clamp(1.0 - exp(-max(fogDensity, 0.0)), 0.0, maxFogAmount);
 
     vec3 skyFogBase = mix(env.skyHorizonAvg, env.skyZenith, 0.3);
     vec3 fogColor = mix(skyFogBase * 0.4,
                         vec3(luminance(skyFogBase) * 0.1),
                         0.8 * uSkyWetness * skylight) * rPI;
 
-    vec3 absorption = uWaterAbsorption * 8.0 + 0.03;
-    vec3 transmittance = exp(-absorption * max(fogDensity, 2.0) + 0.4);
-
-    color *= transmittance;
-    color += fogColor * clamp(skylight + 0.2, 0.0, 1.0) * (1.0 - transmittance);
+    float fogLuminance = max(luminance(fogColor), 1e-5);
+    float sceneLuminance = max(luminance(max(color, vec3(0.0))), 0.0);
+    vec3 colorPreservingFog = fogColor * (sceneLuminance / fogLuminance);
+    color = mix(color, colorPreservingFog, fogAmount);
 }
 
 // DerivativeMain water fallback reflection samples the sky capture (colortex5),
