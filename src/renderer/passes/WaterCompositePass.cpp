@@ -133,6 +133,7 @@ bool WaterCompositePass::recordGraphPass(const FrameContext& ctx, const RenderSe
     waterFrame.waterScatterStrength = settings.transparent.waterScatterStrength;
     waterFrame.waterScatterAnisotropy = settings.transparent.waterScatterAnisotropy;
     waterFrame.underwaterFogDensity = settings.transparent.underwaterFogDensity;
+    waterFrame.volumetricMaxDistance = ctx.volumetric.maxDistance;
     waterFrame.frameIndex = ctx.frameIndex;
     waterFrame.skyCaptureEnabled = deferredFrameActive;
     waterFrame.compositeInputsEnabled = compositeInputsEnabled;

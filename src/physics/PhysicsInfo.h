@@ -65,11 +65,10 @@ struct PhysicsTuning {
     float flyingDrag = 4.0f;
     float terminalVelocity = 30.0f;
 
-    float waterGravityScale = 0.25f;
+    float waterBuoyancyScale = 1.0f; // Buoyant acceleration relative to gravity at full submersion.
     float waterDrag = 6.0f;
     float swimSpeed = 3.2f;
-    float swimUpAccel = 10.0f;
-    float waterLedgeStepHeight = 1.1f;
+    float swimVerticalAccel = 24.0f;
     float waterFlowPush = 18.0f;
 };
 

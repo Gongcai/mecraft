@@ -94,9 +94,10 @@ struct alignas(16) TerrainWaterParams {
     glm::ivec4 controlFlags1 = glm::ivec4(0);
     glm::ivec4 controlFlags2 = glm::ivec4(0);
     glm::vec4 preExposure = glm::vec4(1.0f, 0.0f, 0.0f, 0.0f);
+    glm::vec4 volumetricParams = glm::vec4(260.0f, 0.0f, 0.0f, 0.0f);
 };
 
-static_assert(sizeof(TerrainWaterParams) == 432u, "Terrain water parameters must match the std140 shader block");
+static_assert(sizeof(TerrainWaterParams) == 448u, "Terrain water parameters must match the std140 shader block");
 
 struct alignas(16) TerrainForwardParams {
     glm::mat4 view = glm::mat4(1.0f);
@@ -342,6 +343,7 @@ bool TerrainRhiPipelineSet::prepareWater(RhiCommandList& commandList, GameResour
                    frame.freezeBias ? 1 : 0, frame.rainSurfaceRipplesEnabled ? 1 : 0);
     params.controlFlags2 = glm::ivec4(frame.eyeInWater ? 1 : 0, 0, 0, 0);
     params.preExposure = glm::vec4(frame.preExposure, 0.0f, 0.0f, 0.0f);
+    params.volumetricParams = glm::vec4(frame.volumetricMaxDistance, 0.0f, 0.0f, 0.0f);
     commandList.bufferBarrier({m_waterParamsBuffer, RhiResourceState::UniformBuffer, RhiResourceState::TransferDst});
     commandList.updateBuffer(m_waterParamsBuffer, 0u, &params, sizeof(params));
     commandList.bufferBarrier({m_waterParamsBuffer, RhiResourceState::TransferDst, RhiResourceState::UniformBuffer});

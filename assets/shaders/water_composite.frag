@@ -80,6 +80,7 @@ uniform float uWaterStillFirstLayer;
 uniform float uWaterStillLayerCount;
 uniform float uWaterFlowFirstLayer;
 uniform float uWaterFlowLayerCount;
+uniform float uVolumetricMaxDistance;
 #define uWaterViewProj viewProj
 #define uPreExposure 1.0
 #endif
@@ -89,6 +90,7 @@ layout(location = 1) out float FragReactiveMask;
 layout(location = 2) out float FragTransparencyMask;
 
 #include "lighting_environment.glsl"
+#include "underwater_fog.glsl"
 #ifdef RHI_TERRAIN_WATER_MDI
 #define MECRAFT_ATMOSPHERE_EXTERNAL_UNIFORMS
 #endif
@@ -159,6 +161,22 @@ vec4 sampleDepthAwareVolumetric(vec2 uv) {
     }
 
     return sum / max(weightSum, 0.0001);
+}
+
+// Reprojects volumetric scattering from the opaque endpoint to the current
+// water surface. The volumetric buffer is marched against opaque depth, while
+// a water fragment needs only the camera-to-surface segment.
+vec4 sampleWaterSurfaceVolumetric(vec2 uv, float waterDepth) {
+    vec4 opaqueVolumetric = sampleDepthAwareVolumetric(uv);
+    float opaqueDepth = texture(uOpaqueDepthTex, uv).r;
+    float opaqueDistance = min(linearDepthFromDepth(opaqueDepth), max(uVolumetricMaxDistance, 1.0));
+    float surfaceDistance = linearDepthFromDepth(waterDepth);
+    float segmentRatio = clamp(surfaceDistance / max(opaqueDistance, 1e-3), 0.0, 1.0);
+
+    float opaqueTransmittance = clamp(opaqueVolumetric.a, 0.0, 1.0);
+    float surfaceTransmittance = exp(log(max(opaqueTransmittance, 1e-4)) * segmentRatio);
+    float scatterRatio = (1.0 - surfaceTransmittance) / max(1.0 - opaqueTransmittance, 1e-4);
+    return vec4(opaqueVolumetric.rgb * scatterRatio, surfaceTransmittance);
 }
 
 vec2 projectWorldScreenUv(vec3 worldPos, out float projectedDepth) {
@@ -376,24 +394,6 @@ void WaterFog(inout vec3 color, float waterSkylight, float LdotV, float waterDep
     color += fogColor * waterSkylight * (1.0 - transmittance);
 }
 
-// Applies the same bounded, color-preserving underwater haze used by the fullscreen scene composite.
-void UnderwaterFog(inout vec3 color, float waterDepth, LightingEnvironment env) {
-    float skylight = cube(clamp(vSunlight, 0.0, 1.0));
-    float fogDensity = uUnderwaterFogDensity * (1.0 + 0.5 * uSkyWetness * skylight) * waterDepth;
-    const float maxFogAmount = 0.25;
-    float fogAmount = clamp(1.0 - exp(-max(fogDensity, 0.0)), 0.0, maxFogAmount);
-
-    vec3 skyFogBase = mix(env.skyHorizonAvg, env.skyZenith, 0.3);
-    vec3 fogColor = mix(skyFogBase * 0.4,
-                        vec3(luminance(skyFogBase) * 0.1),
-                        0.8 * uSkyWetness * skylight) * rPI;
-
-    float fogLuminance = max(luminance(fogColor), 1e-5);
-    float sceneLuminance = max(luminance(max(color, vec3(0.0))), 0.0);
-    vec3 colorPreservingFog = fogColor * (sceneLuminance / fogLuminance);
-    color = mix(color, colorPreservingFog, fogAmount);
-}
-
 // DerivativeMain water fallback reflection samples the sky capture (colortex5),
 // rather than re-querying the atmosphere LUT from a fragment/camera altitude.
 vec3 sampleSkyReflection(vec3 dir, vec3 normal, float skylight, LightingEnvironment env) {
@@ -518,7 +518,7 @@ void main() {
         fogDist = clamp(distance(waterSurfacePos, opaquePos), 0.0, 512.0);
     }
     if (uIsEyeInWater == 1) {
-        UnderwaterFog(sceneColor, length(uCameraPos - vWorldPos), env);
+        applyUnderwaterFog(sceneColor, length(uCameraPos - vWorldPos), uUnderwaterFogDensity, env);
     } else {
         WaterFog(sceneColor, waterSkylight, LdotV, fogDist, env);
     }
@@ -562,12 +562,10 @@ void main() {
     // = sceneColor * (1-fresnel) + reflection * fresnel
     vec3 color = sceneColor * (1.0 - fresnel) + reflection * fresnel;
 
-    // Mecraft adaptation: post-TAA fallback path consumes the already computed
-    // volumetric result. In the DerivativeMain-parity path, water runs before
-    // VFog and uVolumetricFogActive is disabled so fog is applied once later.
+    // Apply ray-marched air fog only over the camera-to-water-surface segment.
     float fogTransmittance = 1.0;
     if (uVolumetricFogActive != 0) {
-        vec4 volumetric = sampleDepthAwareVolumetric(textureUv);
+        vec4 volumetric = sampleWaterSurfaceVolumetric(textureUv, gl_FragCoord.z);
         fogTransmittance = clamp(volumetric.a, 0.0, 1.0);
         color = color * fogTransmittance + volumetric.rgb / max(uPreExposure, 1e-6);
     }

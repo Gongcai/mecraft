@@ -54,6 +54,7 @@ layout(std140, binding = 10) uniform SceneCompositeParams {
 
 #include "lighting_environment.glsl"
 #include "fogs.glsl"
+#include "underwater_fog.glsl"
 #include "procedural_celestials.glsl"
 
 vec3 tonemapDebugSafe(vec3 color) {
@@ -68,25 +69,6 @@ vec3 reconstructWorldPosition(vec2 clipUv, float depth) {
 
 float luminance(vec3 color) {
     return dot(color, vec3(0.2126, 0.7152, 0.0722));
-}
-
-void applyUnderwaterFog(inout vec3 color, float fogDistance, LightingEnvironment env) {
-    // Applies a bounded, color-preserving underwater haze to the fullscreen scene.
-    const float waterSkylight = 0.75;
-    const float maxFogAmount = 0.25;
-    float fogDensity = uUnderwaterFogDensity * (1.0 + 0.5 * uSkyWetness * waterSkylight) *
-                       max(fogDistance, 0.0);
-    float fogAmount = clamp(1.0 - exp(-max(fogDensity, 0.0)), 0.0, maxFogAmount);
-
-    vec3 skyFogBase = mix(env.skyHorizonAvg, env.skyZenith, 0.3);
-    vec3 fogColor = mix(skyFogBase * 0.4,
-                        vec3(luminance(skyFogBase) * 0.1),
-                        0.8 * uSkyWetness * waterSkylight) * (1.0 / 3.14159265359);
-
-    float fogLuminance = max(luminance(fogColor), 1e-5);
-    float sceneLuminance = max(luminance(max(color, vec3(0.0))), 0.0);
-    vec3 colorPreservingFog = fogColor * (sceneLuminance / fogLuminance);
-    color = mix(color, colorPreservingFog, fogAmount);
 }
 
 void main() {
@@ -204,7 +186,7 @@ void main() {
             vClipUv, depth < 0.9999 ? depth : 0.9999);
         float fogDistance = length(fogWorldPos - uCameraPos);
         if (uIsEyeInWater == 1) {
-            applyUnderwaterFog(color, fogDistance, env);
+            applyUnderwaterFog(color, fogDistance, uUnderwaterFogDensity, env);
         }
         CommonFog(color, fogDistance, uIsEyeInWater,
                   uBlindness, uDarknessFactor, uWeatherWetness,

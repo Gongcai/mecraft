@@ -2593,9 +2593,9 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
         graphTail = sceneCompositeCopies.handle();
 
         if (settings.debug.reflectionDebugMode <= 0) {
-            // Produce this frame's volumetric field before pre-temporal water
-            // samples halfRes. The scene composite remains after transparent
-            // rendering so its established coverage order does not change.
+            // Produce this frame's volumetric field before transparent layers.
+            // Jittered water is composited after the opaque volumetric result;
+            // the non-jittered path keeps its post-temporal water ordering.
             VolumetricPass::GraphResources volumetricResources;
             volumetricResources.depth = depth;
             volumetricResources.skyCapture = skyCapture;
@@ -2619,7 +2619,38 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
             }
             volumetricGraphPrepared = m_volumetricPass->graphFramePrepared();
 
-            if (!externalGeometry && usesTemporalProjectionJitter(settings.upscale.type, settings.taa.enabled)) {
+            // Composite volumetric scattering over opaque geometry before the
+            // jittered water pass. Water applies the same field only up to its
+            // own surface, preserving opaque water coverage.
+            const bool compositeBeforeTemporalWater =
+                !externalGeometry && usesTemporalProjectionJitter(settings.upscale.type, settings.taa.enabled);
+            if (compositeBeforeTemporalWater) {
+                graphTail = m_volumetricPass->addGraphCompositePass(m_renderGraph, ctx, settings, targets,
+                                                                    hasPreviousFrame, volumetricResources, graphTail);
+                if (!graphTail.isValid()) {
+                    return failGraphSetup(__LINE__);
+                }
+
+                RenderGraphPassBuilder volumetricSceneCopy = m_renderGraph.addPass(
+                    {"Deferred.VolumetricSceneCopy", RgPassType::Copy, RhiQueueType::Graphics,
+                     /*threadSafeRecord=*/true});
+                volumetricSceneCopy.dependsOn(graphTail)
+                    .readTexture(sceneResolved, RhiResourceState::TransferSrc)
+                    .writeTexture(sceneComposite, RhiResourceState::TransferDst)
+                    .writeTexture(transparentComposite, RhiResourceState::TransferDst)
+                    .setExecute([&](RgPassContext& pass) {
+                        RhiTextureBlit blit;
+                        blit.src = targets.sceneResolvedTextureHandle();
+                        blit.dst = targets.sceneCompositeTextureHandle();
+                        pass.commandList().blitTexture(blit);
+                        blit.dst = targets.transparentCompositeTextureHandle();
+                        pass.commandList().blitTexture(blit);
+                        return true;
+                    });
+                graphTail = volumetricSceneCopy.handle();
+            }
+
+            if (compositeBeforeTemporalWater) {
                 RenderGraphPassBuilder water =
                     m_renderGraph.addPass({"Deferred.WaterPreTemporal", RgPassType::Graphics, RhiQueueType::Graphics});
                 water.dependsOn(graphTail)
@@ -2639,7 +2670,10 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
                         const bool hasWater = m_transparentPassPlan.hasWater();
                         const bool succeeded = m_waterCompositePass->recordGraphPass(
                             ctx, settings, targets, m_deferredFrameActive, true, settings.transparent.compositeEnabled,
-                            settings.transparent.waterEffectsEnabled, settings.weather.surfaceRipplesEnabled, false,
+                            settings.transparent.waterEffectsEnabled, settings.weather.surfaceRipplesEnabled,
+                            (settings.volumetric.lightEnabled ||
+                             (settings.volumetric.fogEnabled && settings.volumetric.fogStrength > 0.001f)) &&
+                                m_volumetricPass && m_volumetricPass->hasShaders(),
                             pass.commandList(), *m_shared->worldRenderBuffer, m_transparentBatch,
                             m_transparentPassPlan);
                         if (succeeded && hasWater && settings.transparent.waterEffectsEnabled) {
@@ -2801,10 +2835,12 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
                 graphTail = transparentVelocity.handle();
             }
 
-            graphTail = m_volumetricPass->addGraphCompositePass(m_renderGraph, ctx, settings, targets, hasPreviousFrame,
-                                                                volumetricResources, graphTail);
-            if (!graphTail.isValid()) {
-                return failGraphSetup(__LINE__);
+            if (!compositeBeforeTemporalWater) {
+                graphTail = m_volumetricPass->addGraphCompositePass(m_renderGraph, ctx, settings, targets,
+                                                                    hasPreviousFrame, volumetricResources, graphTail);
+                if (!graphTail.isValid()) {
+                    return failGraphSetup(__LINE__);
+                }
             }
         }
     }

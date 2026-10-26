@@ -56,6 +56,7 @@ struct TerrainWaterFrameData {
     float waterScatterStrength = 28.0f;
     float waterScatterAnisotropy = 0.65f;
     float underwaterFogDensity = 0.1f;
+    float volumetricMaxDistance = 260.0f;
     uint64_t frameIndex = 0u;
     bool skyCaptureEnabled = false;
     bool compositeInputsEnabled = false;

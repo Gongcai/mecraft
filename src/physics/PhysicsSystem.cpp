@@ -329,10 +329,15 @@ SurfacePhysics querySurfacePhysics(const PhysicsBody& body, const IWorldView& wo
     return surface;
 }
 
-bool tryStepUp(PhysicsBody& body, const IWorldView& world, const MoveIntent& intent, const float maxStepHeight) {
-    const bool canGroundStep = body.isGrounded && !body.isInWater;
-    const bool canWaterLedgeStep = body.isInWater && intent.wantsJump;
-    if (intent.isFlying || (!canGroundStep && !canWaterLedgeStep) || maxStepHeight <= 0.0f) {
+/**
+ * Steps a grounded body onto an intersecting obstacle when a clear, supported lift is available.
+ * @param body Body position and grounded state to update after a successful step.
+ * @param world Collision source used to calculate and validate the lift.
+ * @param maxStepHeight Maximum allowed vertical lift in world units.
+ * @return True when the body is lifted clear of the obstacle and has support at the new position.
+ */
+bool tryStepUp(PhysicsBody& body, const IWorldView& world, const float maxStepHeight) {
+    if (body.isInWater || !body.isGrounded || maxStepHeight <= 0.0f) {
         return false;
     }
 
@@ -434,8 +439,17 @@ void applyHorizontalControl(PhysicsBody& body, const MoveIntent& intent, const P
     body.velocity.z *= scale;
 }
 
+/**
+ * Integrates flight control or gravity, volume-based buoyancy, and jump-driven vertical thrust.
+ * @param body Body velocity to update.
+ * @param intent Current flight and jump controls.
+ * @param tuning Physics constants controlling gravity, buoyancy, and movement.
+ * @param wasGrounded Grounded state at the beginning of the simulation step.
+ * @param waterFillRatio Fraction of the body volume displaced by water, in [0, 1].
+ * @param dt Simulation step duration in seconds.
+ */
 void applyVerticalForces(PhysicsBody& body, const MoveIntent& intent, const PhysicsTuning& tuning,
-                         const bool wasGrounded, const float dt) {
+                         const bool wasGrounded, const float waterFillRatio, const float dt) {
     if (intent.isFlying) {
         float verticalSpeed = tuning.moveSpeed;
         if (intent.wantsSprint) {
@@ -453,11 +467,13 @@ void applyVerticalForces(PhysicsBody& body, const MoveIntent& intent, const Phys
         return;
     }
 
-    const float gravityScale = body.isInWater ? tuning.waterGravityScale : 1.0f;
-    body.velocity.y -= tuning.gravity * gravityScale * dt;
+    // Buoyancy follows displaced water volume and balances gravity at partial submersion.
+    const float netGravityScale = 1.0f - waterFillRatio * tuning.waterBuoyancyScale;
+    body.velocity.y -= tuning.gravity * netGravityScale * dt;
 
-    if (body.isInWater && intent.wantsJump) {
-        body.velocity.y += tuning.swimUpAccel * dt;
+    if (waterFillRatio > 0.0f && (intent.wantsJump || intent.wantsCrouch)) {
+        const float swimDirection = intent.wantsJump ? 1.0f : -1.0f;
+        body.velocity.y += swimDirection * tuning.swimVerticalAccel * dt;
     } else if (wasGrounded && intent.wantsJump) {
         // Hold-to-bounce: keep jumping as soon as we are grounded again.
         body.velocity.y = tuning.jumpSpeed;
@@ -534,12 +550,8 @@ void moveAndCollideAxis(PhysicsBody& body, const IWorldView& world, const MoveIn
             continue;
         }
 
-        if (axis != 1 && body.isGrounded && !body.isInWater && tryStepUp(body, world, intent, tuning.stepHeight)) {
-            continue;
-        }
-
-        const bool canWaterLedgeStep = body.isInWater && intent.wantsJump;
-        if (axis != 1 && canWaterLedgeStep && tryStepUp(body, world, intent, tuning.waterLedgeStepHeight)) {
+        if (axis != 1 && !intent.isFlying && body.isGrounded && !body.isInWater &&
+            tryStepUp(body, world, tuning.stepHeight)) {
             continue;
         }
 
@@ -594,7 +606,7 @@ void PhysicsSystem::updateBody(PhysicsBody& body, const MoveIntent& intent, cons
     const SurfacePhysics surface = querySurfacePhysics(body, *m_worldView, wasGrounded);
 
     applyHorizontalControl(body, intent, tuningOverride, surface, wasGrounded, dt);
-    applyVerticalForces(body, intent, tuningOverride, wasGrounded, dt);
+    applyVerticalForces(body, intent, tuningOverride, wasGrounded, waterFillRatio, dt);
     applyDrag(body, intent, tuningOverride, surface, wasGrounded, dt);
     applyFluidFlow(body, *m_worldView, intent, tuningOverride, waterFillRatio, dt, m_concreteWorld);
 

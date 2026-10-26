@@ -67,7 +67,9 @@ public:
                                                          bool hasPreviousFrame, const GraphResources& resources,
                                                          RgPassHandle dependency);
 
-    /// Adds the final scene composite after transparent geometry has completed.
+    /// Adds the volumetric scene composite at the supplied graph dependency.
+    /// Jittered water uses this before water rendering so water blends over the
+    /// fogged opaque scene; non-jittered water keeps its post-temporal ordering.
     /// @param graph Render graph receiving the composite pass.
     /// @param ctx Current frame inputs used by the composite shader.
     /// @param settings Current render settings.

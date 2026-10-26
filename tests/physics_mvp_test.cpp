@@ -63,8 +63,6 @@ int main() {
 
     const int surfaceY = world.getSurfaceY(0, 0);
 
-    PhysicsTuning tuning;
-
     // Case 1: free-fall should land on the flat ground.
     PhysicsBody falling;
     falling.position = glm::vec3(0.5f, static_cast<float>(surfaceY) + 6.0f, 0.5f);
@@ -458,7 +456,48 @@ int main() {
         return fail("water flow should push bodies in the direction of the fluid vector");
     }
 
-    // Case 10: swimming against a one-block shore while jumping should climb out of water.
+    // Case 10: a passive body should enter the water and settle at neutral buoyancy.
+    const int poolFloorY = surfaceY + 18;
+    for (int x = 6; x <= 12; ++x) {
+        for (int y = poolFloorY + 1; y <= poolFloorY + 10; ++y) {
+            for (int z = 3; z <= 9; ++z) {
+                world.setBlock(x, y, z, RUNTIME_ID_NULL);
+                world.setFluidState(x, y, z, NULL_BLOCK_STATE);
+            }
+        }
+    }
+    for (int x = 6; x <= 12; ++x) {
+        for (int z = 3; z <= 9; ++z) {
+            world.setBlock(x, poolFloorY, z, BlockRegistry::requireIdByName("minecraft:stone"));
+            for (int y = poolFloorY + 1; y <= poolFloorY + 8; ++y) {
+                world.setFluidState(x, y, z, FluidState::makeWater(0, false));
+            }
+        }
+    }
+
+    PhysicsBody submergedBody;
+    const float poolSurfaceY = static_cast<float>(poolFloorY + 9);
+    submergedBody.position = glm::vec3(9.5f, poolSurfaceY + 2.0f, 6.5f);
+    for (int i = 0; i < 1200; ++i) {
+        phys.updateBody(submergedBody, idleIntent, kDt);
+    }
+
+    if (!submergedBody.isInWater || !submergedBody.isFullySubmerged || submergedBody.isEyesInWater ||
+        submergedBody.isGrounded || std::abs(submergedBody.velocity.y) > 0.03f) {
+        return fail("neutral buoyancy should let an idle body enter and settle underwater");
+    }
+
+    const float surfaceRestY = submergedBody.position.y;
+    MoveIntent diveIntent{};
+    diveIntent.wantsCrouch = true;
+    for (int i = 0; i < 60; ++i) {
+        phys.updateBody(submergedBody, diveIntent, kDt);
+    }
+    if (submergedBody.position.y >= surfaceRestY - 0.5f || !submergedBody.isEyesInWater) {
+        return fail("crouching in water should drive the body below the surface");
+    }
+
+    // Case 11: swimming against a one-block shore while jumping should climb out through vertical motion.
     const int shoreY = surfaceY + 18;
     for (int x = -4; x <= 24; ++x) {
         for (int y = surfaceY + 1; y <= shoreY + 4; ++y) {
@@ -511,7 +550,7 @@ int main() {
         return fail("swimmer should settle on the shore after climbing out of water");
     }
 
-    // Case 11: low-friction ice should preserve horizontal velocity after input is released.
+    // Case 12: low-friction ice should preserve horizontal velocity after input is released.
     const int iceLaneY = surfaceY + 21;
     for (int x = -2; x <= 80; ++x) {
         for (int y = surfaceY + 1; y <= iceLaneY + 3; ++y) {
