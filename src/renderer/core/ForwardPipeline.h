@@ -44,7 +44,7 @@ private:
     [[nodiscard]] bool recordScenePass(const FrameContext& ctx, const RenderSettings& settings,
                                        const renderer::contracts::GameplayRenderSnapshot* gameplaySnapshot,
                                        RhiCommandList& commandList);
-    bool prepareTerrain(const FrameContext& ctx, RhiCommandList& commandList);
+    bool prepareTerrain(const FrameContext& ctx, const RenderSettings& settings, RhiCommandList& commandList);
     void renderSky(const FrameContext& ctx, RhiCommandList& commandList);
     void renderTerrain(RhiCommandList& commandList);
     void renderEntitiesAndParticles(const FrameContext& ctx, const RenderSettings& settings,
@@ -53,7 +53,7 @@ private:
     void renderTransparent(RhiCommandList& commandList);
     FrameOutput buildFrameOutput(const FrameContext& ctx);
 
-    static TerrainFrameData buildTerrainFrameData(const FrameContext& ctx);
+    static TerrainFrameData buildTerrainFrameData(const FrameContext& ctx, const RenderSettings& settings);
 
     // Shared resources (non-owning, set during init)
     TerrainRenderer* m_terrainRenderer = nullptr;

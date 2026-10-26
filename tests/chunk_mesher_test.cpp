@@ -26,6 +26,17 @@ BlockStateId stateForBlockName(const char* name) {
     return stateForBlockId(BlockRegistry::requireIdByName(name));
 }
 
+/// Converts a halo coordinate in [-1, SIZE] to its packed array index.
+/// @param x Halo-local X coordinate.
+/// @param y Halo-local Y coordinate.
+/// @param z Halo-local Z coordinate.
+/// @return The linear index for the 18-cubed halo storage.
+std::size_t haloIndex(const int x, const int y, const int z) {
+    constexpr int haloSize = SubChunk::SIZE + 2;
+    return static_cast<std::size_t>(x + 1) + static_cast<std::size_t>(z + 1) * haloSize +
+           static_cast<std::size_t>(y + 1) * haloSize * haloSize;
+}
+
 void expandBounds(ChunkMeshData& merged, const glm::vec3& candidateMin, const glm::vec3& candidateMax) {
     if (!merged.hasBounds) {
         merged.hasBounds = true;
@@ -810,6 +821,39 @@ int main() {
                         [](const BlockVertex* vertex) { return vertex != nullptr && vertex->sunlight < 250; });
         if (hasDarkCorner) {
             return fail("water top faces at chunk corners should not average missing halo light as darkness");
+        }
+    }
+
+    {
+        Chunk chunk(0, 0);
+        Chunk diagonal(1, 1);
+        diagonal.setSunlight(0, 33, 0, 6);
+
+        const SubChunkMeshingSnapshotPtr snapshot = ChunkMesher::captureSubChunkSnapshot(
+            chunk, 2, nullptr, nullptr, nullptr, nullptr, nullptr, &diagonal, nullptr, nullptr, nullptr);
+        if (!snapshot) {
+            return fail("corner-light snapshot should be captured");
+        }
+
+        if (snapshot->haloLightMap[haloIndex(16, 1, 16)] != 0x60) {
+            return fail("diagonal halo light should come from the matching diagonal chunk voxel");
+        }
+    }
+
+    {
+        Chunk chunk(0, 0);
+        Chunk east(1, 0);
+        Chunk diagonal(1, 1);
+        chunk.neighbors[0] = &east;
+        east.neighbors[2] = &diagonal;
+        if (diagonal.getOrCreateSubChunk(2) == nullptr) {
+            return fail("diagonal sub-chunk should be created for dirty-state regression case");
+        }
+        diagonal.markMeshClean();
+
+        chunk.setBlock(Chunk::SIZE_X - 1, 32, Chunk::SIZE_Z - 1, stateForBlockName("minecraft:stone"));
+        if (!diagonal.isSubChunkDirty(2)) {
+            return fail("corner block edits should invalidate the corresponding diagonal chunk mesh");
         }
     }
 

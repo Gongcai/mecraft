@@ -97,6 +97,40 @@ void markSubChunksDirtyByMask(Chunk& chunk, uint32_t mask) {
     }
 }
 
+/// Invalidates diagonal meshes whose corner halos sample the changed source boundary.
+/// @param world Active world used to resolve loaded diagonal chunks.
+/// @param source Chunk that produced the outgoing boundary batch.
+/// @param direction Source boundary direction: 0=+X, 1=-X, 2=+Z, 3=-Z.
+/// @param mask Sub-chunk mask changed on the source boundary.
+/// @return No value; loaded diagonal chunks are marked dirty for the affected sections.
+void markDiagonalBoundaryMeshesDirty(const World& world, const Chunk& source, const int direction,
+                                     const uint32_t mask) {
+    if (mask == 0u || direction < 0 || direction >= 4) {
+        return;
+    }
+
+    const int boundaryX = (direction == 0) ? 1 : (direction == 1 ? -1 : 0);
+    const int boundaryZ = (direction == 2) ? 1 : (direction == 3 ? -1 : 0);
+    if (boundaryX != 0) {
+        for (const int zOffset : {-1, 1}) {
+            const auto it = world.getActiveChunks().find(
+                World::chunkKey(source.m_chunkX + boundaryX, source.m_chunkZ + zOffset));
+            if (it != world.getActiveChunks().end() && it->second) {
+                markSubChunksDirtyByMask(*it->second, mask);
+            }
+        }
+        return;
+    }
+
+    for (const int xOffset : {-1, 1}) {
+        const auto it = world.getActiveChunks().find(
+            World::chunkKey(source.m_chunkX + xOffset, source.m_chunkZ + boundaryZ));
+        if (it != world.getActiveChunks().end() && it->second) {
+            markSubChunksDirtyByMask(*it->second, mask);
+        }
+    }
+}
+
 void countReason(const LightDirtyReason reason, int& chunkLoaded, int& blockChanged, int& neighborBoundary) {
     switch (reason) {
     case LightDirtyReason::ChunkLoaded: ++chunkLoaded; break;
@@ -587,6 +621,12 @@ void LightService::drainCompleted(World& world, const int mergeBudget, const flo
                 } else if (batch.dirtySubChunkMask != 0u) {
                     markSubChunksDirtyByMask(*neighborChunkIt->second, batch.dirtySubChunkMask);
                 }
+                // A corner halo samples the source boundary through a diagonal
+                // chunk. The direct neighbor update above cannot invalidate
+                // those meshes, so propagate the same section mask across both
+                // diagonal chunks on the boundary's far side.
+                markDiagonalBoundaryMeshesDirty(world, *chunkIt->second, batch.fromDirection,
+                                                batch.dirtySubChunkMask);
                 ++m_frameStats.boundarySync;
             }
 

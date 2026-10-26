@@ -23,13 +23,13 @@ void testWaterColumnsArePreseeded() {
 
     chunk.seedInitialLightMap();
 
-    if (chunk.getSunlight(3, 72, 3) != 13) {
+    if (chunk.getSunlight(3, 72, 3) != 14) {
         fail("top water voxel should start with attenuated sunlight");
     }
-    if (chunk.getSunlight(3, 71, 3) != 11) {
+    if (chunk.getSunlight(3, 71, 3) != 13) {
         fail("middle water voxel should keep vertical attenuation");
     }
-    if (chunk.getSunlight(3, 70, 3) != 9) {
+    if (chunk.getSunlight(3, 70, 3) != 12) {
         fail("lower water voxel should keep vertical attenuation");
     }
 }

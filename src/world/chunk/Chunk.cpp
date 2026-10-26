@@ -478,6 +478,15 @@ void Chunk::setBlockImpl(const int x, const int y, const int z, const BlockState
     if (z == SIZE_Z - 1 && neighbors[2]) {
         markSubChunkAndVerticalNeighborsDirty(*neighbors[2], scy, localY);
     }
+    if ((x == 0 || x == SIZE_X - 1) && (z == 0 || z == SIZE_Z - 1)) {
+        Chunk* xNeighbor = neighbors[x == 0 ? 1 : 0];
+        if (xNeighbor) {
+            Chunk* diagonalNeighbor = xNeighbor->neighbors[z == 0 ? 3 : 2];
+            if (diagonalNeighbor) {
+                markSubChunkAndVerticalNeighborsDirty(*diagonalNeighbor, scy, localY);
+            }
+        }
+    }
 
     m_dirty = m_dirtySubChunkMask != 0u;
 }

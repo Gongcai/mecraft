@@ -39,6 +39,46 @@ void markChunkSubChunkAndVerticalNeighborsDirty(Chunk& chunk, const int scy, con
     }
 }
 
+/// Invalidates loaded diagonal chunk meshes whose corner halos depend on a changed chunk.
+/// @param chunks Active chunks indexed by world chunk key.
+/// @param chunkX X coordinate of the chunk whose topology changed.
+/// @param chunkZ Z coordinate of the chunk whose topology changed.
+/// @return No value; matching diagonal chunks have their existing sub-chunks marked dirty.
+void markDiagonalChunkMeshesDirty(std::unordered_map<int64_t, std::shared_ptr<Chunk>>& chunks, const int chunkX,
+                                  const int chunkZ) {
+    constexpr int diagonalOffsets[4][2] = {{1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+    for (const auto& offset : diagonalOffsets) {
+        const auto it = chunks.find(World::chunkKey(chunkX + offset[0], chunkZ + offset[1]));
+        if (it != chunks.end() && it->second) {
+            it->second->markExistingSubChunksDirty();
+        }
+    }
+}
+
+/// Marks the diagonal mesh section affected by an edit at a chunk corner.
+/// @param chunks Active chunks indexed by world chunk key.
+/// @param chunkX X coordinate of the edited chunk.
+/// @param chunkZ Z coordinate of the edited chunk.
+/// @param localX Edited block X coordinate within the chunk.
+/// @param localZ Edited block Z coordinate within the chunk.
+/// @param scy Sub-chunk index containing the edit.
+/// @param localY Edited block Y coordinate within its sub-chunk.
+/// @return No value; the matching diagonal sub-chunk and any vertically adjacent section are marked dirty.
+void markDiagonalChunkSubChunkDirty(std::unordered_map<int64_t, std::shared_ptr<Chunk>>& chunks, const int chunkX,
+                                    const int chunkZ, const int localX, const int localZ, const int scy,
+                                    const int localY) {
+    if ((localX != 0 && localX != Chunk::SIZE_X - 1) || (localZ != 0 && localZ != Chunk::SIZE_Z - 1)) {
+        return;
+    }
+
+    const int diagonalX = chunkX + (localX == 0 ? -1 : 1);
+    const int diagonalZ = chunkZ + (localZ == 0 ? -1 : 1);
+    const auto it = chunks.find(World::chunkKey(diagonalX, diagonalZ));
+    if (it != chunks.end() && it->second) {
+        markChunkSubChunkAndVerticalNeighborsDirty(*it->second, scy, localY);
+    }
+}
+
 bool canWaterOccupyBlockLayer(const BlockStateId state) {
     const FluidDesc& waterDesc = FluidRegistry::get(FluidKind::Water);
     return FluidState::canReplace(waterDesc, state) || FluidState::canCoexist(waterDesc, state);
@@ -822,6 +862,7 @@ void World::setFluidState(const int x, const int y, const int z, const BlockStat
         if (nit != m_chunks.end())
             markChunkSubChunkAndVerticalNeighborsDirty(*nit->second, scy, localY);
     }
+    markDiagonalChunkSubChunkDirty(m_chunks, chunkX, chunkZ, localX, localZ, scy, localY);
 
     m_fluidSystem.onBlockChanged(glm::ivec3(x, y, z));
 
@@ -931,6 +972,7 @@ void World::setBlockState(int x, int y, int z, BlockStateId id) {
         if (nit != m_chunks.end())
             markChunkSubChunkAndVerticalNeighborsDirty(*nit->second, editedScy, localY);
     }
+    markDiagonalChunkSubChunkDirty(m_chunks, chunkX, chunkZ, localX, localZ, editedScy, localY);
 
     m_fluidSystem.onBlockChanged(glm::ivec3(x, y, z), clearFluidLayer || changesFluidPathing(oldId, targetState));
 
@@ -1532,6 +1574,7 @@ void World::finalizeChunkLoad(save::ChunkLoadData loadData) {
     linkNeighbor(cx - 1, cz, 1, 0);
     linkNeighbor(cx, cz + 1, 2, 3);
     linkNeighbor(cx, cz - 1, 3, 2);
+    markDiagonalChunkMeshesDirty(m_chunks, cx, cz);
 
     // Initialize lighting after terrain generation and neighbor linking
     if (m_lightService) {
@@ -1585,6 +1628,7 @@ void World::loadChunk(int cx, int cz) {
     linkNeighbor(cx - 1, cz, 1, 0);
     linkNeighbor(cx, cz + 1, 2, 3);
     linkNeighbor(cx, cz - 1, 3, 2);
+    markDiagonalChunkMeshesDirty(m_chunks, cx, cz);
 
     // Initialize lighting after terrain generation and neighbor linking
     if (m_lightService) {
@@ -1609,6 +1653,7 @@ void World::unloadChunk(int cx, int cz) {
     }
 
     Chunk* chunk = it->second.get();
+    markDiagonalChunkMeshesDirty(m_chunks, cx, cz);
     for (int direction = 0; direction < 4; ++direction) {
         Chunk* neighbor = chunk->neighbors[direction];
         if (!neighbor) {

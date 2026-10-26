@@ -707,12 +707,9 @@ void main() {
     // DerivativeMain treats the sky lightmap channel as sky visibility. Day/night
     // energy comes from directIlluminance/skyIlluminance in the sky cache.
     // DerivativeMain/world0/deferred5.fsh:203:
-    // mcLightmap.g = isEyeInWater == 1 ? 0.75 : cube(mcLightmap.g)
+    // Keep the per-voxel sky-light value underwater so water depth remains visible.
     float skyLightRaw = clamp(voxelLight.r, 0.0, 1.0);
     float skyLightMask = skyLightRaw * skyLightRaw * skyLightRaw;
-    if (uIsEyeInWater != 0) {
-        skyLightMask = 0.75;
-    }
     float nightSkyMask = clamp(skyLightMask * uMoonVisibility, 0.0, 1.0);
     float outdoorSkyMask = max(skyLightMask, nightSkyMask);
     float blockLightMask = clamp(voxelLight.g, 0.0, 1.0);
@@ -869,13 +866,8 @@ void main() {
             // DerivativeMain deferred5.fsh:297 — specular *= SPECULAR_HIGHLIGHT_BRIGHTNESS + wetnessCustom.
             specular *= 0.6 + weatherSurfaceWetness; // SPECULAR_HIGHLIGHT_BRIGHTNESS=0.6 (DerivativeMain Settings.glsl:133)
 
-            // DerivativeMain uses saturate(mcLightmap.g * 1e6), effectively a
-            // boolean gate. Mecraft's interpolated voxel skylight can cross zero
-            // across underwater geometry viewed from above, which makes direct-only
-            // lighting hard-cut to black. Keep the underwater camera path fully lit
-            // like DerivativeMain's fixed 0.75, but fade exterior direct light with
-            // the same continuous raw sky visibility used by the forward path.
-            float directSkyVisibility = (uIsEyeInWater != 0) ? 1.0 : skyLightRaw;
+            // Preserve voxel sky visibility underwater while waterTint applies distance attenuation.
+            float directSkyVisibility = skyLightRaw;
             shadow *= directSkyVisibility;
             // Diagnostic view: show direct visibility including weather/cloud
             // attenuation, but without HDR directIlluminance to avoid pure white.

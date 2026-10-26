@@ -500,10 +500,15 @@ void testBoundaryInboxDoesNotDirtyMeshBeforeLightApply() {
     }
 
     Chunk* rightChunk = findChunk(world, 1, 0);
-    if (!rightChunk) {
-        fail("expected +X neighbor chunk to stay loaded");
+    Chunk* diagonalChunk = findChunk(world, 1, 1);
+    if (!rightChunk || !diagonalChunk) {
+        fail("expected +X neighbor and diagonal chunks to stay loaded");
     }
+    diagonalChunk->setBlock(
+        0, y + 1, 8,
+        BlockStateRegistry::getDefaultState(BlockRegistry::requireIdByName("minecraft:stone")));
     rightChunk->markMeshClean();
+    diagonalChunk->markMeshClean();
 
     world.setBlock(14, y + 1, z, BlockRegistry::requireIdByName("minecraft:torch"));
 
@@ -523,6 +528,13 @@ void testBoundaryInboxDoesNotDirtyMeshBeforeLightApply() {
 
     if (!sawBoundarySync) {
         fail("expected a boundary sync before the neighbor light apply");
+    }
+
+    if (!waitUntil(world, playerPos, 120, [&]() { return rightChunk->getBlockLight(0, y + 1, z) > 0; })) {
+        fail("boundary light should reach the neighboring chunk");
+    }
+    if (!diagonalChunk->isSubChunkDirty(Chunk::toSubChunkIndex(y + 1))) {
+        fail("changed source boundary should invalidate the corresponding diagonal chunk mesh");
     }
 }
 

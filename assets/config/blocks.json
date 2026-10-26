@@ -110,7 +110,7 @@
       "isSolid": false,
       "isSelectable": false,
       "isTransparent": true,
-      "opacity": 2,
+      "opacity": 1,
       "renderShape": "water",
       "properties": {
         "level": ["0", "1", "2", "3", "4", "5", "6", "7"],

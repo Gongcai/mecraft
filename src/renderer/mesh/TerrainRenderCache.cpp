@@ -33,6 +33,10 @@ struct MeshingCandidate {
     std::shared_ptr<Chunk> neighborNegX;
     std::shared_ptr<Chunk> neighborPosZ;
     std::shared_ptr<Chunk> neighborNegZ;
+    std::shared_ptr<Chunk> neighborPosXPosZ;
+    std::shared_ptr<Chunk> neighborPosXNegZ;
+    std::shared_ptr<Chunk> neighborNegXPosZ;
+    std::shared_ptr<Chunk> neighborNegXNegZ;
 };
 
 // Expand an AABB to include a candidate bounding box.
@@ -487,6 +491,10 @@ void TerrainRenderCache::submitMeshingJobs(const IWorldView& worldView, const gl
             candidate.neighborNegX = findSharedByCoords(chunk.m_chunkX - 1, chunk.m_chunkZ);
             candidate.neighborPosZ = findSharedByCoords(chunk.m_chunkX, chunk.m_chunkZ + 1);
             candidate.neighborNegZ = findSharedByCoords(chunk.m_chunkX, chunk.m_chunkZ - 1);
+            candidate.neighborPosXPosZ = findSharedByCoords(chunk.m_chunkX + 1, chunk.m_chunkZ + 1);
+            candidate.neighborPosXNegZ = findSharedByCoords(chunk.m_chunkX + 1, chunk.m_chunkZ - 1);
+            candidate.neighborNegXPosZ = findSharedByCoords(chunk.m_chunkX - 1, chunk.m_chunkZ + 1);
+            candidate.neighborNegXNegZ = findSharedByCoords(chunk.m_chunkX - 1, chunk.m_chunkZ - 1);
             candidates.push_back(std::move(candidate));
         }
     }
@@ -535,7 +543,9 @@ void TerrainRenderCache::submitMeshingJobs(const IWorldView& worldView, const gl
         job.revision = candidate.chunk->getSubChunkMeshRevision(candidate.scy);
         job.snapshot = ChunkMesher::captureSubChunkSnapshot(
             *candidate.chunk, candidate.scy, candidate.neighborPosX.get(), candidate.neighborNegX.get(),
-            candidate.neighborPosZ.get(), candidate.neighborNegZ.get(), &worldView);
+            candidate.neighborPosZ.get(), candidate.neighborNegZ.get(), &worldView,
+            candidate.neighborPosXPosZ.get(), candidate.neighborPosXNegZ.get(),
+            candidate.neighborNegXPosZ.get(), candidate.neighborNegXNegZ.get());
         if (!job.snapshot) {
             continue;
         }

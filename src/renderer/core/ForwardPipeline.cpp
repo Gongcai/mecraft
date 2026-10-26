@@ -224,7 +224,7 @@ bool ForwardPipeline::prepareSceneTlas(const glm::vec3& cameraPosition) {
 bool ForwardPipeline::prepareGraphFrame(const FrameContext& ctx, const RenderSettings& settings,
                                         const renderer::contracts::GameplayRenderSnapshot* gameplaySnapshot,
                                         RhiCommandList& commandList) {
-    if (!prepareTerrain(ctx, commandList)) {
+    if (!prepareTerrain(ctx, settings, commandList)) {
         return false;
     }
     if (settings.weather.particlesEnabled && m_shared->particleSystem != nullptr && gameplaySnapshot != nullptr) {
@@ -342,7 +342,8 @@ void ForwardPipeline::renderSky(const FrameContext& ctx, RhiCommandList& command
 // Terrain rendering (opaque + cutout)
 // ============================================================================
 
-bool ForwardPipeline::prepareTerrain(const FrameContext& ctx, RhiCommandList& commandList) {
+bool ForwardPipeline::prepareTerrain(const FrameContext& ctx, const RenderSettings& settings,
+                                     RhiCommandList& commandList) {
     if (!m_shared || !m_shared->terrainRhiPipelines || !m_terrainRenderer || !m_resources || !m_worldRenderBuffer) {
         return false;
     }
@@ -360,7 +361,7 @@ bool ForwardPipeline::prepareTerrain(const FrameContext& ctx, RhiCommandList& co
     worldBuffer.beginFrame();
     terrain.clearTransparentBatches();
 
-    TerrainFrameData tfd = buildTerrainFrameData(ctx);
+    TerrainFrameData tfd = buildTerrainFrameData(ctx, settings);
     terrain.setCameraPos(ctx.camera.position);
     terrain.updateFrustum(ctx.camera.viewProj);
 
@@ -457,12 +458,14 @@ FrameOutput ForwardPipeline::buildFrameOutput(const FrameContext& ctx) {
 // Data conversion helpers
 // ============================================================================
 
-TerrainFrameData ForwardPipeline::buildTerrainFrameData(const FrameContext& ctx) {
+TerrainFrameData ForwardPipeline::buildTerrainFrameData(const FrameContext& ctx, const RenderSettings& settings) {
     TerrainFrameData tfd{};
     // Camera
     tfd.view = ctx.camera.view;
     tfd.viewProj = ctx.camera.viewProj;
     tfd.cameraPos = ctx.camera.position;
+    tfd.eyeInWater = ctx.eyeInWater;
+    tfd.underwaterFogDensity = settings.transparent.underwaterFogDensity;
     tfd.animationTime = ctx.animationTime;
     tfd.shaderTime = ctx.shaderTime;
 

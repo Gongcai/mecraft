@@ -102,7 +102,11 @@ public:
     static SubChunkMeshingSnapshotPtr captureSubChunkSnapshot(const Chunk& chunk, int scy, const Chunk* neighborPosX,
                                                               const Chunk* neighborNegX, const Chunk* neighborPosZ,
                                                               const Chunk* neighborNegZ,
-                                                              const IWorldView* worldView = nullptr);
+                                                              const IWorldView* worldView = nullptr,
+                                                              const Chunk* neighborPosXPosZ = nullptr,
+                                                              const Chunk* neighborPosXNegZ = nullptr,
+                                                              const Chunk* neighborNegXPosZ = nullptr,
+                                                              const Chunk* neighborNegXNegZ = nullptr);
 
     static SubChunkMeshingSnapshotPtr captureSubChunkSnapshot(const Chunk& chunk, int scy,
                                                               const IWorldView* worldView = nullptr);

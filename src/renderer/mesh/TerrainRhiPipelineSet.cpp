@@ -106,9 +106,10 @@ struct alignas(16) TerrainForwardParams {
     glm::vec4 fogColorStart = glm::vec4(0.0f);
     glm::vec4 fogParams = glm::vec4(0.0f);
     glm::ivec4 controlFlags = glm::ivec4(0);
+    glm::vec4 cameraUnderwater = glm::vec4(0.0f);
 };
 
-static_assert(sizeof(TerrainForwardParams) == 192u, "Terrain forward parameters must match the std140 shader block");
+static_assert(sizeof(TerrainForwardParams) == 208u, "Terrain forward parameters must match the std140 shader block");
 
 struct alignas(16) TerrainProbeCaptureMaterialParams {
     glm::vec4 timing = glm::vec4(0.0f);
@@ -363,7 +364,8 @@ bool TerrainRhiPipelineSet::prepareForward(RhiCommandList& commandList, GameReso
     baseParams.animationSky = glm::vec4(frame.animationTime, frame.skyLighting.skyIntensity, 0.0f, 0.0f);
     baseParams.fogColorStart = glm::vec4(frame.fog.color, frame.fog.start);
     baseParams.fogParams = glm::vec4(frame.fog.end, frame.fog.density, 0.0f, 0.0f);
-    baseParams.controlFlags = glm::ivec4(0, frame.fog.enabled ? 1 : 0, frame.fog.mode, 0);
+    baseParams.controlFlags = glm::ivec4(0, frame.fog.enabled ? 1 : 0, frame.fog.mode, frame.eyeInWater ? 1 : 0);
+    baseParams.cameraUnderwater = glm::vec4(frame.cameraPos, frame.underwaterFogDensity);
     TerrainForwardParams transparentParams = baseParams;
     transparentParams.controlFlags.x = 1;
     commandList.bufferBarrier(

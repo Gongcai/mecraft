@@ -445,34 +445,6 @@ void computeTintMapPosition(const SubChunkMeshingSnapshot& snapshot, const int x
     outV = static_cast<uint8_t>(std::lround((1.0 - moisture * temperature) * 255.0));
 }
 
-// Check if coordinates fall in a "gap" that the 6-direction border data cannot
-// resolve.  This happens when two or more axes are simultaneously out of range
-// (e.g. y>=SIZE and x<0, or x<0 and z<0, or all three at once).
-// The 6-direction borders only store single-axis neighbours; any multi-axis
-// out-of-bounds position has no stored data and would return 0, producing dark
-// seams at chunk/sub-chunk boundaries — particularly visible on flat surfaces
-// at sea level where the Y boundary and chunk X/Z boundary coincide.
-bool isUnresolvablePosition(const SubChunkMeshingSnapshot& snapshot, int x, int y, int z) {
-    const bool xOut = (x < 0 || x >= SubChunk::SIZE);
-    const bool yOut = (y < 0 || y >= SubChunk::SIZE);
-    const bool zOut = (z < 0 || z >= SubChunk::SIZE);
-
-    // Two or more axes out of range — no border data covers this
-    if ((xOut && zOut) || (xOut && yOut) || (yOut && zOut)) {
-        return true;
-    }
-
-    // Single-axis Y out of range where the section has no neighbour above/below
-    if (yOut) {
-        if (y < 0 && snapshot.isBottomSection)
-            return true;
-        if (y >= SubChunk::SIZE && snapshot.isTopSection)
-            return true;
-    }
-
-    return false;
-}
-
 std::array<VertexLightData, 4> computeFaceVertexData(const SubChunkMeshingSnapshot& snapshot, const int x, const int y,
                                                      const int z, const int face) {
     const int nx = kFaceNormals[face].x;
@@ -838,17 +810,26 @@ MECRAFT_FORCEINLINE bool shouldRenderOpaqueCubeFace(const SubChunkMeshingSnapsho
 
 // ======================== Snapshot capture helpers ========================
 
-const Chunk* getDirectHorizontalNeighbor(const int dx, const int dz, const Chunk* neighborPosX,
-                                         const Chunk* neighborNegX, const Chunk* neighborPosZ,
-                                         const Chunk* neighborNegZ) {
+struct HaloChunkNeighbors {
+    const Chunk* posX = nullptr;
+    const Chunk* negX = nullptr;
+    const Chunk* posZ = nullptr;
+    const Chunk* negZ = nullptr;
+    const Chunk* posXPosZ = nullptr;
+    const Chunk* posXNegZ = nullptr;
+    const Chunk* negXPosZ = nullptr;
+    const Chunk* negXNegZ = nullptr;
+};
+
+const Chunk* getDirectHorizontalNeighbor(const int dx, const int dz, const HaloChunkNeighbors& neighbors) {
     if (dx > 0)
-        return neighborPosX;
+        return neighbors.posX;
     if (dx < 0)
-        return neighborNegX;
+        return neighbors.negX;
     if (dz > 0)
-        return neighborPosZ;
+        return neighbors.posZ;
     if (dz < 0)
-        return neighborNegZ;
+        return neighbors.negZ;
     return nullptr;
 }
 
@@ -858,9 +839,15 @@ uint8_t maxPackedLightComponents(const uint8_t lhs, const uint8_t rhs) {
     return static_cast<uint8_t>((sky << 4) | block);
 }
 
-const Chunk* resolveHorizontalSampleChunk(const int localX, const int localZ, const Chunk* neighborPosX,
-                                          const Chunk* neighborNegX, const Chunk* neighborPosZ,
-                                          const Chunk* neighborNegZ, int& outLocalX, int& outLocalZ) {
+/// Resolves a halo coordinate to its cardinal or diagonal chunk and local edge coordinate.
+/// @param localX Halo X coordinate relative to the center chunk.
+/// @param localZ Halo Z coordinate relative to the center chunk.
+/// @param neighbors Captured cardinal and diagonal chunk pointers.
+/// @param outLocalX Receives the corresponding local X coordinate in the resolved chunk.
+/// @param outLocalZ Receives the corresponding local Z coordinate in the resolved chunk.
+/// @return The matching loaded chunk, or null when this coordinate is inside the center chunk or the neighbor is absent.
+const Chunk* resolveHorizontalSampleChunk(const int localX, const int localZ, const HaloChunkNeighbors& neighbors,
+                                          int& outLocalX, int& outLocalZ) {
     const int dx = localX < 0 ? -1 : (localX >= Chunk::SIZE_X ? 1 : 0);
     const int dz = localZ < 0 ? -1 : (localZ >= Chunk::SIZE_Z ? 1 : 0);
     outLocalX = std::clamp(localX, 0, Chunk::SIZE_X - 1);
@@ -878,15 +865,17 @@ const Chunk* resolveHorizontalSampleChunk(const int localX, const int localZ, co
     }
 
     if (dx == 0 || dz == 0) {
-        return getDirectHorizontalNeighbor(dx, dz, neighborPosX, neighborNegX, neighborPosZ, neighborNegZ);
+        return getDirectHorizontalNeighbor(dx, dz, neighbors);
     }
 
-    return nullptr;
+    if (dx > 0) {
+        return dz > 0 ? neighbors.posXPosZ : neighbors.posXNegZ;
+    }
+    return dz > 0 ? neighbors.negXPosZ : neighbors.negXNegZ;
 }
 
 uint8_t fallbackHorizontalEdgeLight(const Chunk& chunk, const int localX, const int worldY, const int localZ,
-                                    const Chunk* neighborPosX, const Chunk* neighborNegX, const Chunk* neighborPosZ,
-                                    const Chunk* neighborNegZ) {
+                                    const HaloChunkNeighbors& neighbors) {
     if (worldY < 0 || worldY >= Chunk::SIZE_Y) {
         return 0;
     }
@@ -898,14 +887,14 @@ uint8_t fallbackHorizontalEdgeLight(const Chunk& chunk, const int localX, const 
     const bool xOut = localX < 0 || localX >= Chunk::SIZE_X;
     const bool zOut = localZ < 0 || localZ >= Chunk::SIZE_Z;
     if (xOut) {
-        const Chunk* xNeighbor = localX < 0 ? neighborNegX : neighborPosX;
+        const Chunk* xNeighbor = localX < 0 ? neighbors.negX : neighbors.posX;
         if (xNeighbor) {
             const int nx = localX < 0 ? Chunk::SIZE_X - 1 : 0;
             best = maxPackedLightComponents(best, xNeighbor->getPackedLight(nx, worldY, clampedZ));
         }
     }
     if (zOut) {
-        const Chunk* zNeighbor = localZ < 0 ? neighborNegZ : neighborPosZ;
+        const Chunk* zNeighbor = localZ < 0 ? neighbors.negZ : neighbors.posZ;
         if (zNeighbor) {
             const int nz = localZ < 0 ? Chunk::SIZE_Z - 1 : 0;
             best = maxPackedLightComponents(best, zNeighbor->getPackedLight(clampedX, worldY, nz));
@@ -916,8 +905,7 @@ uint8_t fallbackHorizontalEdgeLight(const Chunk& chunk, const int localX, const 
 }
 
 BlockStateId sampleHaloBlock(const Chunk& chunk, const int localX, const int worldY, const int localZ,
-                             const Chunk* neighborPosX, const Chunk* neighborNegX, const Chunk* neighborPosZ,
-                             const Chunk* neighborNegZ, const IWorldView* worldView) {
+                             const HaloChunkNeighbors& neighbors, const IWorldView* worldView) {
     static_cast<void>(worldView);
     const bool xInRange = localX >= 0 && localX < Chunk::SIZE_X;
     const bool zInRange = localZ >= 0 && localZ < Chunk::SIZE_Z;
@@ -927,8 +915,7 @@ BlockStateId sampleHaloBlock(const Chunk& chunk, const int localX, const int wor
 
     int sampleX = 0;
     int sampleZ = 0;
-    if (const Chunk* sampleChunk = resolveHorizontalSampleChunk(localX, localZ, neighborPosX, neighborNegX,
-                                                                neighborPosZ, neighborNegZ, sampleX, sampleZ)) {
+    if (const Chunk* sampleChunk = resolveHorizontalSampleChunk(localX, localZ, neighbors, sampleX, sampleZ)) {
         return sampleChunk->getBlock(sampleX, worldY, sampleZ);
     }
 
@@ -936,8 +923,7 @@ BlockStateId sampleHaloBlock(const Chunk& chunk, const int localX, const int wor
 }
 
 BlockStateId sampleHaloFluid(const Chunk& chunk, const int localX, const int worldY, const int localZ,
-                             const Chunk* neighborPosX, const Chunk* neighborNegX, const Chunk* neighborPosZ,
-                             const Chunk* neighborNegZ, const IWorldView* worldView) {
+                             const HaloChunkNeighbors& neighbors, const IWorldView* worldView) {
     static_cast<void>(worldView);
     const bool xInRange = localX >= 0 && localX < Chunk::SIZE_X;
     const bool zInRange = localZ >= 0 && localZ < Chunk::SIZE_Z;
@@ -947,8 +933,7 @@ BlockStateId sampleHaloFluid(const Chunk& chunk, const int localX, const int wor
 
     int sampleX = 0;
     int sampleZ = 0;
-    if (const Chunk* sampleChunk = resolveHorizontalSampleChunk(localX, localZ, neighborPosX, neighborNegX,
-                                                                neighborPosZ, neighborNegZ, sampleX, sampleZ)) {
+    if (const Chunk* sampleChunk = resolveHorizontalSampleChunk(localX, localZ, neighbors, sampleX, sampleZ)) {
         return sampleChunk->getFluidState(sampleX, worldY, sampleZ);
     }
 
@@ -956,8 +941,7 @@ BlockStateId sampleHaloFluid(const Chunk& chunk, const int localX, const int wor
 }
 
 uint8_t sampleHaloLight(const Chunk& chunk, const int localX, const int worldY, const int localZ,
-                        const Chunk* neighborPosX, const Chunk* neighborNegX, const Chunk* neighborPosZ,
-                        const Chunk* neighborNegZ, const IWorldView* worldView) {
+                        const HaloChunkNeighbors& neighbors, const IWorldView* worldView) {
     static_cast<void>(worldView);
     const bool xInRange = localX >= 0 && localX < Chunk::SIZE_X;
     const bool zInRange = localZ >= 0 && localZ < Chunk::SIZE_Z;
@@ -967,30 +951,24 @@ uint8_t sampleHaloLight(const Chunk& chunk, const int localX, const int worldY, 
 
     int sampleX = 0;
     int sampleZ = 0;
-    if (const Chunk* sampleChunk = resolveHorizontalSampleChunk(localX, localZ, neighborPosX, neighborNegX,
-                                                                neighborPosZ, neighborNegZ, sampleX, sampleZ)) {
+    if (const Chunk* sampleChunk = resolveHorizontalSampleChunk(localX, localZ, neighbors, sampleX, sampleZ)) {
         return sampleChunk->getPackedLight(sampleX, worldY, sampleZ);
     }
 
-    return fallbackHorizontalEdgeLight(chunk, localX, worldY, localZ, neighborPosX, neighborNegX, neighborPosZ,
-                                       neighborNegZ);
+    return fallbackHorizontalEdgeLight(chunk, localX, worldY, localZ, neighbors);
 }
 
 void captureSubChunkHalo(const Chunk& chunk, const int scy, SubChunkMeshingSnapshot& snapshot,
-                         const Chunk* neighborPosX, const Chunk* neighborNegX, const Chunk* neighborPosZ,
-                         const Chunk* neighborNegZ, const IWorldView* worldView) {
+                         const HaloChunkNeighbors& neighbors, const IWorldView* worldView) {
     const int yBase = scy * SubChunk::SIZE;
     for (int ly = -1; ly <= SubChunk::SIZE; ++ly) {
         const int worldY = yBase + ly;
         for (int lz = -1; lz <= SubChunk::SIZE; ++lz) {
             for (int lx = -1; lx <= SubChunk::SIZE; ++lx) {
                 const std::size_t haloIdx = haloToIndex(lx, ly, lz);
-                snapshot.haloBlocks[haloIdx] = sampleHaloBlock(chunk, lx, worldY, lz, neighborPosX, neighborNegX,
-                                                               neighborPosZ, neighborNegZ, worldView);
-                snapshot.haloFluidBlocks[haloIdx] = sampleHaloFluid(chunk, lx, worldY, lz, neighborPosX, neighborNegX,
-                                                                    neighborPosZ, neighborNegZ, worldView);
-                snapshot.haloLightMap[haloIdx] = sampleHaloLight(chunk, lx, worldY, lz, neighborPosX, neighborNegX,
-                                                                 neighborPosZ, neighborNegZ, worldView);
+                snapshot.haloBlocks[haloIdx] = sampleHaloBlock(chunk, lx, worldY, lz, neighbors, worldView);
+                snapshot.haloFluidBlocks[haloIdx] = sampleHaloFluid(chunk, lx, worldY, lz, neighbors, worldView);
+                snapshot.haloLightMap[haloIdx] = sampleHaloLight(chunk, lx, worldY, lz, neighbors, worldView);
             }
         }
     }
@@ -3455,7 +3433,14 @@ void ChunkMeshBuilders::buildUnitFaces(ChunkMeshData& meshData, const SubChunkMe
 SubChunkMeshingSnapshotPtr ChunkMesher::captureSubChunkSnapshot(const Chunk& chunk, const int scy,
                                                                 const Chunk* neighborPosX, const Chunk* neighborNegX,
                                                                 const Chunk* neighborPosZ, const Chunk* neighborNegZ,
-                                                                const IWorldView* worldView) {
+                                                                const IWorldView* worldView,
+                                                                const Chunk* neighborPosXPosZ,
+                                                                const Chunk* neighborPosXNegZ,
+                                                                const Chunk* neighborNegXPosZ,
+                                                                const Chunk* neighborNegXNegZ) {
+    const HaloChunkNeighbors haloNeighbors{neighborPosX, neighborNegX, neighborPosZ, neighborNegZ,
+                                           neighborPosXPosZ, neighborPosXNegZ, neighborNegXPosZ,
+                                           neighborNegXNegZ};
     auto snapshot = std::make_shared<SubChunkMeshingSnapshot>();
     snapshot->scy = scy;
     snapshot->yBase = scy * SubChunk::SIZE;
@@ -3472,7 +3457,7 @@ SubChunkMeshingSnapshotPtr ChunkMesher::captureSubChunkSnapshot(const Chunk& chu
         // Still capture borders for completeness
         captureSubChunkBorders(chunk, scy, *snapshot, neighborPosX, neighborNegX, neighborPosZ, neighborNegZ,
                                worldView);
-        captureSubChunkHalo(chunk, scy, *snapshot, neighborPosX, neighborNegX, neighborPosZ, neighborNegZ, worldView);
+        captureSubChunkHalo(chunk, scy, *snapshot, haloNeighbors, worldView);
         captureWireContainerParts(worldView, *snapshot);
         return snapshot;
     }
@@ -3500,7 +3485,7 @@ SubChunkMeshingSnapshotPtr ChunkMesher::captureSubChunkSnapshot(const Chunk& chu
 
     // Capture all 6-direction borders
     captureSubChunkBorders(chunk, scy, *snapshot, neighborPosX, neighborNegX, neighborPosZ, neighborNegZ, worldView);
-    captureSubChunkHalo(chunk, scy, *snapshot, neighborPosX, neighborNegX, neighborPosZ, neighborNegZ, worldView);
+    captureSubChunkHalo(chunk, scy, *snapshot, haloNeighbors, worldView);
     captureWireContainerParts(worldView, *snapshot);
 
     return snapshot;
@@ -3508,8 +3493,15 @@ SubChunkMeshingSnapshotPtr ChunkMesher::captureSubChunkSnapshot(const Chunk& chu
 
 SubChunkMeshingSnapshotPtr ChunkMesher::captureSubChunkSnapshot(const Chunk& chunk, const int scy,
                                                                 const IWorldView* worldView) {
-    return captureSubChunkSnapshot(chunk, scy, chunk.neighbors[0], chunk.neighbors[1], chunk.neighbors[2],
-                                   chunk.neighbors[3], worldView);
+    const Chunk* neighborPosX = chunk.neighbors[0];
+    const Chunk* neighborNegX = chunk.neighbors[1];
+    const Chunk* neighborPosZ = chunk.neighbors[2];
+    const Chunk* neighborNegZ = chunk.neighbors[3];
+    return captureSubChunkSnapshot(chunk, scy, neighborPosX, neighborNegX, neighborPosZ, neighborNegZ, worldView,
+                                   neighborPosX ? neighborPosX->neighbors[2] : nullptr,
+                                   neighborPosX ? neighborPosX->neighbors[3] : nullptr,
+                                   neighborNegX ? neighborNegX->neighbors[2] : nullptr,
+                                   neighborNegX ? neighborNegX->neighbors[3] : nullptr);
 }
 
 ChunkMeshData ChunkMesher::buildSubChunkMeshData(const SubChunkMeshingSnapshot& snapshot) {

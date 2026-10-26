@@ -131,6 +131,7 @@ struct TerrainFrameData {
     glm::mat4 view = glm::mat4(1.0f);
     glm::mat4 viewProj = glm::mat4(1.0f);
     glm::vec3 cameraPos = glm::vec3(0.0f);
+    float underwaterFogDensity = 0.1f;
     float animationTime = 0.0f;
     float shaderTime = 0.0f;
     float surfaceWetness = 0.0f;
@@ -138,6 +139,7 @@ struct TerrainFrameData {
     TerrainFogData fog{};
     TerrainSkyLightingData skyLighting{};
     TerrainAtmosphereData atmosphere{};
+    bool eyeInWater = false;
 };
 
 /// Extracts terrain rendering logic from Renderer.

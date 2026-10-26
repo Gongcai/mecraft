@@ -51,6 +51,10 @@ uniform vec3 uFogColor;
 uniform float uFogStart;
 uniform float uFogEnd;
 uniform float uFogDensity;
+uniform vec3 uCameraPos;
+uniform float uUnderwaterFogDensity;
+uniform int uIsEyeInWaterFlag;
+#define uIsEyeInWater (uIsEyeInWaterFlag != 0)
 
 // Debug
 uniform int uDebugLightMode; // 0=off, 1=sky light heatmap, 2=block light heatmap, 3=combined
@@ -166,6 +170,17 @@ void main() {
     if (uFogEnabled != 0) {
         float fogFactor = computeFogFactor(vFogDist);
         finalColor = mix(uFogColor, finalColor, fogFactor);
+    }
+
+    // Forward rendering has no deferred water composite, so apply the same
+    // Beer-Lambert underwater extinction directly along the camera ray.
+    if (uIsEyeInWater) {
+        const float referenceDistance = 32.0;
+        float opticalDepth = max(uUnderwaterFogDensity, 0.0) *
+                             length(vWorldPos - uCameraPos) / referenceDistance;
+        float transmittance = exp(-opticalDepth);
+        const vec3 lowLightAquaRadiance = vec3(0.015, 0.055, 0.08);
+        finalColor = finalColor * transmittance + lowLightAquaRadiance * (1.0 - transmittance);
     }
 
     FragColor = vec4(finalColor, texColor.a);

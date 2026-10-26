@@ -73,14 +73,14 @@ void testWaterAttenuatesSky() {
     const LightResult result = LightSolver::solve(buildJob(chunk));
     const auto& packed = result.selfDelta.packedLight;
 
-    if (skyAt(packed, 3, 72, 3) != 13) {
-        fail("top water voxel should attenuate skylight from 15 to 13");
+    if (skyAt(packed, 3, 72, 3) != 14) {
+        fail("top water voxel should attenuate skylight from 15 to 14");
     }
-    if (skyAt(packed, 3, 71, 3) != 11) {
-        fail("second water voxel should continue attenuation to 11");
+    if (skyAt(packed, 3, 71, 3) != 13) {
+        fail("second water voxel should continue attenuation to 13");
     }
-    if (skyAt(packed, 3, 70, 3) != 9) {
-        fail("third water voxel should continue attenuation to 9");
+    if (skyAt(packed, 3, 70, 3) != 12) {
+        fail("third water voxel should continue attenuation to 12");
     }
 }
 

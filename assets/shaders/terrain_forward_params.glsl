@@ -5,6 +5,7 @@ layout(std140, set = 1, binding = 5) uniform TerrainForwardParams {
     vec4 rhiTerrainForwardFogColorStart;
     vec4 rhiTerrainForwardFogParams;
     ivec4 rhiTerrainForwardControlFlags;
+    vec4 rhiTerrainForwardCameraUnderwater;
 };
 
 #define uAnimationTime rhiTerrainForwardAnimationSky.x
@@ -16,4 +17,7 @@ layout(std140, set = 1, binding = 5) uniform TerrainForwardParams {
 #define uForceBaseLod rhiTerrainForwardControlFlags.x
 #define uFogEnabled rhiTerrainForwardControlFlags.y
 #define uFogMode rhiTerrainForwardControlFlags.z
-#define uDebugLightMode rhiTerrainForwardControlFlags.w
+#define uDebugLightMode 0
+#define uIsEyeInWater (rhiTerrainForwardControlFlags.w != 0)
+#define uCameraPos rhiTerrainForwardCameraUnderwater.xyz
+#define uUnderwaterFogDensity rhiTerrainForwardCameraUnderwater.w
