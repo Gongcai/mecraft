@@ -69,6 +69,29 @@ int main() {
         return fail("west wall torch selection box should mirror the east wall model");
     }
 
+    // A wall lever must keep its mounting plate on the supporting face for every horizontal facing.
+    const BlockID leverId = BlockRegistry::requireIdByName("minecraft:lever");
+    const auto leverSelectionBox = [leverId](const uint16_t facing) {
+        return BlockSelection::getBox(BlockStateRegistry::getState(
+            leverId, std::vector<std::pair<uint16_t, uint16_t>>{{PropIndices::FACING, facing}}));
+    };
+    const BlockSelectionBox southLeverBox = leverSelectionBox(PropIndices::FACING_SOUTH);
+    if (southLeverBox.min.z > 0.01f || southLeverBox.max.z > 0.6f) {
+        return fail("south wall lever should mount against the north support face");
+    }
+    const BlockSelectionBox northLeverBox = leverSelectionBox(PropIndices::FACING_NORTH);
+    if (northLeverBox.max.z < 0.99f || northLeverBox.min.z < 0.4f) {
+        return fail("north wall lever should mount against the south support face");
+    }
+    const BlockSelectionBox eastLeverBox = leverSelectionBox(PropIndices::FACING_EAST);
+    if (eastLeverBox.min.x > 0.01f || eastLeverBox.max.x > 0.6f) {
+        return fail("east wall lever should mount against the west support face");
+    }
+    const BlockSelectionBox westLeverBox = leverSelectionBox(PropIndices::FACING_WEST);
+    if (westLeverBox.max.x < 0.99f || westLeverBox.min.x < 0.4f) {
+        return fail("west wall lever should mount against the east support face");
+    }
+
     const BlockSelectionBox crossBox = BlockSelection::getBox(
         BlockStateRegistry::getDefaultState(BlockRegistry::requireIdByName("minecraft:tall_grass")));
     if (crossBox.min.x <= 0.1f || crossBox.max.x >= 0.9f || crossBox.min.z <= 0.1f || crossBox.max.z >= 0.9f) {
