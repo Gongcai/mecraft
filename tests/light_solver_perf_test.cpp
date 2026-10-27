@@ -232,7 +232,7 @@ LightJob makeBlockChangedJob(const int cx, const int cz, const uint32_t seed) {
 
         chunk->setBlockFast(x, y, z, stateForBlockId(newId));
         changes.push_back(
-            LocalLightChange{static_cast<uint8_t>(x), static_cast<uint8_t>(y), static_cast<uint8_t>(z), oldId, newId});
+            LocalLightChange{static_cast<uint8_t>(x), static_cast<uint16_t>(y), static_cast<uint8_t>(z), oldId, newId});
     };
 
     pushChange(4, 14, 8, RUNTIME_ID_NULL);

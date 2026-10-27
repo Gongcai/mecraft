@@ -7,7 +7,10 @@
 #include "../chunk/Chunk.h"
 
 struct LightSourceEntry {
-    uint16_t packedIndex = 0;
+    // A chunk holds Chunk::BLOCK_COUNT (16 * 384 * 16 = 98304) cells, which
+    // exceeds uint16_t. Narrowing this index aliases sources above y=255 onto
+    // lower rows whenever the base cache is rebuilt from its source list.
+    uint32_t packedIndex = 0;
     uint8_t level = 0;
 };
 

@@ -277,7 +277,7 @@ void LightService::onBlockChanged(const int wx, const int wy, const int wz, cons
             std::lock_guard<std::mutex> lock(m_stateMutex);
             LightChunkState& state = m_chunkStates[key];
             state.pendingBlockChanges.push_back(
-                {static_cast<uint8_t>(localX), static_cast<uint8_t>(wy), static_cast<uint8_t>(localZ), oldId, newId});
+                {static_cast<uint8_t>(localX), static_cast<uint16_t>(wy), static_cast<uint8_t>(localZ), oldId, newId});
 
             // Boundary batches contain propagated light, not provenance. When
             // block-light emission decreases, previously received neighbor input
@@ -948,7 +948,7 @@ void LightService::updateBaseLightCacheForBlockChange(const Chunk& chunk, const 
         if (isSource) {
             const uint8_t level = BlockRegistry::getLightLevelFast(newId);
             if (level > 0) {
-                cache.sources.push_back({static_cast<uint16_t>(idx), level});
+                cache.sources.push_back({static_cast<uint32_t>(idx), level});
             }
         }
 

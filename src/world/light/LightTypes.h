@@ -20,7 +20,10 @@ enum class LightDirtyReason : uint8_t {
 
 struct BorderLightNode {
     uint8_t localX = 0;
-    uint8_t y = 0;
+    // World Y spans [0, Chunk::SIZE_Y) which is 384, so it does not fit in
+    // uint8_t. Narrowing here would alias column cells above y=255 onto lower
+    // rows and inject sky light into sealed spaces near chunk borders.
+    uint16_t y = 0;
     uint8_t localZ = 0;
     uint8_t level = 0;
     LightKind kind = LightKind::Sky;
@@ -29,14 +32,18 @@ struct BorderLightNode {
 struct BorderUpdateBatch {
     int64_t targetChunkKey = 0;
     uint64_t sourceRevision = 0;
-    uint8_t fromDirection = 0; // 0=+X,1=-X,2=+Z,3=-Z
+    // Emitting chunk's boundary direction: 0=+X,1=-X,2=+Z,3=-Z. Nodes target
+    // the adjacent cells on the receiving side. Receivers store the batch in
+    // the slot with the same index, so slot 0 (source +X) feeds their x=0 face.
+    uint8_t fromDirection = 0;
     uint32_t dirtySubChunkMask = 0;
     std::vector<BorderLightNode> nodes;
 };
 
 struct LocalLightChange {
     uint8_t localX = 0;
-    uint8_t y = 0;
+    // See BorderLightNode::y: world Y exceeds uint8_t.
+    uint16_t y = 0;
     uint8_t localZ = 0;
     BlockID oldBlock = RUNTIME_ID_NULL;
     BlockID newBlock = RUNTIME_ID_NULL;
@@ -56,6 +63,8 @@ struct LightJob {
     std::vector<LocalLightChange> blockChanges;
     std::vector<BorderUpdateBatch> previousInbox;
     std::vector<BorderUpdateBatch> inbox;
+    // Slots follow BorderUpdateBatch::fromDirection, i.e. slot 0 is the face
+    // at x=0, slot 1 is x=SIZE_X-1, slot 2 is z=0, slot 3 is z=SIZE_Z-1.
     std::array<bool, 4> changedBoundaryDirections{};
     uint8_t suppressedBoundaryMask = 0; // Input directions ignored while an emission decrease is recomputed.
     uint8_t forceOutgoingBoundaryMask = 0;

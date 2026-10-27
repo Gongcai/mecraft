@@ -319,7 +319,7 @@ void emitBoundarySeeds(SolverContext& context, const std::vector<uint8_t>& packe
                 if (sky > 1) {
                     BorderLightNode node;
                     node.localX = static_cast<uint8_t>(direction == 0 ? 0 : (Chunk::SIZE_X - 1));
-                    node.y = static_cast<uint8_t>(y);
+                    node.y = static_cast<uint16_t>(y);
                     node.localZ = static_cast<uint8_t>(z);
                     node.level = static_cast<uint8_t>(sky - 1);
                     node.kind = LightKind::Sky;
@@ -330,7 +330,7 @@ void emitBoundarySeeds(SolverContext& context, const std::vector<uint8_t>& packe
                 if (block > 1) {
                     BorderLightNode node;
                     node.localX = static_cast<uint8_t>(direction == 0 ? 0 : (Chunk::SIZE_X - 1));
-                    node.y = static_cast<uint8_t>(y);
+                    node.y = static_cast<uint16_t>(y);
                     node.localZ = static_cast<uint8_t>(z);
                     node.level = static_cast<uint8_t>(block - 1);
                     node.kind = LightKind::Block;
@@ -352,7 +352,7 @@ void emitBoundarySeeds(SolverContext& context, const std::vector<uint8_t>& packe
             if (sky > 1) {
                 BorderLightNode node;
                 node.localX = static_cast<uint8_t>(x);
-                node.y = static_cast<uint8_t>(y);
+                node.y = static_cast<uint16_t>(y);
                 node.localZ = static_cast<uint8_t>(direction == 2 ? 0 : (Chunk::SIZE_Z - 1));
                 node.level = static_cast<uint8_t>(sky - 1);
                 node.kind = LightKind::Sky;
@@ -363,7 +363,7 @@ void emitBoundarySeeds(SolverContext& context, const std::vector<uint8_t>& packe
             if (block > 1) {
                 BorderLightNode node;
                 node.localX = static_cast<uint8_t>(x);
-                node.y = static_cast<uint8_t>(y);
+                node.y = static_cast<uint16_t>(y);
                 node.localZ = static_cast<uint8_t>(direction == 2 ? 0 : (Chunk::SIZE_Z - 1));
                 node.level = static_cast<uint8_t>(block - 1);
                 node.kind = LightKind::Block;
@@ -421,10 +421,28 @@ void seedNeighborReadds(const std::vector<uint8_t>& workingPacked, const int x, 
     }
 }
 
+/// Applies one changed boundary seed as an additive light source.
+/// A boundary batch carries the neighbor's propagated light, so the seed may
+/// only raise this chunk's light. Lowering the working value to the seed would
+/// discard light propagated from local sources (for example a glowstone two
+/// cells inside the chunk) and the add pass could not restore it, which makes
+/// neighboring chunks oscillate forever. Decreases are handled by the full
+/// rebuild path before this function runs.
+void raiseCellFromBoundarySeed(const std::vector<uint8_t>& basePacked, std::vector<uint8_t>& workingPacked,
+                               const LightKind kind, const int x, const int y, const int z,
+                               WorkQueue<LightNode>& addQueue) {
+    const uint8_t source = getLight(basePacked, kind, x, y, z);
+    const uint8_t current = getLight(workingPacked, kind, x, y, z);
+    if (source <= current) {
+        return;
+    }
+    setLight(workingPacked, kind, x, y, z, source);
+    addQueue.push({x, y, z});
+}
+
 void seedBoundaryDiffs(const std::vector<uint8_t>& basePacked, std::vector<uint8_t>& workingPacked,
                        const std::vector<uint8_t>& previousBoundaryPacked,
                        const std::vector<uint8_t>& currentBoundaryPacked, const std::array<bool, 4>& changedDirections,
-                       WorkQueue<RemovalNode>& skyRemoveQueue, WorkQueue<RemovalNode>& blockRemoveQueue,
                        WorkQueue<LightNode>& skyAddQueue, WorkQueue<LightNode>& blockAddQueue) {
     for (int direction = 0; direction < 4; ++direction) {
         if (!changedDirections[direction]) {
@@ -432,15 +450,16 @@ void seedBoundaryDiffs(const std::vector<uint8_t>& basePacked, std::vector<uint8
         }
 
         if (direction == 0 || direction == 1) {
+            // The slot holds the source chunk's emitting direction, so the
+            // delivered cells are on this chunk's opposite face.
             const int x = (direction == 0) ? 0 : (Chunk::SIZE_X - 1);
             for (int y = 0; y < Chunk::SIZE_Y; ++y) {
                 for (int z = 0; z < Chunk::SIZE_Z; ++z) {
                     if (getSky(previousBoundaryPacked, x, y, z) != getSky(currentBoundaryPacked, x, y, z)) {
-                        seedCellDiff(basePacked, workingPacked, LightKind::Sky, x, y, z, skyRemoveQueue, skyAddQueue);
+                        raiseCellFromBoundarySeed(basePacked, workingPacked, LightKind::Sky, x, y, z, skyAddQueue);
                     }
                     if (getBlock(previousBoundaryPacked, x, y, z) != getBlock(currentBoundaryPacked, x, y, z)) {
-                        seedCellDiff(basePacked, workingPacked, LightKind::Block, x, y, z, blockRemoveQueue,
-                                     blockAddQueue);
+                        raiseCellFromBoundarySeed(basePacked, workingPacked, LightKind::Block, x, y, z, blockAddQueue);
                     }
                 }
             }
@@ -451,10 +470,10 @@ void seedBoundaryDiffs(const std::vector<uint8_t>& basePacked, std::vector<uint8
         for (int y = 0; y < Chunk::SIZE_Y; ++y) {
             for (int x = 0; x < Chunk::SIZE_X; ++x) {
                 if (getSky(previousBoundaryPacked, x, y, z) != getSky(currentBoundaryPacked, x, y, z)) {
-                    seedCellDiff(basePacked, workingPacked, LightKind::Sky, x, y, z, skyRemoveQueue, skyAddQueue);
+                    raiseCellFromBoundarySeed(basePacked, workingPacked, LightKind::Sky, x, y, z, skyAddQueue);
                 }
                 if (getBlock(previousBoundaryPacked, x, y, z) != getBlock(currentBoundaryPacked, x, y, z)) {
-                    seedCellDiff(basePacked, workingPacked, LightKind::Block, x, y, z, blockRemoveQueue, blockAddQueue);
+                    raiseCellFromBoundarySeed(basePacked, workingPacked, LightKind::Block, x, y, z, blockAddQueue);
                 }
             }
         }
@@ -470,6 +489,8 @@ bool hasBoundaryLightDecrease(const std::vector<uint8_t>& previousBoundaryPacked
         }
 
         if (direction == 0 || direction == 1) {
+            // Slots follow the emitter's direction, so slot 0 delivers onto
+            // this chunk's x=0 face.
             const int x = (direction == 0) ? 0 : (Chunk::SIZE_X - 1);
             for (int y = 0; y < Chunk::SIZE_Y; ++y) {
                 for (int z = 0; z < Chunk::SIZE_Z; ++z) {
@@ -883,7 +904,7 @@ LightResult LightSolver::solve(const LightJob& job) {
     }
 
     seedBoundaryDiffs(basePacked, result.selfDelta.packedLight, previousBoundaryPacked, currentBoundaryPacked,
-                      job.changedBoundaryDirections, skyRemoveQueue, blockRemoveQueue, skyAddQueue, blockAddQueue);
+                      job.changedBoundaryDirections, skyAddQueue, blockAddQueue);
 
     runRemovePass(context, basePacked, result.selfDelta.packedLight, LightKind::Sky, skyRemoveQueue, skyAddQueue,
                   result.nodesVisited);

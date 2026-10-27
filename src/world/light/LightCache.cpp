@@ -71,7 +71,7 @@ CachedBaseLight buildBaseLightFromChunk(const Chunk& chunk) {
                 if (lightLevel > current) {
                     setBlock(cache.packed, idx, lightLevel);
                 }
-                cache.sources.push_back({static_cast<uint16_t>(idx), lightLevel});
+                cache.sources.push_back({static_cast<uint32_t>(idx), lightLevel});
             }
         }
     }
