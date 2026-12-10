@@ -18,7 +18,9 @@
 #include <iostream>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <string>
+#include <vector>
 
 namespace {
 [[nodiscard]] bool requireTrue(const bool condition, const char* message) {
@@ -29,43 +31,13 @@ namespace {
     return true;
 }
 
-[[nodiscard]] float maximumCircularGap(std::array<float, 32u> values) {
+[[nodiscard]] float maximumCircularGap(std::vector<float> values) {
     std::sort(values.begin(), values.end());
     float maximum = values.front() + 1.0f - values.back();
     for (size_t index = 1u; index < values.size(); ++index) {
         maximum = std::max(maximum, values[index] - values[index - 1u]);
     }
     return maximum;
-}
-
-[[nodiscard]] float integrateWorldLightWindow(const float normalizedDistanceSquared,
-                                              const float normalizedEmitterRadiusSquared, const float lower,
-                                              const float upper) {
-    constexpr uint32_t kStepCount = 16384u;
-    const float step = (upper - lower) / static_cast<float>(kStepCount);
-    double sum = 0.0;
-    for (uint32_t index = 0u; index <= kStepCount; ++index) {
-        const float cosine = lower + step * static_cast<float>(index);
-        const double coefficient = index == 0u || index == kStepCount ? 1.0 : (index % 2u == 0u ? 2.0 : 4.0);
-        sum += coefficient * renderer::contracts::rtgiWorldLightGuideWindowWeight(cosine, normalizedDistanceSquared,
-                                                                                  normalizedEmitterRadiusSquared);
-    }
-    return static_cast<float>(sum * static_cast<double>(step) / 3.0);
-}
-
-[[nodiscard]] float
-worldLightWindowSampleParameter(const renderer::contracts::RtgiWorldLightGuideWindowDistribution& distribution,
-                                const float cosine) {
-    const float frontMinimum = std::max(distribution.minimumCosine, 0.0f);
-    if (cosine < frontMinimum) {
-        return 0.0f;
-    }
-    const float frontArea =
-        renderer::contracts::rtgiWorldLightGuideWindowAntiderivative(cosine, distribution.normalizedDistanceSquared,
-                                                                     distribution.normalizedEmitterRadiusSquared) -
-        renderer::contracts::rtgiWorldLightGuideWindowAntiderivative(
-            frontMinimum, distribution.normalizedDistanceSquared, distribution.normalizedEmitterRadiusSquared);
-    return (distribution.backIntegral + frontArea) / distribution.totalIntegral;
 }
 
 [[nodiscard]] bool validateShaderMirror() {
@@ -96,10 +68,11 @@ worldLightWindowSampleParameter(const renderer::contracts::RtgiWorldLightGuideWi
            samplingSource.find(
                "uint rtgiTerrainHitIdentityHash(uint revisionLow, uint revisionHigh, uvec2 vertexAddressWords)") !=
                std::string::npos &&
-           samplingSource.find("float rtgiReferenceStratifiedScalar(uint frameIndex, uvec2 pixel)") !=
-               std::string::npos &&
-           samplingSource.find("vec3 rtgiUniformConeDirection(vec2 sampleValue, vec3 axis, float minimumCosine)") !=
-               std::string::npos &&
+           samplingSource.find("vec2 rtgiReferenceR2Sample(uint frameIndex, uvec2 pixel)") != std::string::npos &&
+           samplingSource.find("float rtgiStratifiedLightSample(uint frameIndex, uvec2 pixel)") != std::string::npos &&
+           samplingSource.find("rtgiReferenceHammersleySample") == std::string::npos &&
+           samplingSource.find("rtgiUniformTriangleBarycentrics") == std::string::npos &&
+           samplingSource.find("rtgiUniformConeDirection") == std::string::npos &&
            traceSource.find("layout(std140, set = 1, binding = 16) uniform RtgiSecondaryLightingParams") !=
                std::string::npos &&
            traceSource.find("vec4 traceAndEmissionScales;") != std::string::npos &&
@@ -129,7 +102,7 @@ worldLightWindowSampleParameter(const renderer::contracts::RtgiWorldLightGuideWi
                std::string::npos &&
            traceSource.find("ivec2 noiseTexel = ivec2(uvec2(texel) % uvec2(noiseExtent));") != std::string::npos &&
            traceSource.find("pc.materialGeometryCounts.z != 0u") != std::string::npos &&
-           traceSource.find("? rtgiReferenceHammersleySample(pc.frameMaskAndFlags.x + phase, uvec2(texel))") !=
+           traceSource.find("? rtgiReferenceR2Sample(pc.frameMaskAndFlags.x, uvec2(texel))") !=
                std::string::npos &&
            traceSource.find("rtgiPixelScrambledCranleyPattersonRotation(") != std::string::npos &&
            pipelineSource.find("traceSettings.temporalSamplingEnabled = (nrdEnabled || rtgiReferenceSampling)") !=
@@ -138,44 +111,12 @@ worldLightWindowSampleParameter(const renderer::contracts::RtgiWorldLightGuideWi
            traceSource.find("frameOffset") == std::string::npos &&
            traceSource.find("layout(set = 1, binding = 17) uniform sampler2D uVoxelLightTexture;") !=
                std::string::npos &&
-           traceSource.find("layout(std430, set = 1, binding = 18) readonly buffer RtgiEmissiveGeometryTable") !=
-               std::string::npos &&
-           traceSource.find("bool rtgiSampleEmissiveDirect") != std::string::npos &&
-           traceSource.find("const uint RTGI_EMISSIVE_DIRECT_SAMPLE_COUNT = 1u;") != std::string::npos &&
-           traceSource.find("const uint RTGI_WORLD_LIGHT_GUIDE_SAMPLE_COUNT = 1u;") != std::string::npos &&
-           traceSource.find("#define RTGI_ENABLE_AUXILIARY_LIGHTING 0") != std::string::npos &&
-           traceSource.find("const uint RTGI_EMISSIVE_DIRECT_PHASE_STRIDE = 32u;") != std::string::npos &&
-           traceSource.find("const uint RTGI_PRIMARY_SAMPLE_COUNT = 1u;") != std::string::npos &&
-           traceSource.find("bool rtgiBuildEmissiveCandidate") != std::string::npos &&
-           traceSource.find("float proposalAreaPdf = triangleProbability / area;") != std::string::npos &&
-           traceSource.find("candidate.targetDensity = emissionLuminance * geometryTerm /") != std::string::npos &&
-           traceSource.find("candidateWeight = candidate.targetDensity / candidate.proposalAreaPdf;") !=
-               std::string::npos &&
-           traceSource.find("rtgiReferenceHammersleySample(pc.frameMaskAndFlags.x + 17u + phase, pixel)") !=
-               std::string::npos &&
-           traceSource.find("rtgiReferenceHammersleySample(pc.frameMaskAndFlags.x + 101u + phase, pixel)") !=
-               std::string::npos &&
-           traceSource.find("sampleRadiance = contribution / candidate.proposalAreaPdf;") != std::string::npos &&
-           traceSource.find("radiance /= float(RTGI_EMISSIVE_DIRECT_SAMPLE_COUNT);") != std::string::npos &&
-           traceSource.find("reservoir") == std::string::npos &&
-           traceSource.find("EmissiveHistory") == std::string::npos &&
-           traceSource.find("emissiveHistory") == std::string::npos &&
-           traceSource.find("bool rtgiEmissiveTriangleRegistered") != std::string::npos &&
-           traceSource.find("bool includeSurfaceEmission") != std::string::npos &&
-           traceSource.find("rtgiEmissiveHitSolidAnglePdf") == std::string::npos &&
-           traceSource.find("RTGI_EMISSIVE_NEE_SAMPLE_COUNT") == std::string::npos &&
-           samplingSource.find("vec2 rtgiUniformTriangleBarycentrics(vec2 sampleValue)") != std::string::npos &&
-           traceSource.find("rtgiUniformTriangleBarycentrics(barycentricSample)") != std::string::npos &&
-           traceSource.find("GPU_MATERIAL_FLAG_DOUBLE_SIDED") != std::string::npos &&
-           traceSource.find("rtgiEmissiveTriangleImportance") == std::string::npos &&
-           traceSource.find("layout(set = 1, binding = 19, rgba16f) uniform writeonly image2D "
-                            "uEmissiveDirectRadiance;") != std::string::npos &&
-           traceSource.find("layout(set = 1, binding = 20, rgba16f) uniform writeonly image2D "
-                            "uCombinedDiffuseRadianceHitDistance;") != std::string::npos &&
-           traceSource.find("vec3 preExposedEmissive = max(preExposedCombined - preExposedIndirect, vec3(0.0));") !=
-               std::string::npos &&
-           traceSource.find("imageStore(uEmissiveDirectRadiance, texel, vec4(preExposedEmissive, 0.0));") !=
-               std::string::npos &&
+           traceSource.find("RTGI_ENABLE_AUXILIARY_LIGHTING") == std::string::npos &&
+           traceSource.find("RtgiEmissiveGeometryTable") == std::string::npos &&
+           traceSource.find("rtgiSampleEmissiveDirect") == std::string::npos &&
+           traceSource.find("rtgiWorldLightGuideWindow") == std::string::npos &&
+           traceSource.find("uEmissiveDirectRadiance") == std::string::npos &&
+           traceSource.find("uCombinedDiffuseRadianceHitDistance") == std::string::npos &&
            traceSource.find("rtgiPrimarySkyVisibility") != std::string::npos &&
            traceSource.find("vec3 rtgiVoxelGeometricNormal(vec3 shadingNormal)") != std::string::npos &&
            traceSource.find("materialKindId(materialAux.materialKind) <= MATERIAL_NETHER_ORE") != std::string::npos &&
@@ -192,22 +133,20 @@ worldLightWindowSampleParameter(const renderer::contracts::RtgiWorldLightGuideWi
            traceSource.find("optional local-light shadow resource must not erase") != std::string::npos &&
            traceSource.find("Local lights are optional secondary transport") != std::string::npos &&
            traceSource.find("uint candidateCount = globalLightCount + cellRange.y;") != std::string::npos &&
-           traceSource.find("rtgiReferenceStratifiedScalar(pc.frameMaskAndFlags.x + phase, uvec2(texel))") !=
+           traceSource.find("rtgiStratifiedLightSample(pc.frameMaskAndFlags.x, uvec2(texel))") !=
                std::string::npos &&
            traceSource.find("uint candidateOrdinal = min(uint(selectionSample * float(candidateCount)), candidateCount - 1u);") !=
                std::string::npos &&
-           traceSource.find("float estimatorWeight = balanceWeight * float(candidateCount);") != std::string::npos &&
+           traceSource.find("float estimatorWeight = float(candidateCount);") != std::string::npos &&
            traceSource.find("for (uint listIndex = 0u; listIndex < globalLightCount; ++listIndex)") ==
                std::string::npos &&
-           counterSource.find("const uint RTGI_TRACE_COUNTER_CONTRACT_VERSION = 3u;") != std::string::npos &&
+           counterSource.find("const uint RTGI_TRACE_COUNTER_CONTRACT_VERSION = 4u;") != std::string::npos &&
            counterSource.find("void rtgiTraceCounterAtomicAdd64(uint lowWord, uint highWord, uint value)") !=
                std::string::npos &&
            counterSource.find("RTGI_TRACE_COUNTER_ERROR_CLASSIFICATION") != std::string::npos &&
-           counterSource.find("RTGI_TRACE_COUNTER_ERROR_EMISSIVE_STATUS") != std::string::npos &&
+           counterSource.find("RTGI_TRACE_COUNTER_ERROR_EMISSIVE_STATUS") == std::string::npos &&
            counterSource.find("RTGI_TRACE_COUNTER_NON_FINITE_LOW, RTGI_TRACE_COUNTER_NON_FINITE_HIGH") !=
                std::string::npos &&
-           counterSource.find("RTGI_TRACE_COUNTER_EMISSIVE_OCCLUDED_LOW") != std::string::npos &&
-           counterSource.find("RTGI_TRACE_COUNTER_EMISSIVE_VISIBLE_LOW") != std::string::npos &&
            counterSource.find("atomicMax(uCounters.words[RTGI_TRACE_COUNTER_PEAK_CANDIDATE]") != std::string::npos &&
            counterSource.find("any(notEqual(pc.renderExtentAndContract.xy, uvec2(imageSize(uValidation))))") !=
                std::string::npos &&
@@ -238,29 +177,14 @@ worldLightWindowSampleParameter(const renderer::contracts::RtgiWorldLightGuideWi
                                "    m_hasPreviousFrameData = false;\n"
                                "    m_rtgiTemporalSampleIndex = 0u;\n"
                                "#if defined(MECRAFT_ENABLE_NRD)\n"
-                               "    m_nrdClearHistory = true;") != std::string::npos &&
-           traceSource.find("float rtgiWorldLightGuideWindowAntiderivative(float cosine") != std::string::npos &&
-           traceSource.find("float rtgiWorldLightGuideWindowWeight(float cosine") != std::string::npos &&
-           traceSource.find("for (uint iteration = 0u; iteration < 12u; ++iteration)") != std::string::npos;
+                               "    m_nrdClearHistory = true;") != std::string::npos;
 }
 } // namespace
 
 int main() {
-    if (!requireTrue(sizeof(renderer::contracts::RtgiEmissiveGeometryRecord) == 32u,
-                     "RTGI emissive geometry record ABI changed")) {
-        return 1;
-    }
     using namespace renderer::contracts;
 
     bool valid = true;
-    const auto triangleBarycentrics = rtgiUniformTriangleBarycentrics(glm::vec2(0.25f, 0.75f));
-    valid = requireTrue(triangleBarycentrics.has_value() &&
-                            glm::length(*triangleBarycentrics - glm::vec2(0.5f, 0.375f)) <= 1.0e-6f &&
-                            (*triangleBarycentrics).x >= 0.0f && (*triangleBarycentrics).y >= 0.0f &&
-                            (*triangleBarycentrics).x + (*triangleBarycentrics).y <= 1.0f &&
-                            !rtgiUniformTriangleBarycentrics(glm::vec2(1.0f, 0.0f)).has_value(),
-                        "RTGI emissive triangle samples must use uniform barycentric coordinates") &&
-            valid;
 #if defined(MECRAFT_ENABLE_NRD)
     const nrd::RelaxSettings defaultRelaxSettings{};
     valid = requireTrue(defaultRelaxSettings.antilagSettings.accelerationAmount > 0.0f &&
@@ -269,8 +193,7 @@ int main() {
             valid;
 #endif
     valid = requireTrue(kRtgiVoxelSurfaceExpansion == 1.0f / 2048.0f && kRtgiMinimumRayOriginBias == 1.0f / 1024.0f &&
-                            kRtgiPrimarySampleCount == 1u && kRtgiEmissiveDirectSampleCount == 1u &&
-                            kRtgiWorldLightGuideSampleCount == 1u && !kRtgiAuxiliaryLightingEnabled &&
+                            kRtgiPrimarySampleCount == 1u &&
                             RtgiSettings{}.minimumRayOriginBias == kRtgiMinimumRayOriginBias,
                         "RTGI ray-origin bias must remain larger than the sealed voxel BLAS shell") &&
             valid;
@@ -328,149 +251,68 @@ int main() {
                         "RTGI pixel scrambling must be deterministic, spatially decorrelated, and frame-varying") &&
             valid;
 
-    const glm::vec2 referenceFirst = rtgiReferenceHammersleySample(0u, glm::uvec2(7u, 11u));
-    const glm::vec2 referenceNext = rtgiReferenceHammersleySample(1u, glm::uvec2(7u, 11u));
-    const glm::vec2 referenceNextBatch = rtgiReferenceHammersleySample(64u, glm::uvec2(7u, 11u));
-    const glm::vec2 referenceAdjacent = rtgiReferenceHammersleySample(0u, glm::uvec2(8u, 11u));
-    std::array<glm::vec2, 64u> referenceSet{};
-    std::array<float, 32u> firstHalfX{};
-    std::array<float, 32u> firstHalfY{};
-    std::array<float, 32u> secondHalfX{};
-    std::array<float, 32u> secondHalfY{};
+    const glm::vec2 referenceFirst = rtgiReferenceR2Sample(0u, glm::uvec2(7u, 11u));
+    const glm::vec2 referenceNext = rtgiReferenceR2Sample(1u, glm::uvec2(7u, 11u));
+    const glm::vec2 referenceFrame64 = rtgiReferenceR2Sample(64u, glm::uvec2(7u, 11u));
+    const glm::vec2 referenceAdjacent = rtgiReferenceR2Sample(0u, glm::uvec2(8u, 11u));
+    constexpr uint32_t kReferenceTestCount = 1024u;
+    std::set<std::pair<float, float>> uniqueReferencePoints;
+    std::vector<float> firstHalfX;
+    std::vector<float> firstHalfY;
+    std::vector<float> secondHalfX;
+    std::vector<float> secondHalfY;
+    firstHalfX.reserve(kReferenceTestCount / 2u);
+    firstHalfY.reserve(kReferenceTestCount / 2u);
+    secondHalfX.reserve(kReferenceTestCount / 2u);
+    secondHalfY.reserve(kReferenceTestCount / 2u);
     bool referenceSetValid = true;
-    for (uint32_t index = 0u; index < referenceSet.size(); ++index) {
-        referenceSet[index] = rtgiReferenceHammersleySample(index, glm::uvec2(7u, 11u));
-        referenceSetValid = referenceSetValid &&
-                            referenceSet[index] == rtgiReferenceHammersleySample(index + 64u, glm::uvec2(7u, 11u)) &&
-                            glm::all(glm::greaterThanEqual(referenceSet[index], glm::vec2(0.0f))) &&
-                            glm::all(glm::lessThan(referenceSet[index], glm::vec2(1.0f)));
-        for (uint32_t previous = 0u; previous < index; ++previous) {
-            referenceSetValid = referenceSetValid && referenceSet[index] != referenceSet[previous];
-        }
-        if (index < 32u) {
-            firstHalfX[index] = referenceSet[index].x;
-            firstHalfY[index] = referenceSet[index].y;
+    for (uint32_t index = 0u; index < kReferenceTestCount; ++index) {
+        const glm::vec2 sample = rtgiReferenceR2Sample(index, glm::uvec2(7u, 11u));
+        referenceSetValid = referenceSetValid && glm::all(glm::greaterThanEqual(sample, glm::vec2(0.0f))) &&
+                            glm::all(glm::lessThan(sample, glm::vec2(1.0f))) &&
+                            uniqueReferencePoints.emplace(sample.x, sample.y).second;
+        if (index < kReferenceTestCount / 2u) {
+            firstHalfX.push_back(sample.x);
+            firstHalfY.push_back(sample.y);
         } else {
-            secondHalfX[index - 32u] = referenceSet[index].x;
-            secondHalfY[index - 32u] = referenceSet[index].y;
+            secondHalfX.push_back(sample.x);
+            secondHalfY.push_back(sample.y);
         }
     }
-    valid = requireTrue(referenceSetValid && referenceFirst == referenceNextBatch && referenceFirst != referenceNext &&
+    valid = requireTrue(referenceSetValid && referenceFirst != referenceFrame64 && referenceFirst != referenceNext &&
                             referenceFirst != referenceAdjacent &&
                             glm::all(glm::greaterThanEqual(referenceFirst, glm::vec2(0.0f))) &&
                             glm::all(glm::lessThan(referenceFirst, glm::vec2(1.0f))),
-                        "RTGI Reference sampling must preserve one complete periodic 64-point Hammersley set") &&
+                        "RTGI Reference R2 sampling must remain unique and non-periodic across 1024+ frames") &&
             valid;
-    valid =
-        requireTrue(maximumCircularGap(firstHalfX) <= 0.062501f && maximumCircularGap(firstHalfY) <= 0.062501f &&
-                        maximumCircularGap(secondHalfX) <= 0.062501f && maximumCircularGap(secondHalfY) <= 0.062501f,
-                    "each 32-sample Reference half must retain full-domain stratification") &&
-        valid;
-
-    std::array<bool, 32u> firstHalfScalarStrata{};
-    std::array<bool, 32u> secondHalfScalarStrata{};
-    std::array<bool, 64u> fullScalarStrata{};
-    bool scalarStrataValid = true;
-    for (uint32_t index = 0u; index < 64u; ++index) {
-        const float sample = rtgiReferenceStratifiedScalar(index, glm::uvec2(7u, 11u));
-        const uint32_t halfStratum = std::min(static_cast<uint32_t>(sample * 32.0f), 31u);
-        const uint32_t fullStratum = std::min(static_cast<uint32_t>(sample * 64.0f), 63u);
-        std::array<bool, 32u>& halfStrata = index < 32u ? firstHalfScalarStrata : secondHalfScalarStrata;
-        scalarStrataValid = scalarStrataValid && sample >= 0.0f && sample < 1.0f && !halfStrata[halfStratum] &&
-                            !fullScalarStrata[fullStratum] &&
-                            sample == rtgiReferenceStratifiedScalar(index + 64u, glm::uvec2(7u, 11u));
-        halfStrata[halfStratum] = true;
-        fullScalarStrata[fullStratum] = true;
-    }
-    valid = requireTrue(scalarStrataValid &&
-                            std::all_of(firstHalfScalarStrata.begin(), firstHalfScalarStrata.end(),
-                                        [](const bool visited) { return visited; }) &&
-                            std::all_of(secondHalfScalarStrata.begin(), secondHalfScalarStrata.end(),
-                                        [](const bool visited) { return visited; }) &&
-                            std::all_of(fullScalarStrata.begin(), fullScalarStrata.end(),
-                                        [](const bool visited) { return visited; }),
-                        "RTGI scalar Reference sampling must exactly stratify both 32-frame halves") &&
+    valid = requireTrue(maximumCircularGap(firstHalfX) <= 0.01f && maximumCircularGap(firstHalfY) <= 0.01f &&
+                            maximumCircularGap(secondHalfX) <= 0.01f && maximumCircularGap(secondHalfY) <= 0.01f,
+                        "each 512-sample Reference half must maintain low-discrepancy coverage") &&
             valid;
 
-    const std::optional<RtgiUniformConeSample> coneSample =
-        rtgiUniformConeSample(glm::vec2(0.25f, 0.75f), glm::vec3(0.0f, 1.0f, 0.0f), 0.8f);
-    const std::optional<RtgiUniformConeSample> sphereSample =
-        rtgiUniformConeSample(glm::vec2(0.25f, 0.75f), glm::vec3(0.0f, 1.0f, 0.0f), -1.0f);
-    valid =
-        requireTrue(coneSample.has_value() && std::abs(glm::length(coneSample->direction) - 1.0f) <= 1.0e-5f &&
-                        glm::dot(coneSample->direction, glm::vec3(0.0f, 1.0f, 0.0f)) >= 0.8f &&
-                        std::abs(coneSample->solidAnglePdf - 1.0f / (2.0f * glm::pi<float>() * 0.2f)) <= 1.0e-5f &&
-                        !rtgiUniformConeSample(glm::vec2(1.0f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f), 0.8f).has_value() &&
-                        !rtgiUniformConeSample(glm::vec2(0.5f), glm::vec3(0.0f), 0.8f).has_value() &&
-                        sphereSample.has_value() &&
-                        std::abs(sphereSample->solidAnglePdf - 1.0f / (4.0f * glm::pi<float>())) <= 1.0e-6f &&
-                        !rtgiUniformConeSample(glm::vec2(0.5f), glm::vec3(0.0f, 1.0f, 0.0f), 1.0f).has_value(),
-                    "RTGI analytic-light cones must preserve their exact solid-angle PDF") &&
-        valid;
-
-    const auto outsideRangeDistribution = makeRtgiWorldLightGuideWindowDistribution(9.0f, 0.04f, 4.0f);
-    const auto insideRangeDistribution = makeRtgiWorldLightGuideWindowDistribution(1.0f, 0.04f, 4.0f);
-    const auto boundaryDistribution = makeRtgiWorldLightGuideWindowDistribution(4.0f, 0.04f, 4.0f);
-    bool worldLightWindowValid =
-        outsideRangeDistribution.has_value() && insideRangeDistribution.has_value() && boundaryDistribution.has_value();
-    if (worldLightWindowValid) {
-        const auto& outside = *outsideRangeDistribution;
-        const auto& inside = *insideRangeDistribution;
-        const auto& boundary = *boundaryDistribution;
-        const float outsideNumericalIntegral = integrateWorldLightWindow(
-            outside.normalizedDistanceSquared, outside.normalizedEmitterRadiusSquared, outside.minimumCosine, 1.0f);
-        const float outsideAnalyticIntegral =
-            rtgiWorldLightGuideWindowAntiderivative(1.0f, outside.normalizedDistanceSquared,
-                                                    outside.normalizedEmitterRadiusSquared) -
-            rtgiWorldLightGuideWindowAntiderivative(outside.minimumCosine, outside.normalizedDistanceSquared,
-                                                    outside.normalizedEmitterRadiusSquared);
-        const float insideNumericalFrontIntegral = integrateWorldLightWindow(
-            inside.normalizedDistanceSquared, inside.normalizedEmitterRadiusSquared, 0.0f, 1.0f);
-        const float insideAnalyticFrontIntegral =
-            rtgiWorldLightGuideWindowAntiderivative(1.0f, inside.normalizedDistanceSquared,
-                                                    inside.normalizedEmitterRadiusSquared) -
-            rtgiWorldLightGuideWindowAntiderivative(0.0f, inside.normalizedDistanceSquared,
-                                                    inside.normalizedEmitterRadiusSquared);
-        const float outsidePdfIntegral = 2.0f * glm::pi<float>() * outside.totalIntegral * outside.pdfScale;
-        const float insidePdfIntegral = 2.0f * glm::pi<float>() * inside.totalIntegral * inside.pdfScale;
-        worldLightWindowValid =
-            outside.minimumCosine > 0.0f && outside.backIntegral == 0.0f && boundary.minimumCosine == 0.0f &&
-            boundary.backIntegral == 0.0f && inside.minimumCosine < 0.0f && inside.backIntegral == 0.0f &&
-            std::abs(outsideAnalyticIntegral - outsideNumericalIntegral) <=
-                3.0e-3f * std::max(1.0f, outsideAnalyticIntegral) &&
-            std::abs(insideAnalyticFrontIntegral - insideNumericalFrontIntegral) <=
-                3.0e-3f * std::max(1.0f, insideAnalyticFrontIntegral) &&
-            std::abs(outsidePdfIntegral - 1.0f) <= 1.0e-5f && std::abs(insidePdfIntegral - 1.0f) <= 1.0e-5f &&
-            rtgiWorldLightGuideWindowPdf(outside, outside.minimumCosine - 0.001f) == 0.0f &&
-            rtgiWorldLightGuideWindowPdf(outside, outside.minimumCosine + 0.01f) > 0.0f &&
-            rtgiWorldLightGuideWindowPdf(inside, -0.5f) == 0.0f &&
-            !makeRtgiWorldLightGuideWindowDistribution(0.0f, 0.04f, 4.0f).has_value();
-        const float outsideInversionTolerance =
-            (1.0f - outside.minimumCosine) / 8192.0f *
-                rtgiWorldLightGuideWindowWeight(1.0f, outside.normalizedDistanceSquared,
-                                                outside.normalizedEmitterRadiusSquared) /
-                outside.totalIntegral +
-            1.0e-4f;
-        const float insideInversionTolerance = rtgiWorldLightGuideWindowWeight(1.0f, inside.normalizedDistanceSquared,
-                                                                               inside.normalizedEmitterRadiusSquared) /
-                                                   (8192.0f * inside.totalIntegral) +
-                                               1.0e-4f;
-        for (const float sample : {0.0f, 0.1f, 0.499f, 0.9f, 0.999999f}) {
-            const auto outsideCosine = rtgiWorldLightGuideWindowSampleCosine(outside, sample);
-            const auto insideCosine = rtgiWorldLightGuideWindowSampleCosine(inside, sample);
-            worldLightWindowValid =
-                worldLightWindowValid && outsideCosine.has_value() && insideCosine.has_value() &&
-                *outsideCosine >= outside.minimumCosine && *outsideCosine < 1.0f &&
-                *insideCosine >= 0.0f && *insideCosine < 1.0f &&
-                std::abs(worldLightWindowSampleParameter(outside, *outsideCosine) - sample) <=
-                    outsideInversionTolerance &&
-                std::abs(worldLightWindowSampleParameter(inside, *insideCosine) - sample) <= insideInversionTolerance;
+    std::vector<float> firstHalfLightSamples;
+    std::vector<float> secondHalfLightSamples;
+    firstHalfLightSamples.reserve(kReferenceTestCount / 2u);
+    secondHalfLightSamples.reserve(kReferenceTestCount / 2u);
+    std::set<float> uniqueLightSamples;
+    bool lightSamplesValid = true;
+    for (uint32_t index = 0u; index < kReferenceTestCount; ++index) {
+        const float sample = rtgiStratifiedLightSample(index, glm::uvec2(7u, 11u));
+        lightSamplesValid =
+            lightSamplesValid && sample >= 0.0f && sample < 1.0f && uniqueLightSamples.insert(sample).second;
+        if (index < kReferenceTestCount / 2u) {
+            firstHalfLightSamples.push_back(sample);
+        } else {
+            secondHalfLightSamples.push_back(sample);
         }
-        worldLightWindowValid =
-            worldLightWindowValid && !rtgiWorldLightGuideWindowSampleCosine(inside, 1.0f).has_value();
     }
-    valid = requireTrue(worldLightWindowValid,
-                        "RTGI finite-range world-light window must match its analytic integral, PDF, and inversion") &&
+    valid = requireTrue(lightSamplesValid &&
+                            rtgiStratifiedLightSample(0u, glm::uvec2(7u, 11u)) !=
+                                rtgiStratifiedLightSample(64u, glm::uvec2(7u, 11u)) &&
+                            maximumCircularGap(firstHalfLightSamples) <= 0.01f &&
+                            maximumCircularGap(secondHalfLightSamples) <= 0.01f,
+                        "RTGI golden-ratio light sampling must remain non-periodic and low-discrepancy across 1024+ "
+                        "frames") &&
             valid;
 
     const std::optional<glm::vec3> pole = rtgiCosineHemisphereDirection(glm::vec2(0.0f), glm::vec3(0.0f, 1.0f, 0.0f));
@@ -551,31 +393,20 @@ int main() {
                             static_cast<uint32_t>(RtgiTraceClassification::NonFinite) == 4u,
                         "RTGI validation classifications must remain stable") &&
             valid;
-    valid = requireTrue(static_cast<uint32_t>(RtgiEmissiveSampleClassification::Inactive) == 0u &&
-                            static_cast<uint32_t>(RtgiEmissiveSampleClassification::NoPositiveWeight) == 1u &&
-                            static_cast<uint32_t>(RtgiEmissiveSampleClassification::SurfaceRejected) == 2u &&
-                            static_cast<uint32_t>(RtgiEmissiveSampleClassification::Occluded) == 3u &&
-                            static_cast<uint32_t>(RtgiEmissiveSampleClassification::Visible) == 4u &&
-                            static_cast<uint32_t>(RtgiEmissiveSampleClassification::Invalid) == 5u,
-                        "RTGI emissive sampling classifications must remain stable") &&
-            valid;
 
     const std::optional<uint32_t> packedValidation =
-        encodeRtgiTraceValidation(RtgiTraceClassification::Hit, RtgiEmissiveSampleClassification::Visible, 17u, 1u);
+        encodeRtgiTraceValidation(RtgiTraceClassification::Hit, 17u, 1u);
     valid =
         requireTrue(
             packedValidation.has_value() &&
                 rtgiTraceValidationClassification(*packedValidation) == RtgiTraceClassification::Hit &&
-                rtgiTraceValidationEmissiveStatus(*packedValidation) == RtgiEmissiveSampleClassification::Visible &&
                 rtgiTraceValidationCandidateCount(*packedValidation) == 17u &&
                 rtgiTraceValidationConfirmedCount(*packedValidation) == 1u &&
-                !encodeRtgiTraceValidation(RtgiTraceClassification::Miss, RtgiEmissiveSampleClassification::Inactive,
-                                           kRtgiTraceValidationCandidateMask + 1u, 0u)
+                !encodeRtgiTraceValidation(RtgiTraceClassification::Miss, kRtgiTraceValidationCandidateMask + 1u, 0u)
                      .has_value() &&
-                !encodeRtgiTraceValidation(RtgiTraceClassification::Miss, RtgiEmissiveSampleClassification::Inactive,
-                                           0u, kRtgiTraceValidationConfirmedMask + 1u)
+                !encodeRtgiTraceValidation(RtgiTraceClassification::Miss, 0u, kRtgiTraceValidationConfirmedMask + 1u)
                      .has_value(),
-            "RTGI validation packing must preserve trace, emissive, and Cutout classifications") &&
+            "RTGI validation packing must preserve trace and Cutout classifications") &&
         valid;
 
     std::array<uint32_t, kRtgiTraceCounterWordCount> counterWords{};
@@ -587,14 +418,11 @@ int main() {
     counterWords[static_cast<size_t>(RtgiTraceCounterWord::PeakConfirmedPerPixel)] = 2u;
     counterWords[static_cast<size_t>(RtgiTraceCounterWord::PixelHigh)] = 1u;
     counterWords[static_cast<size_t>(RtgiTraceCounterWord::SkyHigh)] = 1u;
-    counterWords[static_cast<size_t>(RtgiTraceCounterWord::EmissiveVisibleHigh)] = 1u;
     counterWords[static_cast<size_t>(RtgiTraceCounterWord::ContractVersion)] = kRtgiTraceCounterContractVersion;
     const std::optional<RtgiTraceCounterFrameStats> decodedCounters =
         decodeRtgiTraceCounterReadback(counterWords, 7u, 91u, 65536u, 65536u);
     std::array<uint32_t, kRtgiTraceCounterWordCount> invalidClassificationWords = counterWords;
     invalidClassificationWords[static_cast<size_t>(RtgiTraceCounterWord::SkyHigh)] = 0u;
-    std::array<uint32_t, kRtgiTraceCounterWordCount> invalidEmissiveWords = counterWords;
-    invalidEmissiveWords[static_cast<size_t>(RtgiTraceCounterWord::EmissiveVisibleHigh)] = 0u;
     counterWords[static_cast<size_t>(RtgiTraceCounterWord::InvariantError)] = 1u;
     valid = requireTrue(
                 decodedCounters.has_value() && decodedCounters->sequence == 7u && decodedCounters->frameIndex == 91u &&
@@ -604,14 +432,7 @@ int main() {
                     decodedCounters->skyPixelCount == (uint64_t{1u} << 32u) &&
                     decodedCounters->translucentPixelCount == 0u && decodedCounters->missPixelCount == 0u &&
                     decodedCounters->hitPixelCount == 0u && decodedCounters->nonFinitePixelCount == 0u &&
-                    decodedCounters->emissiveInactivePixelCount == 0u &&
-                    decodedCounters->emissiveNoPositiveWeightPixelCount == 0u &&
-                    decodedCounters->emissiveSurfaceRejectedPixelCount == 0u &&
-                    decodedCounters->emissiveOccludedPixelCount == 0u &&
-                    decodedCounters->emissiveVisiblePixelCount == (uint64_t{1u} << 32u) &&
-                    decodedCounters->emissiveInvalidPixelCount == 0u &&
                     !decodeRtgiTraceCounterReadback(invalidClassificationWords, 8u, 92u, 65536u, 65536u).has_value() &&
-                    !decodeRtgiTraceCounterReadback(invalidEmissiveWords, 8u, 92u, 65536u, 65536u).has_value() &&
                     !decodeRtgiTraceCounterReadback(counterWords, 8u, 92u, 65536u, 65536u).has_value(),
                 "RTGI counter readback must preserve 64-bit classifications and reject broken invariants") &&
             valid;

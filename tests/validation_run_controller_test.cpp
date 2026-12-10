@@ -197,15 +197,21 @@ int main() {
         return 1;
     }
 
-    qualityOptions.validationSampleFrames = app::validation::kRtgiQualityReferenceSpp;
+    qualityOptions.validationSampleFrames = app::validation::kRtgiQualityDefaultReferenceSpp;
     qualityOptions.validationRtgiHdrCaptureMode = ValidationRtgiHdrCaptureMode::Raw;
     qualityOptions.validationRtgiReference = true;
     app::validation::ValidationRunController referenceController;
-    if (!requireTrue(referenceController.configure(qualityOptions), "the V01 64-spp Reference axis must configure") ||
+    if (!requireTrue(referenceController.configure(qualityOptions), "the V01 1024-spp Reference axis must configure") ||
         !requireTrue(referenceController.runtimeRenderSettings().rtgi.enabled &&
                          referenceController.runtimeRenderSettings().rtgi.referenceSamplingEnabled &&
                          !referenceController.runtimeRenderSettings().nrd.enabled,
                      "Reference capture must advance raw RTGI samples with NRD disabled")) {
+        return 1;
+    }
+    qualityOptions.validationSampleFrames = 2048u;
+    app::validation::ValidationRunController mismatchedReferenceController;
+    if (!requireTrue(!mismatchedReferenceController.configure(qualityOptions),
+                     "Reference capture must reject sample counts that do not match the profile reference_spp")) {
         return 1;
     }
 

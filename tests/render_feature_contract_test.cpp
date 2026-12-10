@@ -98,12 +98,20 @@ int main() {
         return 1;
     }
 
+    const RenderFeatureStatus currentProbeGrid =
+        evaluateRenderFeature(RenderProfile::VulkanModern, RhiBackend::Vulkan, capabilities, completeBuild,
+                              currentImplementedRenderFeatureMask(), RenderFeature::ReflectionProbeGrid);
+    if (!requireTrue(currentProbeGrid.available(),
+                     "Reflection Probe Grid must be marked implemented in the Vulkan modern profile")) {
+        return 1;
+    }
+
     const RenderProfileStatus currentVulkan =
         evaluateRenderProfile(RenderProfile::VulkanModern, RhiBackend::Vulkan, capabilities, completeBuild,
                               currentImplementedRenderFeatureMask());
     if (!requireTrue(currentVulkan.code == RenderFeatureStatusCode::ImplementationPending,
                      "the current Vulkan modern profile must report unfinished integration") ||
-        !requireTrue(currentVulkan.blockingFeature == RenderFeature::ReflectionProbeGrid,
+        !requireTrue(currentVulkan.blockingFeature == RenderFeature::MultiLayerTransparency,
                      "profile evaluation must return the first deterministic blocker")) {
         return 1;
     }

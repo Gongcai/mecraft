@@ -1614,6 +1614,11 @@ void ModelSceneAppState::render(const double frameTime) {
         const app::validation::ValidationRenderClock validationClock = m_deps.validationRun.currentRenderClock();
         const RenderFrameClock clock{validationClock.frameIndex, validationClock.deltaTimeSeconds,
                                      validationClock.renderTimeSeconds, validationClock.renderTimeSeconds};
+        const bool rtgiHdrCaptureRequested =
+            !validationFrame->rtgiRawCapturePath.empty() || !validationFrame->nrdDiffuseCapturePath.empty() ||
+            !validationFrame->rtgiLeakageNormalCapturePath.empty() ||
+            !validationFrame->rtgiLeakageViewZCapturePath.empty();
+        m_scene.setRtgiValidationCaptureRequested(rtgiHdrCaptureRequested);
         if (!m_scene.renderViewport(view, projection, camera.getPosition(), m_cameraNearPlane, m_cameraFarPlane,
                                     camera.getFOV(), clock)) {
             m_deps.validationRun.fail(app::validation::ValidationRunError::RenderFailed, m_scene.lastError());
@@ -1739,6 +1744,7 @@ void ModelSceneAppState::render(const double frameTime) {
     }
     ImGuizmo::BeginFrame();
     buildEditorUi();
+    m_scene.setRtgiValidationCaptureRequested(false);
     if (m_scene.viewportWidth() != 0u &&
         !m_scene.renderViewport(m_view, m_projection, cameraPosition(), m_cameraNearPlane, m_cameraFarPlane, 55.0f,
                                 RenderFrameClock{Time::getFrameIndex(), static_cast<float>(frameTime),

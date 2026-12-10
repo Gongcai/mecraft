@@ -46,7 +46,6 @@ public:
     /// @param settings Current shadow, SSAO, and post-process settings.
     /// @param targets Persistent GBuffer inputs and scene-lighting output.
     /// @param rtgiDiffuseView Vulkan RTGI indirect diffuse texture, ignored only when encoding is Disabled.
-    /// @param rtgiEmissiveDirectView Current-frame pre-exposed emissive direct texture.
     /// @param rtgiEncoding Exact indirect RTGI signal encoding consumed by the fragment shader.
     /// @param rtgiRadianceScale Scale converting indirect RTGI into the pre-exposed scene HDR domain.
     /// @param clusteredLightingBindGroup Consumer descriptor set for this frame's build slot.
@@ -55,9 +54,8 @@ public:
     /// @return True when resources were prepared and lighting commands were recorded.
     [[nodiscard]] bool execute(RhiCommandList& commandList, const FrameContext& ctx, const RenderSettings& settings,
                                DeferredRenderTargets& targets, RhiTextureViewHandle rtgiDiffuseView,
-                               RhiTextureViewHandle rtgiEmissiveDirectView, RtgiDiffuseEncoding rtgiEncoding,
-                               float rtgiRadianceScale, RhiBindGroupHandle clusteredLightingBindGroup,
-                               uint32_t clusteredActiveLightCount,
+                               RtgiDiffuseEncoding rtgiEncoding, float rtgiRadianceScale,
+                               RhiBindGroupHandle clusteredLightingBindGroup, uint32_t clusteredActiveLightCount,
                                const renderer::contracts::ClusterGrid& clusteredGrid);
 
 private:
@@ -65,7 +63,7 @@ private:
     bool ensureExternalTextureViews(RhiDevice& rhiDevice);
     bool ensureTextureView(RhiDevice& rhiDevice, RhiTextureHandle texture, RhiTextureFormat format,
                            RhiTextureHandle& viewTexture, RhiTextureViewHandle& textureView);
-    bool ensureRhiBindGroup(RhiDevice& rhiDevice, const std::array<RhiTextureViewHandle, 22>& views,
+    bool ensureRhiBindGroup(RhiDevice& rhiDevice, const std::array<RhiTextureViewHandle, 21>& views,
                             uint32_t textureCount);
     void destroyRhiBindGroup();
     void destroyExternalTextureViews();
@@ -99,7 +97,7 @@ private:
     RhiShaderHandle m_fragmentShader;
     RhiPipelineHandle m_pipeline;
     RhiBindGroupHandle m_bindGroup;
-    std::array<RhiTextureViewHandle, 22> m_boundViews = {};
+    std::array<RhiTextureViewHandle, 21> m_boundViews = {};
     uint32_t m_boundViewCount = 0u;
 };
 

@@ -219,6 +219,9 @@ public:
     /// @return True when the settings are supported by standalone scene resources.
     [[nodiscard]] bool setRenderSettings(const RenderSettings& settings);
 
+    /// Controls whether subsequent frames export non-aliased RTGI HDR validation outputs.
+    void setRtgiValidationCaptureRequested(bool requested);
+
     /// Returns the active model viewport renderer configuration.
     [[nodiscard]] const RenderSettings& renderSettings() const;
     [[nodiscard]] bool isFsr1Supported() const;

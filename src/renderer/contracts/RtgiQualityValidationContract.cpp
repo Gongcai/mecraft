@@ -15,7 +15,8 @@ constexpr double kLuminanceGreen = 0.7152;
 constexpr double kLuminanceBlue = 0.0722;
 constexpr double kSsimLuminanceStability = 0.01 * 0.01;
 constexpr double kSsimContrastStability = 0.03 * 0.03;
-constexpr double kRelativeErrorDenominator = 1.0e-4;
+constexpr double kLeakageVisibleContrastFloor = 1.0e-4;
+constexpr uint32_t kSsimKernelSize = kRtgiSsimWindowRadius * 2u + 1u;
 
 struct LuminanceErrorSample final {
     double relative = 0.0;
@@ -25,6 +26,78 @@ struct LuminanceErrorSample final {
     uint32_t x = 0u;
     uint32_t y = 0u;
 };
+
+[[nodiscard]] std::array<double, kSsimKernelSize> buildGaussianKernel1D() {
+    std::array<double, kSsimKernelSize> kernel{};
+    const double invTwoSigmaSq = 1.0 / (2.0 * kRtgiSsimGaussianSigma * kRtgiSsimGaussianSigma);
+    double sum = 0.0;
+    for (uint32_t index = 0u; index < kSsimKernelSize; ++index) {
+        const double offset = static_cast<double>(index) - static_cast<double>(kRtgiSsimWindowRadius);
+        kernel[index] = std::exp(-(offset * offset) * invTwoSigmaSq);
+        sum += kernel[index];
+    }
+    for (double& weight : kernel) {
+        weight /= sum;
+    }
+    return kernel;
+}
+
+/// Applies separable 1D horizontal then vertical Gaussian filtering in double precision.
+/// Uses exact valid interior windows when both dimensions are at least 11x11, and
+/// boundary-renormalized truncated windows for smaller synthetic ROIs.
+void gaussianBlur2D(const std::vector<double>& input, const uint32_t width, const uint32_t height,
+                    const std::array<double, kSsimKernelSize>& kernel, const bool validInteriorOnly,
+                    std::vector<double>& scratch, std::vector<double>& output) {
+    const int32_t radius = static_cast<int32_t>(kRtgiSsimWindowRadius);
+    const int32_t w = static_cast<int32_t>(width);
+    const int32_t h = static_cast<int32_t>(height);
+    scratch.assign(static_cast<size_t>(width) * height, 0.0);
+    output.assign(static_cast<size_t>(width) * height, 0.0);
+
+    const int32_t xBegin = validInteriorOnly ? radius : 0;
+    const int32_t xEnd = validInteriorOnly ? (w - radius) : w;
+    for (int32_t y = 0; y < h; ++y) {
+        const size_t rowOffset = static_cast<size_t>(y) * width;
+        for (int32_t x = xBegin; x < xEnd; ++x) {
+            double accum = 0.0;
+            double weightSum = 0.0;
+            const int32_t kMin = std::max(-radius, -x);
+            const int32_t kMax = std::min(radius, w - 1 - x);
+            for (int32_t k = kMin; k <= kMax; ++k) {
+                const double weight = kernel[static_cast<size_t>(k + radius)];
+                accum += input[rowOffset + static_cast<size_t>(x + k)] * weight;
+                weightSum += weight;
+            }
+            scratch[rowOffset + static_cast<size_t>(x)] = accum / weightSum;
+        }
+    }
+
+    const int32_t yBegin = validInteriorOnly ? radius : 0;
+    const int32_t yEnd = validInteriorOnly ? (h - radius) : h;
+    for (int32_t y = yBegin; y < yEnd; ++y) {
+        const int32_t kMin = std::max(-radius, -y);
+        const int32_t kMax = std::min(radius, h - 1 - y);
+        double weightSum = 0.0;
+        for (int32_t k = kMin; k <= kMax; ++k) {
+            weightSum += kernel[static_cast<size_t>(k + radius)];
+        }
+        const double invWeightSum = 1.0 / weightSum;
+        const size_t outRow = static_cast<size_t>(y) * width;
+        for (int32_t x = xBegin; x < xEnd; ++x) {
+            double accum = 0.0;
+            for (int32_t k = kMin; k <= kMax; ++k) {
+                const double weight = kernel[static_cast<size_t>(k + radius)];
+                accum += scratch[static_cast<size_t>(y + k) * width + static_cast<size_t>(x)] * weight;
+            }
+            output[outRow + static_cast<size_t>(x)] = accum * invWeightSum;
+        }
+    }
+}
+
+[[nodiscard]] double toneMapExposureNormalized(const double linearLuminance, const double exposureScale) {
+    const double exposed = std::max(0.0, linearLuminance * exposureScale);
+    return exposed / (1.0 + exposed);
+}
 
 [[nodiscard]] bool validExtent(const RtgiLinearImage& image) {
     const uint64_t pixelCount = static_cast<uint64_t>(image.width) * image.height;
@@ -149,42 +222,107 @@ RtgiQualityMetricError compareRtgiLinearReference(const RtgiLinearImage& denoise
         return referenceError;
     }
 
-    const double pixelCount = static_cast<double>(roi.width) * roi.height;
+    const size_t roiPixelCount = static_cast<size_t>(roi.width) * roi.height;
+    const double pixelCount = static_cast<double>(roiPixelCount);
+    std::vector<double> denoisedLum(roiPixelCount);
+    std::vector<double> referenceLum(roiPixelCount);
     double denoisedSum = 0.0;
     double referenceSum = 0.0;
-    double denoisedSquareSum = 0.0;
-    double referenceSquareSum = 0.0;
-    double productSum = 0.0;
-    std::vector<LuminanceErrorSample> errors;
-    errors.reserve(static_cast<size_t>(roi.width) * roi.height);
-    uint64_t denominatorFloorPixelCount = 0u;
-    for (uint32_t y = roi.y; y < roi.y + roi.height; ++y) {
-        for (uint32_t x = roi.x; x < roi.x + roi.width; ++x) {
-            const double denoisedLuminance = luminance(denoised.pixels[pixelIndex(denoised, x, y)]);
-            const double referenceLuminance = luminance(reference.pixels[pixelIndex(reference, x, y)]);
-            denoisedSum += denoisedLuminance;
-            referenceSum += referenceLuminance;
-            denoisedSquareSum += denoisedLuminance * denoisedLuminance;
-            referenceSquareSum += referenceLuminance * referenceLuminance;
-            productSum += denoisedLuminance * referenceLuminance;
-            const double absoluteError = std::abs(denoisedLuminance - referenceLuminance);
-            errors.push_back({absoluteError / std::max(referenceLuminance, kRelativeErrorDenominator), absoluteError,
-                              denoisedLuminance, referenceLuminance, x, y});
-            denominatorFloorPixelCount += referenceLuminance < kRelativeErrorDenominator ? 1u : 0u;
+    for (uint32_t localY = 0u; localY < roi.height; ++localY) {
+        const uint32_t y = roi.y + localY;
+        const size_t rowOffset = static_cast<size_t>(localY) * roi.width;
+        for (uint32_t localX = 0u; localX < roi.width; ++localX) {
+            const uint32_t x = roi.x + localX;
+            const double dLum = luminance(denoised.pixels[pixelIndex(denoised, x, y)]);
+            const double rLum = luminance(reference.pixels[pixelIndex(reference, x, y)]);
+            denoisedLum[rowOffset + localX] = dLum;
+            referenceLum[rowOffset + localX] = rLum;
+            denoisedSum += dLum;
+            referenceSum += rLum;
         }
     }
+
     const double denoisedMean = denoisedSum / pixelCount;
     const double referenceMean = referenceSum / pixelCount;
-    const double inverseSampleCount = pixelCount > 1.0 ? 1.0 / (pixelCount - 1.0) : 0.0;
-    const double denoisedVariance =
-        std::max(0.0, (denoisedSquareSum - pixelCount * denoisedMean * denoisedMean) * inverseSampleCount);
-    const double referenceVariance =
-        std::max(0.0, (referenceSquareSum - pixelCount * referenceMean * referenceMean) * inverseSampleCount);
-    const double covariance = (productSum - pixelCount * denoisedMean * referenceMean) * inverseSampleCount;
-    metrics.luminanceSsim =
-        ((2.0 * denoisedMean * referenceMean + kSsimLuminanceStability) * (2.0 * covariance + kSsimContrastStability)) /
-        ((denoisedMean * denoisedMean + referenceMean * referenceMean + kSsimLuminanceStability) *
-         (denoisedVariance + referenceVariance + kSsimContrastStability));
+    const double meanFloor = std::max(referenceMean, kRtgiMeanLuminanceFloor);
+    const double relativeAnchorFloor = std::max(kRtgiRelativeErrorMeanScale * referenceMean, kRtgiMeanLuminanceFloor);
+    const double exposureScale = referenceMean > kRtgiMeanLuminanceFloor ? (kRtgiSsimMiddleGrayTarget / referenceMean)
+                                                                         : 1.0;
+
+    metrics.comparedMeanLuminance = denoisedMean;
+    metrics.referenceMeanLuminance = referenceMean;
+    metrics.meanLuminanceRelativeBias = std::abs(denoisedMean - referenceMean) / meanFloor;
+    metrics.relativeErrorAnchorFloor = relativeAnchorFloor;
+    metrics.exposureNormalizationScale = exposureScale;
+
+    std::vector<LuminanceErrorSample> errors;
+    errors.reserve(roiPixelCount);
+    std::vector<double> toneMappedD(roiPixelCount);
+    std::vector<double> toneMappedR(roiPixelCount);
+    std::vector<double> toneMappedD2(roiPixelCount);
+    std::vector<double> toneMappedR2(roiPixelCount);
+    std::vector<double> toneMappedDR(roiPixelCount);
+    uint64_t denominatorFloorPixelCount = 0u;
+    for (uint32_t localY = 0u; localY < roi.height; ++localY) {
+        const size_t rowOffset = static_cast<size_t>(localY) * roi.width;
+        for (uint32_t localX = 0u; localX < roi.width; ++localX) {
+            const size_t idx = rowOffset + localX;
+            const double dLum = denoisedLum[idx];
+            const double rLum = referenceLum[idx];
+            const double absoluteError = std::abs(dLum - rLum);
+            errors.push_back({absoluteError / std::max(rLum, relativeAnchorFloor), absoluteError, dLum, rLum,
+                              roi.x + localX, roi.y + localY});
+            denominatorFloorPixelCount += rLum < relativeAnchorFloor ? 1u : 0u;
+
+            const double tmD = toneMapExposureNormalized(dLum, exposureScale);
+            const double tmR = toneMapExposureNormalized(rLum, exposureScale);
+            toneMappedD[idx] = tmD;
+            toneMappedR[idx] = tmR;
+            toneMappedD2[idx] = tmD * tmD;
+            toneMappedR2[idx] = tmR * tmR;
+            toneMappedDR[idx] = tmD * tmR;
+        }
+    }
+
+    const std::array<double, kSsimKernelSize> kernel = buildGaussianKernel1D();
+    const bool validInteriorOnly = roi.width >= kSsimKernelSize && roi.height >= kSsimKernelSize;
+    std::vector<double> scratch;
+    std::vector<double> muD;
+    std::vector<double> muR;
+    std::vector<double> muD2;
+    std::vector<double> muR2;
+    std::vector<double> muDR;
+    gaussianBlur2D(toneMappedD, roi.width, roi.height, kernel, validInteriorOnly, scratch, muD);
+    gaussianBlur2D(toneMappedR, roi.width, roi.height, kernel, validInteriorOnly, scratch, muR);
+    gaussianBlur2D(toneMappedD2, roi.width, roi.height, kernel, validInteriorOnly, scratch, muD2);
+    gaussianBlur2D(toneMappedR2, roi.width, roi.height, kernel, validInteriorOnly, scratch, muR2);
+    gaussianBlur2D(toneMappedDR, roi.width, roi.height, kernel, validInteriorOnly, scratch, muDR);
+
+    const uint32_t yBegin = validInteriorOnly ? kRtgiSsimWindowRadius : 0u;
+    const uint32_t yEnd = validInteriorOnly ? (roi.height - kRtgiSsimWindowRadius) : roi.height;
+    const uint32_t xBegin = validInteriorOnly ? kRtgiSsimWindowRadius : 0u;
+    const uint32_t xEnd = validInteriorOnly ? (roi.width - kRtgiSsimWindowRadius) : roi.width;
+    double ssimSum = 0.0;
+    uint64_t ssimWindowCount = 0u;
+    for (uint32_t localY = yBegin; localY < yEnd; ++localY) {
+        const size_t rowOffset = static_cast<size_t>(localY) * roi.width;
+        for (uint32_t localX = xBegin; localX < xEnd; ++localX) {
+            const size_t idx = rowOffset + localX;
+            const double mD = muD[idx];
+            const double mR = muR[idx];
+            const double varD = std::max(0.0, muD2[idx] - mD * mD);
+            const double varR = std::max(0.0, muR2[idx] - mR * mR);
+            const double covDR = muDR[idx] - mD * mR;
+            const double numerator =
+                (2.0 * mD * mR + kSsimLuminanceStability) * (2.0 * covDR + kSsimContrastStability);
+            const double denominator =
+                (mD * mD + mR * mR + kSsimLuminanceStability) * (varD + varR + kSsimContrastStability);
+            ssimSum += numerator / denominator;
+            ++ssimWindowCount;
+        }
+    }
+    metrics.luminanceSsim = ssimWindowCount != 0u ? (ssimSum / static_cast<double>(ssimWindowCount)) : 0.0;
+
     const size_t p50Index = static_cast<size_t>(std::ceil(0.50 * errors.size())) - 1u;
     const size_t p95Index = static_cast<size_t>(std::ceil(0.95 * errors.size())) - 1u;
     std::sort(errors.begin(), errors.end(), [](const LuminanceErrorSample& lhs, const LuminanceErrorSample& rhs) {
@@ -293,7 +431,7 @@ RtgiQualityMetricError calculateRtgiLeakageBand(const RtgiLinearImage& denoised,
                         luminance(reference.pixels[pixelIndex(reference, neighborX, neighborY)]);
                     const double contrast = std::abs(currentReference - neighborReference);
                     const double visibleContrast =
-                        std::max(kRelativeErrorDenominator,
+                        std::max(kLeakageVisibleContrastFloor,
                                  kRtgiLeakageRelativeErrorThreshold * std::max(currentReference, neighborReference));
                     if (contrast > visibleContrast) {
                         const double leakageThreshold = kRtgiLeakageRelativeErrorThreshold * contrast;
@@ -311,16 +449,66 @@ RtgiQualityMetricError calculateRtgiLeakageBand(const RtgiLinearImage& denoised,
         }
     }
 
-    for (const uint8_t boundaryPixel : boundary) {
-        if (boundaryPixel != 0u) {
+    constexpr int32_t kExpansionX[4] = {-1, 1, 0, 0};
+    constexpr int32_t kExpansionY[4] = {0, 0, -1, 1};
+    constexpr uint32_t kMaxSearchDistance = kRtgiLeakageMaximumBandWidthPixels + 1u;
+
+    // Count the continuous surface neighborhood within kMaxSearchDistance of every geometric boundary pixel.
+    std::vector<uint8_t> inBoundaryNeighborhood(roiPixelCount, 0u);
+    std::deque<std::pair<size_t, uint32_t>> neighborhoodQueue;
+    for (size_t index = 0u; index < roiPixelCount; ++index) {
+        if (boundary[index] != 0u) {
             ++metrics.boundaryPixelCount;
+            inBoundaryNeighborhood[index] = 1u;
+            ++metrics.boundaryNeighborhoodPixelCount;
+            neighborhoodQueue.emplace_back(index, 0u);
         }
     }
+    while (!neighborhoodQueue.empty()) {
+        const auto [currentIndex, distance] = neighborhoodQueue.front();
+        neighborhoodQueue.pop_front();
+        if (distance >= kMaxSearchDistance) {
+            continue;
+        }
+        const uint32_t localX = static_cast<uint32_t>(currentIndex % roi.width);
+        const uint32_t localY = static_cast<uint32_t>(currentIndex / roi.width);
+        const uint32_t x = roi.x + localX;
+        const uint32_t y = roi.y + localY;
+        const float currentDepth = viewZ.pixels[pixelIndex(viewZ, x, y)].x;
+        const glm::vec3 currentNormal = worldNormal.pixels[pixelIndex(worldNormal, x, y)];
+        for (size_t neighborIndex = 0u; neighborIndex < 4u; ++neighborIndex) {
+            const int32_t neighborX = static_cast<int32_t>(localX) + kExpansionX[neighborIndex];
+            const int32_t neighborY = static_cast<int32_t>(localY) + kExpansionY[neighborIndex];
+            if (neighborX < 0 || neighborY < 0 || neighborX >= static_cast<int32_t>(roi.width) ||
+                neighborY >= static_cast<int32_t>(roi.height)) {
+                continue;
+            }
+            const size_t neighbor = static_cast<size_t>(neighborY) * roi.width + static_cast<uint32_t>(neighborX);
+            if (inBoundaryNeighborhood[neighbor] != 0u) {
+                continue;
+            }
+            const uint32_t neighborPixelX = roi.x + static_cast<uint32_t>(neighborX);
+            const uint32_t neighborPixelY = roi.y + static_cast<uint32_t>(neighborY);
+            const float neighborDepth = viewZ.pixels[pixelIndex(viewZ, neighborPixelX, neighborPixelY)].x;
+            const double relativeDepthDifference =
+                std::abs(static_cast<double>(currentDepth) - neighborDepth) /
+                std::max(std::min(static_cast<double>(currentDepth), static_cast<double>(neighborDepth)), 1.0e-4);
+            const glm::vec3 neighborNormal =
+                worldNormal.pixels[pixelIndex(worldNormal, neighborPixelX, neighborPixelY)];
+            if (relativeDepthDifference > kRtgiLeakageDepthDiscontinuityThreshold ||
+                glm::dot(currentNormal, neighborNormal) < kRtgiLeakageNormalDotThreshold) {
+                continue;
+            }
+            inBoundaryNeighborhood[neighbor] = 1u;
+            ++metrics.boundaryNeighborhoodPixelCount;
+            neighborhoodQueue.emplace_back(neighbor, distance + 1u);
+        }
+    }
+
+    std::vector<uint32_t> seedMaxBandWidth(roiPixelCount, 0u);
     std::array<std::vector<double>, 2u> visitedThreshold{
         std::vector<double>(roiPixelCount, std::numeric_limits<double>::infinity()),
         std::vector<double>(roiPixelCount, std::numeric_limits<double>::infinity())};
-    constexpr int32_t kExpansionX[4] = {-1, 1, 0, 0};
-    constexpr int32_t kExpansionY[4] = {0, 0, -1, 1};
     while (!queue.empty()) {
         const LeakageFrontier frontier = queue.front();
         queue.pop_front();
@@ -337,33 +525,34 @@ RtgiQualityMetricError calculateRtgiLeakageBand(const RtgiLinearImage& denoised,
                                    luminance(reference.pixels[pixelIndex(reference, x, y)]);
         const bool leakage = frontier.positiveError ? signedError > frontier.threshold
                                                     : signedError < -frontier.threshold;
-        if (leakage) {
-            if (countedLeakage[frontier.index] == 0u) {
-                countedLeakage[frontier.index] = 1u;
-                ++metrics.leakagePixelCount;
-            }
-            if (metrics.leakagePixelCount == 1u || frontier.distance > metrics.maximumBandWidthPixels) {
-                metrics.maximumBandWidthPixels = frontier.distance;
-                metrics.maximumBandX = x;
-                metrics.maximumBandY = y;
-                metrics.maximumBandSeedX = roi.x + static_cast<uint32_t>(frontier.seedIndex % roi.width);
-                metrics.maximumBandSeedY = roi.y + static_cast<uint32_t>(frontier.seedIndex / roi.width);
-                metrics.maximumBandOppositeSeedX =
-                    roi.x + static_cast<uint32_t>(frontier.oppositeSeedIndex % roi.width);
-                metrics.maximumBandOppositeSeedY =
-                    roi.y + static_cast<uint32_t>(frontier.oppositeSeedIndex / roi.width);
-                metrics.denoisedLuminanceAtMaximum =
-                    luminance(denoised.pixels[pixelIndex(denoised, x, y)]);
-                metrics.referenceLuminanceAtMaximum =
-                    luminance(reference.pixels[pixelIndex(reference, x, y)]);
-                metrics.seedReferenceLuminanceAtMaximum = frontier.seedReferenceLuminance;
-                metrics.oppositeSeedReferenceLuminanceAtMaximum = frontier.oppositeSeedReferenceLuminance;
-                metrics.seedRelativeDepthDifferenceAtMaximum = frontier.seedRelativeDepthDifference;
-                metrics.seedNormalDotAtMaximum = frontier.seedNormalDot;
-                metrics.positiveErrorAtMaximum = frontier.positiveError;
-            }
+        // Only pixels that exhibit directional leakage themselves may expand a connected leakage band.
+        if (!leakage) {
+            continue;
         }
-        if (frontier.distance >= kRtgiLeakageMaximumBandWidthPixels + 1u) {
+        if (countedLeakage[frontier.index] == 0u) {
+            countedLeakage[frontier.index] = 1u;
+            ++metrics.leakagePixelCount;
+        }
+        seedMaxBandWidth[frontier.seedIndex] = std::max(seedMaxBandWidth[frontier.seedIndex], frontier.distance);
+        if (metrics.leakagePixelCount == 1u || frontier.distance > metrics.maximumBandWidthPixels) {
+            metrics.maximumBandWidthPixels = frontier.distance;
+            metrics.maximumBandX = x;
+            metrics.maximumBandY = y;
+            metrics.maximumBandSeedX = roi.x + static_cast<uint32_t>(frontier.seedIndex % roi.width);
+            metrics.maximumBandSeedY = roi.y + static_cast<uint32_t>(frontier.seedIndex / roi.width);
+            metrics.maximumBandOppositeSeedX =
+                roi.x + static_cast<uint32_t>(frontier.oppositeSeedIndex % roi.width);
+            metrics.maximumBandOppositeSeedY =
+                roi.y + static_cast<uint32_t>(frontier.oppositeSeedIndex / roi.width);
+            metrics.denoisedLuminanceAtMaximum = luminance(denoised.pixels[pixelIndex(denoised, x, y)]);
+            metrics.referenceLuminanceAtMaximum = luminance(reference.pixels[pixelIndex(reference, x, y)]);
+            metrics.seedReferenceLuminanceAtMaximum = frontier.seedReferenceLuminance;
+            metrics.oppositeSeedReferenceLuminanceAtMaximum = frontier.oppositeSeedReferenceLuminance;
+            metrics.seedRelativeDepthDifferenceAtMaximum = frontier.seedRelativeDepthDifference;
+            metrics.seedNormalDotAtMaximum = frontier.seedNormalDot;
+            metrics.positiveErrorAtMaximum = frontier.positiveError;
+        }
+        if (frontier.distance >= kMaxSearchDistance) {
             continue;
         }
         for (size_t neighborIndex = 0u; neighborIndex < 4u; ++neighborIndex) {
@@ -402,6 +591,23 @@ RtgiQualityMetricError calculateRtgiLeakageBand(const RtgiLinearImage& denoised,
                              frontier.positiveError});
         }
     }
+
+    if (metrics.boundaryPixelCount != 0u) {
+        std::vector<uint32_t> boundaryWidths;
+        boundaryWidths.reserve(static_cast<size_t>(metrics.boundaryPixelCount));
+        for (size_t index = 0u; index < roiPixelCount; ++index) {
+            if (boundary[index] != 0u) {
+                boundaryWidths.push_back(seedMaxBandWidth[index]);
+            }
+        }
+        const size_t p99Index = static_cast<size_t>(std::ceil(0.99 * boundaryWidths.size())) - 1u;
+        std::nth_element(boundaryWidths.begin(), boundaryWidths.begin() + p99Index, boundaryWidths.end());
+        metrics.bandWidthP99Pixels = boundaryWidths[p99Index];
+    }
+    metrics.leakedNeighborhoodRatio = metrics.boundaryNeighborhoodPixelCount != 0u
+                                          ? static_cast<double>(metrics.leakagePixelCount) /
+                                                static_cast<double>(metrics.boundaryNeighborhoodPixelCount)
+                                          : 0.0;
     return RtgiQualityMetricError::None;
 }
 

@@ -52,7 +52,7 @@ int main(const int argc, const char* const* argv) {
         return 1;
     }
     std::cout << "RTGI quality report written: " << request.reportOutputPath << '\n'
-              << "64 spp reference written: " << request.referenceOutputPath << '\n'
+              << "Converged reference written: " << request.referenceOutputPath << '\n'
               << "Available metrics passed: " << (summary.availableMetricsPassed ? "true" : "false") << '\n'
               << "Complete static gate passed: " << (summary.completeStaticGatePassed ? "true" : "false") << '\n';
     return 0;

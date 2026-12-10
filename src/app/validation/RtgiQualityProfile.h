@@ -12,9 +12,18 @@
 namespace app::validation {
 
 inline constexpr const char* kRtgiQualityProfileKind = "mecraft.rtgi_quality_profiles";
-inline constexpr uint32_t kRtgiQualityProfileVersion = 2u;
+inline constexpr uint32_t kRtgiQualityProfileVersion = 3u;
 inline constexpr uint32_t kRtgiQualitySequenceFrameCount = 32u;
-inline constexpr uint32_t kRtgiQualityReferenceSpp = 64u;
+inline constexpr uint32_t kRtgiQualityMinimumReferenceSpp = 1024u;
+inline constexpr uint32_t kRtgiQualityDefaultReferenceSpp = 1024u;
+inline constexpr uint32_t kRtgiQualityMaximumReferenceSpp = 4096u;
+
+/// Validates that a reference sample count lies within the converged high-spp half-split contract.
+/// @param spp Offline reference sample count per pixel.
+/// @return True when spp is even and within [1024, 4096].
+[[nodiscard]] constexpr bool validRtgiQualityReferenceSpp(const uint32_t spp) {
+    return spp >= kRtgiQualityMinimumReferenceSpp && spp <= kRtgiQualityMaximumReferenceSpp && (spp % 2u) == 0u;
+}
 
 /// Describes one versioned static RTGI quality measurement region.
 struct RtgiQualityProfile final {
@@ -25,6 +34,7 @@ struct RtgiQualityProfile final {
     double cameraTimeSeconds = 0.0;
     uint32_t captureWidth = 0u;
     uint32_t captureHeight = 0u;
+    uint32_t referenceSpp = kRtgiQualityDefaultReferenceSpp;
     renderer::contracts::RtgiValidationRoi roi;
 };
 

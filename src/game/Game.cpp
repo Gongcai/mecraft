@@ -219,6 +219,7 @@ bool Game::renderFrame(const float frameTime) {
     if (m_captureScreenshotOnNextFrame && m_validationCapturePath.has_value()) {
         return false;
     }
+    bool rtgiHdrCaptureRequested = false;
     // Set validation capture callback before UI overlay.
     if (m_validationCapturePath.has_value() || m_validationRtgiRawCapturePath.has_value() ||
         m_validationNrdDiffuseCapturePath.has_value() || m_validationLeakageNormalCapturePath.has_value() ||
@@ -230,6 +231,8 @@ bool Game::renderFrame(const float frameTime) {
             std::move(m_validationLeakageNormalCapturePath);
         const std::optional<std::filesystem::path> leakageViewZCapturePath =
             std::move(m_validationLeakageViewZCapturePath);
+        rtgiHdrCaptureRequested = rawCapturePath.has_value() || denoisedCapturePath.has_value() ||
+                                  leakageNormalCapturePath.has_value() || leakageViewZCapturePath.has_value();
         m_validationCapturePath.reset();
         m_validationRtgiRawCapturePath.reset();
         m_validationNrdDiffuseCapturePath.reset();
@@ -334,6 +337,10 @@ bool Game::renderFrame(const float frameTime) {
     } else if (m_captureScreenshotOnNextFrame) {
         m_captureScreenshotOnNextFrame = false;
         m_frameOrchestrator->setPreUiCallback([this]() { captureExitScreenshot(); });
+    }
+
+    if (m_renderRuntime) {
+        m_renderRuntime->renderScene().setRtgiValidationCaptureRequested(rtgiHdrCaptureRequested);
     }
 
     // G5: Delegate frame rendering to orchestrator

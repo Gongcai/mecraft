@@ -115,13 +115,14 @@ bool validateAppLaunchOptions(const AppLaunchOptions& options, std::string& erro
     }
     if (!options.validationRtgiQualityProfile.empty()) {
         const bool validReference = options.validationRtgiReference &&
-                                    options.validationSampleFrames == app::validation::kRtgiQualityReferenceSpp &&
+                                    app::validation::validRtgiQualityReferenceSpp(options.validationSampleFrames) &&
                                     options.validationRtgiHdrCaptureMode == ValidationRtgiHdrCaptureMode::Raw;
         const bool validSequence = !options.validationRtgiReference &&
                                    options.validationSampleFrames == app::validation::kRtgiQualitySequenceFrameCount &&
                                    options.validationRtgiHdrCaptureMode == ValidationRtgiHdrCaptureMode::RawAndDenoised;
         if (!validReference && !validSequence) {
-            error = "RTGI quality profiles require either 32 raw_and_denoised samples or 64 raw reference samples";
+            error = "RTGI quality profiles require either 32 raw_and_denoised samples or an even 1024..4096 raw "
+                    "reference sample count";
             return false;
         }
     } else if (options.validationRtgiReference) {

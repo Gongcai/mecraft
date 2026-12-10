@@ -60,12 +60,9 @@ RgPassHandle RtgiSignalPackPass::addGraphPass(RenderGraph& graph, const FrameCon
         settings.diffuseRoughness > 1.0f || !std::isfinite(ctx.preExposure) || ctx.preExposure <= 0.0f ||
         !std::isfinite(ctx.previousPreExposure) || ctx.previousPreExposure <= 0.0f ||
         !resources.rawDiffuseRadianceHitDistance.isValid() || !resources.depth.isValid() ||
-        !resources.relaxDiffuseRadianceHitDistance.isValid() || !resources.reblurDiffuseRadianceHitDistance.isValid() ||
-        !resources.validation.isValid() ||
+        !resources.packedDiffuseRadianceHitDistance.isValid() || !resources.validation.isValid() ||
         (settings.method != Method::Relax && settings.method != Method::Reblur) ||
-        sameHandle(resources.rawDiffuseRadianceHitDistance, resources.relaxDiffuseRadianceHitDistance) ||
-        sameHandle(resources.rawDiffuseRadianceHitDistance, resources.reblurDiffuseRadianceHitDistance) ||
-        sameHandle(resources.relaxDiffuseRadianceHitDistance, resources.reblurDiffuseRadianceHitDistance)) {
+        sameHandle(resources.rawDiffuseRadianceHitDistance, resources.packedDiffuseRadianceHitDistance)) {
         return {};
     }
 
@@ -75,14 +72,12 @@ RgPassHandle RtgiSignalPackPass::addGraphPass(RenderGraph& graph, const FrameCon
     pack.dependsOn(dependency)
         .readTexture(resources.rawDiffuseRadianceHitDistance, RhiResourceState::ShaderRead)
         .readTexture(resources.depth, RhiResourceState::DepthRead)
-        .writeTexture(resources.relaxDiffuseRadianceHitDistance, RhiResourceState::ShaderWrite)
-        .writeTexture(resources.reblurDiffuseRadianceHitDistance, RhiResourceState::ShaderWrite)
+        .writeTexture(resources.packedDiffuseRadianceHitDistance, RhiResourceState::ShaderWrite)
         .readWriteTexture(resources.validation, RhiResourceState::ShaderWrite)
         .setExecute([this, frame, settings, frameResources](RgPassContext& pass) {
             const PackViews views{pass.textureView(frameResources.rawDiffuseRadianceHitDistance),
                                   pass.textureView(frameResources.depth),
-                                  pass.textureView(frameResources.relaxDiffuseRadianceHitDistance),
-                                  pass.textureView(frameResources.reblurDiffuseRadianceHitDistance),
+                                  pass.textureView(frameResources.packedDiffuseRadianceHitDistance),
                                   pass.textureView(frameResources.validation)};
             return recordPack(pass.commandList(), *frame, settings, views);
         });
@@ -192,7 +187,6 @@ bool RtgiSignalPackPass::ensurePipeline(RhiDevice& rhiDevice, const Method metho
     layoutDesc.entries.push_back({1u, RhiBindingType::CombinedTextureSampler, rhiFlag(RhiShaderStage::Compute), 1u});
     layoutDesc.entries.push_back({2u, RhiBindingType::StorageTexture, rhiFlag(RhiShaderStage::Compute), 1u});
     layoutDesc.entries.push_back({3u, RhiBindingType::StorageTexture, rhiFlag(RhiShaderStage::Compute), 1u});
-    layoutDesc.entries.push_back({4u, RhiBindingType::StorageTexture, rhiFlag(RhiShaderStage::Compute), 1u});
     m_bindGroupLayout = rhiDevice.createBindGroupLayout(layoutDesc);
     if (!m_bindGroupLayout.isValid()) {
         destroyRhiResources();
@@ -228,20 +222,16 @@ bool RtgiSignalPackPass::ensurePipeline(RhiDevice& rhiDevice, const Method metho
 
 bool RtgiSignalPackPass::ensureBindGroup(RhiDevice& rhiDevice, const PackViews& views, const uint32_t width,
                                          const uint32_t height) {
-    const std::array<RhiTextureViewHandle, 5u> boundViews{views.rawDiffuseRadianceHitDistance, views.depth,
-                                                          views.relaxDiffuseRadianceHitDistance,
-                                                          views.reblurDiffuseRadianceHitDistance, views.validation};
-    if (sameHandle(boundViews[0], boundViews[2]) || sameHandle(boundViews[0], boundViews[3]) ||
-        sameHandle(boundViews[2], boundViews[3]) ||
+    const std::array<RhiTextureViewHandle, 4u> boundViews{views.rawDiffuseRadianceHitDistance, views.depth,
+                                                          views.packedDiffuseRadianceHitDistance, views.validation};
+    if (sameHandle(boundViews[0], boundViews[2]) ||
         !textureViewMatches(rhiDevice, boundViews[0], RhiTextureFormat::Rgba16Float, RhiTextureUsage::Sampled, width,
                             height) ||
         !textureViewMatches(rhiDevice, boundViews[1], RhiTextureFormat::Depth32Float, RhiTextureUsage::Sampled, width,
                             height) ||
         !textureViewMatches(rhiDevice, boundViews[2], RhiTextureFormat::Rgba16Float, RhiTextureUsage::Storage, width,
                             height) ||
-        !textureViewMatches(rhiDevice, boundViews[3], RhiTextureFormat::Rgba16Float, RhiTextureUsage::Storage, width,
-                            height) ||
-        !textureViewMatches(rhiDevice, boundViews[4], RhiTextureFormat::Rg32Uint, RhiTextureUsage::Storage, width,
+        !textureViewMatches(rhiDevice, boundViews[3], RhiTextureFormat::Rg32Uint, RhiTextureUsage::Storage, width,
                             height)) {
         return false;
     }

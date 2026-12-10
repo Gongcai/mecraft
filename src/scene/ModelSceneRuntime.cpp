@@ -2247,6 +2247,12 @@ bool ModelSceneRuntime::setRenderSettings(const RenderSettings& settings) {
     return true;
 }
 
+void ModelSceneRuntime::setRtgiValidationCaptureRequested(const bool requested) {
+    if (m_deferredRenderer) {
+        m_deferredRenderer->setRtgiValidationCaptureRequested(requested);
+    }
+}
+
 const RenderSettings& ModelSceneRuntime::renderSettings() const {
     if (!m_deferredRenderer) {
         std::abort();

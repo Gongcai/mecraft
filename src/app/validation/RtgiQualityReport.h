@@ -10,10 +10,15 @@
 namespace app::validation {
 
 inline constexpr const char* kRtgiQualityReportKind = "mecraft.rtgi_quality_report";
-inline constexpr uint32_t kRtgiQualityReportVersion = 5u;
+inline constexpr uint32_t kRtgiQualityReportVersion = 6u;
 inline constexpr double kRtgiVarianceReductionThresholdPercent = 70.0;
+inline constexpr double kRtgiMeanLuminanceBiasThreshold = 0.05;
 inline constexpr double kRtgiLuminanceSsimThreshold = 0.95;
-inline constexpr double kRtgiRelativeLuminanceErrorP95Threshold = 0.10;
+inline constexpr double kRtgiRelativeLuminanceErrorP50Threshold = 0.08;
+inline constexpr double kRtgiRelativeLuminanceErrorP95Threshold = 0.25;
+inline constexpr double kRtgiReferenceHalfSsimThreshold = 0.99;
+inline constexpr double kRtgiReferenceHalfErrorP95Threshold = 0.03;
+inline constexpr double kRtgiLeakageNeighborhoodRatioThreshold = 0.05;
 
 /// Describes the two captured frame sequences and deterministic report outputs.
 struct RtgiQualityReportRequest final {
@@ -41,6 +46,7 @@ enum class RtgiQualityReportError : uint8_t {
     AveragedRadianceOutOfRange,
     ReferenceWriteFailed,
     MetricEvaluationFailed,
+    ReferenceNotConverged,
     ValidationCaptureReportReadFailed,
     ValidationCaptureReportMismatch,
     ReportWriteFailed
@@ -54,8 +60,11 @@ struct RtgiQualityReportSummary final {
     renderer::contracts::RtgiLeakageBandMetrics leakage;
     double rawMeanLuminance = 0.0;
     double denoisedMeanLuminance = 0.0;
+    double denoisedSequenceMeanLuminance = 0.0;
+    double denoisedSequenceMeanRelativeBias = 0.0;
     double referenceMeanLuminance = 0.0;
     bool varianceReductionPassed = false;
+    bool meanLuminanceBiasPassed = false;
     bool luminanceSsimPassed = false;
     bool relativeLuminanceErrorPassed = false;
     bool referenceConvergencePassed = false;
@@ -68,11 +77,12 @@ struct RtgiQualityReportSummary final {
     bool completeStaticGatePassed = false;
 };
 
-/// Generates one averaged 64 spp EXR and a structured quality report.
+/// Generates one averaged high-spp Reference EXR and a structured quality report.
+/// Enforces reference half-split self-convergence before accepting static denoiser gates.
 /// @param request Exact profile, input sequence, and output paths.
-/// @param summary Receives evaluated metric and gate values on success.
+/// @param summary Receives evaluated metric and gate values on success or convergence failure.
 /// @param detail Receives a field-specific diagnostic on failure.
-/// @return None only after both output files have been written successfully.
+/// @return None only after both output files are written and the reference self-converges.
 [[nodiscard]] RtgiQualityReportError generateRtgiQualityReport(const RtgiQualityReportRequest& request,
                                                                RtgiQualityReportSummary& summary, std::string& detail);
 

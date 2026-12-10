@@ -13,19 +13,7 @@ namespace renderer::contracts {
 /// Stable per-pixel classifications written by the raw RTGI validation image.
 enum class RtgiTraceClassification : uint32_t { Sky = 0u, Translucent = 1u, Miss = 2u, Hit = 3u, NonFinite = 4u };
 
-/// Stable per-pixel outcomes of registered emissive-triangle sampling.
-enum class RtgiEmissiveSampleClassification : uint32_t {
-    Inactive = 0u,
-    NoPositiveWeight = 1u,
-    SurfaceRejected = 2u,
-    Occluded = 3u,
-    Visible = 4u,
-    Invalid = 5u
-};
-
 inline constexpr uint32_t kRtgiTraceValidationClassificationMask = 0x7u;
-inline constexpr uint32_t kRtgiTraceValidationEmissiveStatusShift = 3u;
-inline constexpr uint32_t kRtgiTraceValidationEmissiveStatusMask = 0x7u;
 inline constexpr uint32_t kRtgiTraceValidationCandidateShift = 8u;
 inline constexpr uint32_t kRtgiTraceValidationCandidateMask = 0xfffu;
 inline constexpr uint32_t kRtgiTraceValidationConfirmedShift = 20u;
@@ -36,21 +24,7 @@ inline constexpr uint32_t kRtgiSecondaryLightingTerrainNormalMapBit = 1u << 0u;
 inline constexpr uint32_t kRtgiSecondaryLightingTerrainSpecularMapBit = 1u << 1u;
 inline constexpr float kRtgiMetallicDiffuseTransportFloor = 0.35f;
 inline constexpr uint32_t kRtgiPrimarySampleCount = 1u;
-inline constexpr uint32_t kRtgiEmissiveDirectSampleCount = 1u;
-inline constexpr uint32_t kRtgiWorldLightGuideSampleCount = 1u;
-inline constexpr bool kRtgiAuxiliaryLightingEnabled = false;
-inline constexpr uint32_t kRtgiTraceCounterContractVersion = 3u;
-
-/// One immutable emissive triangle used by RTGI next-event sampling.
-/// The integer fields identify the TLAS instance, instance-local geometry, and
-/// primitive. The floating-point fields store the normalized CDF, selection
-/// probability, and world-space area.
-struct alignas(16) RtgiEmissiveGeometryRecord final {
-    glm::uvec4 instanceGeometryPrimitiveCount{0u};
-    glm::vec4 cumulativeProbabilityArea{0.0f};
-};
-
-static_assert(sizeof(RtgiEmissiveGeometryRecord) == 32u);
+inline constexpr uint32_t kRtgiTraceCounterContractVersion = 4u;
 
 /// Stable word offsets written by the RTGI validation-image reduction shader.
 enum class RtgiTraceCounterWord : size_t {
@@ -74,18 +48,6 @@ enum class RtgiTraceCounterWord : size_t {
     HitHigh,
     NonFiniteLow,
     NonFiniteHigh,
-    EmissiveInactiveLow,
-    EmissiveInactiveHigh,
-    EmissiveNoPositiveWeightLow,
-    EmissiveNoPositiveWeightHigh,
-    EmissiveSurfaceRejectedLow,
-    EmissiveSurfaceRejectedHigh,
-    EmissiveOccludedLow,
-    EmissiveOccludedHigh,
-    EmissiveVisibleLow,
-    EmissiveVisibleHigh,
-    EmissiveInvalidLow,
-    EmissiveInvalidHigh,
     Count
 };
 
@@ -114,12 +76,6 @@ struct RtgiTraceCounterFrameStats final {
     uint64_t missPixelCount = 0u;
     uint64_t hitPixelCount = 0u;
     uint64_t nonFinitePixelCount = 0u;
-    uint64_t emissiveInactivePixelCount = 0u;
-    uint64_t emissiveNoPositiveWeightPixelCount = 0u;
-    uint64_t emissiveSurfaceRejectedPixelCount = 0u;
-    uint64_t emissiveOccludedPixelCount = 0u;
-    uint64_t emissiveVisiblePixelCount = 0u;
-    uint64_t emissiveInvalidPixelCount = 0u;
     uint32_t peakCandidateCountPerPixel = 0u;
     uint32_t peakConfirmedCountPerPixel = 0u;
 };
@@ -192,92 +148,20 @@ static_assert(sizeof(RtgiSecondaryLightingParams) == 128u);
 /// @return Pixel-scrambled low-discrepancy rotation in the half-open interval [0, 1).
 [[nodiscard]] glm::vec2 rtgiPixelScrambledCranleyPattersonRotation(uint32_t frameIndex, const glm::uvec2& pixel);
 
-/// Produces one randomized low-discrepancy Reference sample from a complete
-/// periodic 64-point Hammersley set. A six-bit parity partition gives both
-/// 32-sample halves balanced dyadic coverage, and validation warmup cannot
-/// change the set.
+/// Produces one unbounded, shift-invariant 2D R2 low-discrepancy sample using exact
+/// 32-bit fixed-point arithmetic mirrored in GLSL. Suitable for arbitrarily large
+/// converged offline reference accumulations without 64-frame repetition.
 /// @param frameIndex Consecutive rendered frame index.
-/// @param pixel Pixel coordinate used to derive an independent set rotation.
+/// @param pixel Pixel coordinate used to derive an independent toroidal offset.
 /// @return Two values in the half-open interval [0, 1).
-[[nodiscard]] glm::vec2 rtgiReferenceHammersleySample(uint32_t frameIndex, const glm::uvec2& pixel);
+[[nodiscard]] glm::vec2 rtgiReferenceR2Sample(uint32_t frameIndex, const glm::uvec2& pixel);
 
-/// Produces one scalar stratum from the Reference sequence without applying a
-/// continuous rotation. Each 32-frame half covers every one of 32 strata,
-/// and the complete 64-frame batch covers every one of 64 strata.
+/// Produces one unbounded 1D golden-ratio low-discrepancy scalar sample using exact
+/// 32-bit fixed-point arithmetic mirrored in GLSL for stochastic light selection.
 /// @param frameIndex Consecutive rendered frame index.
-/// @param pixel Pixel coordinate used to derive an independent permutation.
-/// @return Center of one stratum in the half-open interval [0, 1).
-[[nodiscard]] float rtgiReferenceStratifiedScalar(uint32_t frameIndex, const glm::uvec2& pixel);
-
-/// Maps one two-dimensional sample to uniform barycentric coordinates on a triangle.
-/// @param sample Two values in the half-open interval [0, 1).
-/// @return The second and third vertex weights, or no value when the sample is invalid.
-[[nodiscard]] std::optional<glm::vec2> rtgiUniformTriangleBarycentrics(const glm::vec2& sample);
-
-/// One uniform solid-angle cone sample and its probability density.
-struct RtgiUniformConeSample final {
-    glm::vec3 direction{0.0f};
-    float solidAnglePdf = 0.0f;
-};
-
-/// Maps one two-dimensional sample to a uniform solid-angle cone.
-/// @param sample Two values in the half-open interval [0, 1).
-/// @param axis Finite non-zero world-space cone axis.
-/// @param minimumCosine Cosine of the cone boundary in the interval [-1, 1).
-/// @return Unit direction and reciprocal cone solid angle, or no value when the contract is invalid.
-[[nodiscard]] std::optional<RtgiUniformConeSample> rtgiUniformConeSample(const glm::vec2& sample, const glm::vec3& axis,
-                                                                         float minimumCosine);
-
-/// Finite-range angular distribution used to guide one analytic world light.
-/// The proposal is restricted to directions that advance toward the light;
-/// the cosine-hemisphere estimator retains the complementary support.
-struct RtgiWorldLightGuideWindowDistribution final {
-    float minimumCosine = 0.0f;
-    float normalizedDistanceSquared = 0.0f;
-    float normalizedEmitterRadiusSquared = 0.0f;
-    float frontIntegral = 0.0f;
-    float backIntegral = 0.0f;
-    float totalIntegral = 0.0f;
-    float pdfScale = 0.0f;
-};
-
-/// Evaluates the analytic integral of the finite-range angular window.
-/// @param cosine Axis cosine in the closed interval [0, 1].
-/// @param normalizedDistanceSquared Squared primary-to-light distance divided by squared light range.
-/// @param normalizedEmitterRadiusSquared Squared emitter radius divided by squared light range.
-/// @return Indefinite integral value whose derivative is rtgiWorldLightGuideWindowWeight.
-[[nodiscard]] float rtgiWorldLightGuideWindowAntiderivative(float cosine, float normalizedDistanceSquared,
-                                                            float normalizedEmitterRadiusSquared);
-
-/// Evaluates the unnormalized finite-range angular window.
-/// @param cosine Axis cosine in the closed interval [0, 1].
-/// @param normalizedDistanceSquared Squared primary-to-light distance divided by squared light range.
-/// @param normalizedEmitterRadiusSquared Squared emitter radius divided by squared light range.
-/// @return Positive angular weight for a valid finite light configuration.
-[[nodiscard]] float rtgiWorldLightGuideWindowWeight(float cosine, float normalizedDistanceSquared,
-                                                    float normalizedEmitterRadiusSquared);
-
-/// Builds the normalized finite-range angular distribution mirrored by the GLSL world-light sampler.
-/// @param distanceSquared Squared distance from the primary point to the light center.
-/// @param emitterRadiusSquared Squared finite emitter radius.
-/// @param rangeSquared Squared finite light influence range.
-/// @return Normalized angular distribution, or no value when the physical inputs are invalid.
-[[nodiscard]] std::optional<RtgiWorldLightGuideWindowDistribution>
-makeRtgiWorldLightGuideWindowDistribution(float distanceSquared, float emitterRadiusSquared, float rangeSquared);
-
-/// Evaluates the solid-angle PDF of a finite-range world-light guide proposal.
-/// @param distribution Valid distribution produced by makeRtgiWorldLightGuideWindowDistribution.
-/// @param cosine Cosine between the proposal direction and the primary-to-light axis.
-/// @return Solid-angle density, including zero outside the forward finite-influence support.
-[[nodiscard]] float rtgiWorldLightGuideWindowPdf(const RtgiWorldLightGuideWindowDistribution& distribution,
-                                                 float cosine);
-
-/// Inverts the finite-range angular CDF using the fixed 12-iteration GLSL search.
-/// @param distribution Valid distribution produced by makeRtgiWorldLightGuideWindowDistribution.
-/// @param sampleValue Scalar sample in the half-open interval [0, 1).
-/// @return Axis cosine selected by the mirrored GLSL sampler, or no value for an invalid contract.
-[[nodiscard]] std::optional<float>
-rtgiWorldLightGuideWindowSampleCosine(const RtgiWorldLightGuideWindowDistribution& distribution, float sampleValue);
+/// @param pixel Pixel coordinate used to derive an independent offset.
+/// @return One scalar value in the half-open interval [0, 1).
+[[nodiscard]] float rtgiStratifiedLightSample(uint32_t frameIndex, const glm::uvec2& pixel);
 
 /// Maps one two-dimensional sample to a cosine-weighted world-space hemisphere direction.
 /// @param sample Two values in the half-open interval [0, 1).
@@ -290,25 +174,17 @@ rtgiWorldLightGuideWindowSampleCosine(const RtgiWorldLightGuideWindowDistributio
 /// @return Signed dominant axis, or no value when the input is invalid.
 [[nodiscard]] std::optional<glm::vec3> rtgiVoxelGeometricNormal(const glm::vec3& shadingNormal);
 
-/// Packs one per-pixel trace classification, emissive outcome, and Cutout counters into 32 bits.
+/// Packs one per-pixel trace classification and Cutout counters into 32 bits.
 /// @param classification Stable raw-trace result classification.
-/// @param emissiveStatus Registered emissive-triangle sampling outcome.
 /// @param candidateCount Number of non-opaque triangle candidates evaluated by the ray query.
 /// @param confirmedCount Number of candidates explicitly confirmed after material alpha testing.
 /// @return Packed validation word, or no value when either counter exceeds its 12-bit field.
 [[nodiscard]] std::optional<uint32_t> encodeRtgiTraceValidation(RtgiTraceClassification classification,
-                                                                RtgiEmissiveSampleClassification emissiveStatus,
                                                                 uint32_t candidateCount, uint32_t confirmedCount);
 
 /// Decodes the stable trace classification stored in bits 0 through 2.
 [[nodiscard]] constexpr RtgiTraceClassification rtgiTraceValidationClassification(const uint32_t packed) {
     return static_cast<RtgiTraceClassification>(packed & kRtgiTraceValidationClassificationMask);
-}
-
-/// Decodes the registered emissive-triangle outcome stored in bits 3 through 5.
-[[nodiscard]] constexpr RtgiEmissiveSampleClassification rtgiTraceValidationEmissiveStatus(const uint32_t packed) {
-    return static_cast<RtgiEmissiveSampleClassification>((packed >> kRtgiTraceValidationEmissiveStatusShift) &
-                                                         kRtgiTraceValidationEmissiveStatusMask);
 }
 
 /// Decodes the Cutout Candidate count stored in bits 8 through 19.

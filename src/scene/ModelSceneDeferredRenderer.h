@@ -79,6 +79,9 @@ public:
     /// @param settings Complete deferred renderer configuration for subsequent frames.
     void setSettings(const RenderSettings& settings);
 
+    /// Controls whether subsequent frames export non-aliased RTGI HDR validation outputs.
+    void setRtgiValidationCaptureRequested(bool requested);
+
     /// Returns the renderer configuration supported by a new standalone scene.
     [[nodiscard]] static RenderSettings defaultSettings();
 

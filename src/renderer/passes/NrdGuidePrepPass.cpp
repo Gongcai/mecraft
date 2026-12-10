@@ -62,8 +62,8 @@ RgPassHandle NrdGuidePrepPass::addGraphPass(RenderGraph& graph, const FrameConte
         settings.denoisingRange <= 0.0f || !resources.depth.isValid() || !resources.normalAo.isValid() ||
         !resources.material.isValid() || !resources.velocity.isValid() || !resources.motion.isValid() ||
         !resources.normalRoughness.isValid() || !resources.viewZ.isValid() ||
-        !resources.reprojectionCoverage.isValid() || !resources.leakageNormal.isValid() ||
-        !resources.leakageViewZ.isValid()) {
+        !resources.reprojectionCoverage.isValid() ||
+        (settings.writeLeakageGuides && (!resources.leakageNormal.isValid() || !resources.leakageViewZ.isValid()))) {
         return {};
     }
 
@@ -78,18 +78,25 @@ RgPassHandle NrdGuidePrepPass::addGraphPass(RenderGraph& graph, const FrameConte
         .writeTexture(resources.motion, RhiResourceState::ShaderWrite)
         .writeTexture(resources.normalRoughness, RhiResourceState::ShaderWrite)
         .writeTexture(resources.viewZ, RhiResourceState::ShaderWrite)
-        .writeTexture(resources.reprojectionCoverage, RhiResourceState::ShaderWrite)
-        .writeTexture(resources.leakageNormal, RhiResourceState::ShaderWrite)
-        .writeTexture(resources.leakageViewZ, RhiResourceState::ShaderWrite)
-        .setExecute([this, frame, settings, frameResources](RgPassContext& pass) {
-            const GuideViews views{
-                pass.textureView(frameResources.depth),    pass.textureView(frameResources.normalAo),
-                pass.textureView(frameResources.material), pass.textureView(frameResources.velocity),
-                pass.textureView(frameResources.motion),   pass.textureView(frameResources.normalRoughness),
-                pass.textureView(frameResources.viewZ),    pass.textureView(frameResources.reprojectionCoverage),
-                pass.textureView(frameResources.leakageNormal), pass.textureView(frameResources.leakageViewZ)};
-            return recordGuide(pass.commandList(), *frame, settings, views);
-        });
+        .writeTexture(resources.reprojectionCoverage, RhiResourceState::ShaderWrite);
+    if (settings.writeLeakageGuides) {
+        guide.writeTexture(resources.leakageNormal, RhiResourceState::ShaderWrite)
+            .writeTexture(resources.leakageViewZ, RhiResourceState::ShaderWrite);
+    }
+    guide.setExecute([this, frame, settings, frameResources](RgPassContext& pass) {
+        const GuideViews views{
+            pass.textureView(frameResources.depth),
+            pass.textureView(frameResources.normalAo),
+            pass.textureView(frameResources.material),
+            pass.textureView(frameResources.velocity),
+            pass.textureView(frameResources.motion),
+            pass.textureView(frameResources.normalRoughness),
+            pass.textureView(frameResources.viewZ),
+            pass.textureView(frameResources.reprojectionCoverage),
+            settings.writeLeakageGuides ? pass.textureView(frameResources.leakageNormal) : RhiTextureViewHandle{},
+            settings.writeLeakageGuides ? pass.textureView(frameResources.leakageViewZ) : RhiTextureViewHandle{}};
+        return recordGuide(pass.commandList(), *frame, settings, views);
+    });
     return guide.handle();
 }
 
@@ -112,8 +119,9 @@ bool NrdGuidePrepPass::recordGuide(RhiCommandList& commandList, const FrameConte
         glm::inverse(currentViewRotation) * inverseProjection;
     const TemporalExtent extent = ctx.temporalExtents.renderExtent;
     if (ctx.shared == nullptr || ctx.shared->rhiDevice == nullptr || !finiteMatrix(inverseProjection) ||
-        !finiteMatrix(currentClipToPreviousView) || !ensurePipeline(*ctx.shared->rhiDevice) ||
-        !ensureBindGroup(*ctx.shared->rhiDevice, views, extent.width, extent.height)) {
+        !finiteMatrix(currentClipToPreviousView) ||
+        !ensurePipeline(*ctx.shared->rhiDevice, settings.writeLeakageGuides) ||
+        !ensureBindGroup(*ctx.shared->rhiDevice, settings.writeLeakageGuides, views, extent.width, extent.height)) {
         return false;
     }
 
@@ -125,11 +133,12 @@ bool NrdGuidePrepPass::recordGuide(RhiCommandList& commandList, const FrameConte
                   settings.historyValid ? 1.0f : 0.0f);
     pushConstants.flags.x = settings.useVoxelGeometricNormal ? 1.0f : 0.0f;
 
+    const PipelineVariant& variant = settings.writeLeakageGuides ? m_leakageVariant : m_standardVariant;
     const GpuTimerSegmentToken gpuTimer = ctx.debugService != nullptr
                                               ? ctx.debugService->beginGpuTimer(commandList, GpuTimerPass::NrdGuidePrep)
                                               : GpuTimerSegmentToken{};
-    commandList.setComputePipeline(m_pipeline);
-    commandList.setBindGroup(0u, m_bindGroup);
+    commandList.setComputePipeline(variant.pipeline);
+    commandList.setBindGroup(0u, variant.bindGroup);
     commandList.pushConstants(&pushConstants, sizeof(pushConstants), rhiFlag(RhiShaderStage::Compute));
     commandList.dispatch((extent.width + 7u) / 8u, (extent.height + 7u) / 8u, 1u);
     if (ctx.debugService != nullptr) {
@@ -143,84 +152,97 @@ bool NrdGuidePrepPass::recordGuide(RhiCommandList& commandList, const FrameConte
     return true;
 }
 
-bool NrdGuidePrepPass::ensurePipeline(RhiDevice& rhiDevice) {
+bool NrdGuidePrepPass::ensurePipeline(RhiDevice& rhiDevice, const bool writeLeakageGuides) {
     if (m_rhiDevice != nullptr && m_rhiDevice != &rhiDevice) {
         destroyRhiResources();
     }
-    if (m_pipeline.isValid()) {
-        return true;
-    }
     m_rhiDevice = &rhiDevice;
 
-    const std::optional<std::string> source = renderer::rhi::loadShaderSource("assets/shaders/nrd_guide_prep.comp");
+    if (!m_sampler.isValid()) {
+        RhiSamplerDesc samplerDesc;
+        samplerDesc.minFilter = RhiFilter::Nearest;
+        samplerDesc.magFilter = RhiFilter::Nearest;
+        samplerDesc.mipmapMode = RhiMipmapMode::Nearest;
+        samplerDesc.addressU = RhiAddressMode::ClampToEdge;
+        samplerDesc.addressV = RhiAddressMode::ClampToEdge;
+        samplerDesc.addressW = RhiAddressMode::ClampToEdge;
+        m_sampler = rhiDevice.createSampler(samplerDesc);
+        if (!m_sampler.isValid()) {
+            destroyRhiResources();
+            return false;
+        }
+    }
+
+    PipelineVariant& variant = writeLeakageGuides ? m_leakageVariant : m_standardVariant;
+    if (variant.pipeline.isValid()) {
+        return true;
+    }
+
+    renderer::rhi::RhiShaderSourceOptions sourceOptions;
+    if (writeLeakageGuides) {
+        sourceOptions.preprocessorDefinitions.emplace_back("MECRAFT_NRD_GUIDE_PREP_LEAKAGE_GUIDES");
+    }
+    const std::optional<std::string> source =
+        renderer::rhi::loadShaderSource("assets/shaders/nrd_guide_prep.comp", sourceOptions);
     if (!source.has_value()) {
-        destroyRhiResources();
+        destroyPipelineVariant(variant);
         return false;
     }
     RhiShaderDesc shaderDesc;
-    shaderDesc.debugName = "NRD.GuidePrep.Compute";
+    shaderDesc.debugName = writeLeakageGuides ? "NRD.GuidePrep.Leakage.Compute" : "NRD.GuidePrep.Compute";
     shaderDesc.stage = RhiShaderStage::Compute;
     shaderDesc.source = source->c_str();
     shaderDesc.sourceSize = source->size();
-    m_shader = rhiDevice.createShader(shaderDesc);
-    if (!m_shader.isValid()) {
-        destroyRhiResources();
+    variant.shader = rhiDevice.createShader(shaderDesc);
+    if (!variant.shader.isValid()) {
+        destroyPipelineVariant(variant);
         return false;
     }
 
-    RhiSamplerDesc samplerDesc;
-    samplerDesc.minFilter = RhiFilter::Nearest;
-    samplerDesc.magFilter = RhiFilter::Nearest;
-    samplerDesc.mipmapMode = RhiMipmapMode::Nearest;
-    samplerDesc.addressU = RhiAddressMode::ClampToEdge;
-    samplerDesc.addressV = RhiAddressMode::ClampToEdge;
-    samplerDesc.addressW = RhiAddressMode::ClampToEdge;
-    m_sampler = rhiDevice.createSampler(samplerDesc);
-    if (!m_sampler.isValid()) {
-        destroyRhiResources();
-        return false;
-    }
-
+    const uint32_t bindingCount = writeLeakageGuides ? 10u : 8u;
     RhiBindGroupLayoutDesc layoutDesc;
-    layoutDesc.debugName = "NRD.GuidePrep.BindGroupLayout";
+    layoutDesc.debugName = writeLeakageGuides ? "NRD.GuidePrep.Leakage.BindGroupLayout" : "NRD.GuidePrep.BindGroupLayout";
     for (uint32_t binding = 0u; binding < 4u; ++binding) {
         layoutDesc.entries.push_back(
             {binding, RhiBindingType::CombinedTextureSampler, rhiFlag(RhiShaderStage::Compute), 1u});
     }
-    for (uint32_t binding = 4u; binding < 10u; ++binding) {
+    for (uint32_t binding = 4u; binding < bindingCount; ++binding) {
         layoutDesc.entries.push_back({binding, RhiBindingType::StorageTexture, rhiFlag(RhiShaderStage::Compute), 1u});
     }
-    m_bindGroupLayout = rhiDevice.createBindGroupLayout(layoutDesc);
-    if (!m_bindGroupLayout.isValid()) {
-        destroyRhiResources();
+    variant.bindGroupLayout = rhiDevice.createBindGroupLayout(layoutDesc);
+    if (!variant.bindGroupLayout.isValid()) {
+        destroyPipelineVariant(variant);
         return false;
     }
 
     RhiPipelineLayoutDesc pipelineLayoutDesc;
-    pipelineLayoutDesc.debugName = "NRD.GuidePrep.PipelineLayout";
-    pipelineLayoutDesc.bindGroupLayouts.push_back(m_bindGroupLayout);
+    pipelineLayoutDesc.debugName =
+        writeLeakageGuides ? "NRD.GuidePrep.Leakage.PipelineLayout" : "NRD.GuidePrep.PipelineLayout";
+    pipelineLayoutDesc.bindGroupLayouts.push_back(variant.bindGroupLayout);
     pipelineLayoutDesc.pushConstantBytes = sizeof(NrdGuidePrepPushConstants);
     pipelineLayoutDesc.pushConstantStages = rhiFlag(RhiShaderStage::Compute);
-    m_pipelineLayout = rhiDevice.createPipelineLayout(pipelineLayoutDesc);
-    if (!m_pipelineLayout.isValid()) {
-        destroyRhiResources();
+    variant.pipelineLayout = rhiDevice.createPipelineLayout(pipelineLayoutDesc);
+    if (!variant.pipelineLayout.isValid()) {
+        destroyPipelineVariant(variant);
         return false;
     }
 
     RhiComputePipelineDesc pipelineDesc;
-    pipelineDesc.debugName = "NRD.GuidePrep.Pipeline";
-    pipelineDesc.computeShader = m_shader;
-    pipelineDesc.layout = m_pipelineLayout;
-    m_pipeline = rhiDevice.createComputePipeline(pipelineDesc);
-    if (!m_pipeline.isValid()) {
-        destroyRhiResources();
+    pipelineDesc.debugName = writeLeakageGuides ? "NRD.GuidePrep.Leakage.Pipeline" : "NRD.GuidePrep.Pipeline";
+    pipelineDesc.computeShader = variant.shader;
+    pipelineDesc.layout = variant.pipelineLayout;
+    variant.pipeline = rhiDevice.createComputePipeline(pipelineDesc);
+    if (!variant.pipeline.isValid()) {
+        destroyPipelineVariant(variant);
         return false;
     }
     return true;
 }
 
-bool NrdGuidePrepPass::ensureBindGroup(RhiDevice& rhiDevice, const GuideViews& views, const uint32_t width,
-                                       const uint32_t height) {
+bool NrdGuidePrepPass::ensureBindGroup(RhiDevice& rhiDevice, const bool writeLeakageGuides, const GuideViews& views,
+                                       const uint32_t width, const uint32_t height) {
+    PipelineVariant& variant = writeLeakageGuides ? m_leakageVariant : m_standardVariant;
+    const uint32_t bindingCount = writeLeakageGuides ? 10u : 8u;
     const std::array<RhiTextureViewHandle, 10u> boundViews{
         views.depth,  views.normalAo,        views.material, views.velocity,
         views.motion, views.normalRoughness, views.viewZ,    views.reprojectionCoverage,
@@ -230,75 +252,75 @@ bool NrdGuidePrepPass::ensureBindGroup(RhiDevice& rhiDevice, const GuideViews& v
         RhiTextureFormat::Rg16Float, RhiTextureFormat::Rgba16Float, RhiTextureFormat::Rgb10A2Unorm,
         RhiTextureFormat::R32Float, RhiTextureFormat::R8Unorm, RhiTextureFormat::Rgba16Float,
         RhiTextureFormat::Rgba16Float};
-    for (uint32_t index = 0u; index < boundViews.size(); ++index) {
+    for (uint32_t index = 0u; index < bindingCount; ++index) {
         const RhiTextureUsage usage = index < 4u ? RhiTextureUsage::Sampled : RhiTextureUsage::Storage;
         if (!textureViewMatches(rhiDevice, boundViews[index], formats[index], usage, width, height)) {
             return false;
         }
     }
 
-    bool unchanged = m_bindGroup.isValid();
-    for (size_t index = 0u; index < boundViews.size(); ++index) {
-        unchanged = unchanged && sameHandle(m_boundViews[index], boundViews[index]);
+    bool unchanged = variant.bindGroup.isValid();
+    for (uint32_t index = 0u; index < bindingCount; ++index) {
+        unchanged = unchanged && sameHandle(variant.boundViews[index], boundViews[index]);
     }
     if (unchanged) {
         return true;
     }
-    if (m_bindGroup.isValid()) {
-        rhiDevice.destroyBindGroup(m_bindGroup);
-        m_bindGroup = {};
+    if (variant.bindGroup.isValid()) {
+        rhiDevice.destroyBindGroup(variant.bindGroup);
+        variant.bindGroup = {};
     }
 
     RhiBindGroupDesc bindGroupDesc;
-    bindGroupDesc.layout = m_bindGroupLayout;
+    bindGroupDesc.layout = variant.bindGroupLayout;
     for (uint32_t binding = 0u; binding < 4u; ++binding) {
         RhiBindGroupEntry entry;
         entry.binding = binding;
         entry.resource.combinedTextureSampler = {boundViews[binding], m_sampler};
         bindGroupDesc.entries.push_back(entry);
     }
-    for (uint32_t binding = 4u; binding < boundViews.size(); ++binding) {
+    for (uint32_t binding = 4u; binding < bindingCount; ++binding) {
         RhiBindGroupEntry entry;
         entry.binding = binding;
         entry.resource.textureView = boundViews[binding];
         bindGroupDesc.entries.push_back(entry);
     }
-    m_bindGroup = rhiDevice.createBindGroup(bindGroupDesc);
-    if (!m_bindGroup.isValid()) {
-        m_boundViews = {};
+    variant.bindGroup = rhiDevice.createBindGroup(bindGroupDesc);
+    if (!variant.bindGroup.isValid()) {
+        variant.boundViews = {};
         return false;
     }
-    m_boundViews = boundViews;
+    variant.boundViews = boundViews;
     return true;
 }
 
-void NrdGuidePrepPass::destroyRhiResources() {
+void NrdGuidePrepPass::destroyPipelineVariant(PipelineVariant& variant) {
     if (m_rhiDevice != nullptr) {
-        if (m_bindGroup.isValid()) {
-            m_rhiDevice->destroyBindGroup(m_bindGroup);
+        if (variant.bindGroup.isValid()) {
+            m_rhiDevice->destroyBindGroup(variant.bindGroup);
         }
-        if (m_pipeline.isValid()) {
-            m_rhiDevice->destroyPipeline(m_pipeline);
+        if (variant.pipeline.isValid()) {
+            m_rhiDevice->destroyPipeline(variant.pipeline);
         }
-        if (m_pipelineLayout.isValid()) {
-            m_rhiDevice->destroyPipelineLayout(m_pipelineLayout);
+        if (variant.pipelineLayout.isValid()) {
+            m_rhiDevice->destroyPipelineLayout(variant.pipelineLayout);
         }
-        if (m_bindGroupLayout.isValid()) {
-            m_rhiDevice->destroyBindGroupLayout(m_bindGroupLayout);
+        if (variant.bindGroupLayout.isValid()) {
+            m_rhiDevice->destroyBindGroupLayout(variant.bindGroupLayout);
         }
-        if (m_sampler.isValid()) {
-            m_rhiDevice->destroySampler(m_sampler);
-        }
-        if (m_shader.isValid()) {
-            m_rhiDevice->destroyShader(m_shader);
+        if (variant.shader.isValid()) {
+            m_rhiDevice->destroyShader(variant.shader);
         }
     }
+    variant = {};
+}
+
+void NrdGuidePrepPass::destroyRhiResources() {
+    destroyPipelineVariant(m_standardVariant);
+    destroyPipelineVariant(m_leakageVariant);
+    if (m_rhiDevice != nullptr && m_sampler.isValid()) {
+        m_rhiDevice->destroySampler(m_sampler);
+    }
     m_rhiDevice = nullptr;
-    m_shader = {};
     m_sampler = {};
-    m_bindGroupLayout = {};
-    m_pipelineLayout = {};
-    m_pipeline = {};
-    m_bindGroup = {};
-    m_boundViews = {};
 }

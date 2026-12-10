@@ -18,12 +18,11 @@ class RtgiSignalPackPass final : public RenderPass {
 public:
     enum class Method : uint8_t { Relax = 0u, Reblur = 1u };
 
-    /// Raw inputs, method-specific outputs, and the read-write validation image.
+    /// Raw inputs, active method output, and the read-write validation image.
     struct GraphResources final {
         RgTextureHandle rawDiffuseRadianceHitDistance;
         RgTextureHandle depth;
-        RgTextureHandle relaxDiffuseRadianceHitDistance;
-        RgTextureHandle reblurDiffuseRadianceHitDistance;
+        RgTextureHandle packedDiffuseRadianceHitDistance;
         RgTextureHandle validation;
     };
 
@@ -50,11 +49,11 @@ public:
     void shutdown() override;
     [[nodiscard]] const char* name() const override { return "RTGI Signal Pack"; }
 
-    /// Adds the Vulkan compute pass that produces both method-specific NRD inputs.
+    /// Adds the Vulkan compute pass that produces the active method-specific NRD input.
     /// @param graph Render graph receiving the signal-pack declaration.
     /// @param ctx Current frame matrices and render extent.
     /// @param settings Projection and REBLUR normalization contract.
-    /// @param resources Raw signal, depth, packed outputs, and validation image.
+    /// @param resources Raw signal, depth, packed output, and validation image.
     /// @param dependency Pass that completed the raw RTGI signal.
     /// @return Signal-pack pass handle, or an invalid handle for an invalid contract.
     [[nodiscard]] RgPassHandle addGraphPass(RenderGraph& graph, const FrameContext& ctx, const Settings& settings,
@@ -67,8 +66,7 @@ private:
     struct PackViews final {
         RhiTextureViewHandle rawDiffuseRadianceHitDistance;
         RhiTextureViewHandle depth;
-        RhiTextureViewHandle relaxDiffuseRadianceHitDistance;
-        RhiTextureViewHandle reblurDiffuseRadianceHitDistance;
+        RhiTextureViewHandle packedDiffuseRadianceHitDistance;
         RhiTextureViewHandle validation;
     };
 
@@ -85,7 +83,7 @@ private:
     RhiPipelineLayoutHandle m_pipelineLayout;
     RhiPipelineHandle m_pipeline;
     RhiBindGroupHandle m_bindGroup;
-    std::array<RhiTextureViewHandle, 5u> m_boundViews{};
+    std::array<RhiTextureViewHandle, 4u> m_boundViews{};
     Method m_pipelineMethod = Method::Relax;
     bool m_pipelineMethodValid = false;
     Stats m_stats;

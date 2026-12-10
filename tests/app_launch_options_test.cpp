@@ -134,13 +134,29 @@ int main() {
                      "a static RTGI quality profile must reject non-32-frame sequences")) {
         return 1;
     }
-    quality.validationSampleFrames = app::validation::kRtgiQualityReferenceSpp;
+    quality.validationSampleFrames = app::validation::kRtgiQualityDefaultReferenceSpp;
     quality.validationRtgiHdrCaptureMode = ValidationRtgiHdrCaptureMode::Raw;
     quality.validationRtgiReference = true;
     if (!requireTrue(validateAppLaunchOptions(quality, error),
-                     "a static RTGI profile must accept exactly 64 raw Reference samples")) {
+                     "a static RTGI profile must accept 1024 raw Reference samples")) {
         return 1;
     }
+    quality.validationSampleFrames = 2048u;
+    if (!requireTrue(validateAppLaunchOptions(quality, error),
+                     "a static RTGI profile must accept even 1024..4096 raw Reference samples")) {
+        return 1;
+    }
+    quality.validationSampleFrames = 64u;
+    if (!requireTrue(!validateAppLaunchOptions(quality, error),
+                     "a static RTGI profile must reject unconverged 64-spp Reference runs")) {
+        return 1;
+    }
+    quality.validationSampleFrames = 1025u;
+    if (!requireTrue(!validateAppLaunchOptions(quality, error),
+                     "a static RTGI profile must reject odd Reference sample counts")) {
+        return 1;
+    }
+    quality.validationSampleFrames = app::validation::kRtgiQualityDefaultReferenceSpp;
     quality.validationRtgiQualityProfile.clear();
     if (!requireTrue(!validateAppLaunchOptions(quality, error),
                      "the RTGI Reference axis must require a versioned static profile")) {

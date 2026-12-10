@@ -55,7 +55,8 @@ bool ValidationRunController::configure(const AppLaunchOptions& options) {
             loadRtgiQualityProfile(profilePath, options.validationRtgiQualityProfile, profile, detail);
         if (profileError != RtgiQualityProfileError::None || profile.sceneContractId != m_sceneContract.id ||
             profile.captureWidth != options.validationWidth || profile.captureHeight != options.validationHeight ||
-            profile.cameraTimeSeconds > m_cameraPath.durationSeconds) {
+            profile.cameraTimeSeconds > m_cameraPath.durationSeconds ||
+            (options.validationRtgiReference && options.validationSampleFrames != profile.referenceSpp)) {
             m_error = ValidationRunError::SceneContractLoadFailed;
             m_detail = profileError != RtgiQualityProfileError::None
                            ? std::string(rtgiQualityProfileErrorStableId(profileError)) + ":" + detail

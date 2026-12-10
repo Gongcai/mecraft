@@ -35,35 +35,7 @@ layout(set = 1, binding = 13) uniform sampler2D uGrassColormap;
 layout(set = 1, binding = 14) uniform sampler2D uFoliageColormap;
 layout(set = 1, binding = 15) uniform sampler2D uSkyCapture;
 layout(set = 1, binding = 17) uniform sampler2D uVoxelLightTexture;
-layout(set = 1, binding = 19, rgba16f) uniform writeonly image2D uEmissiveDirectRadiance;
-layout(set = 1, binding = 20, rgba16f) uniform writeonly image2D uCombinedDiffuseRadianceHitDistance;
-struct RtgiEmissiveGeometryRecord {
-    uvec4 instanceGeometryPrimitiveCount;
-    vec4 cumulativeProbabilityArea;
-};
-layout(std430, set = 1, binding = 18) readonly buffer RtgiEmissiveGeometryTable {
-    RtgiEmissiveGeometryRecord records[];
-} uRtgiEmissiveGeometry;
-struct RtgiEmissiveCandidate {
-    uvec4 instanceGeometryPrimitive;
-    vec2 barycentrics;
-    float proposalAreaPdf;
-    float targetDensity;
-};
-// Keep one next-event estimate per pixel; temporal passes accumulate the
-// unbiased estimator across frames without duplicating ray-query work.
-const uint RTGI_EMISSIVE_DIRECT_SAMPLE_COUNT = 1u;
-const uint RTGI_EMISSIVE_DIRECT_PHASE_STRIDE = 32u;
-const uint RTGI_PRIMARY_SAMPLE_COUNT = 1u;
-const uint RTGI_PRIMARY_SAMPLE_PHASE_STRIDE = 32u;
-// One guided sample is sufficient because the primary path remains one-spp and
-// the guide uses balance MIS; a second query caused severe occupancy collapse.
-const uint RTGI_WORLD_LIGHT_GUIDE_SAMPLE_COUNT = 1u;
-const uint RTGI_WORLD_LIGHT_GUIDE_PHASE_STRIDE = 32u;
-// Auxiliary next-event estimators are compiled out of the primary trace
-// variant to keep register pressure and occupancy bounded. Dedicated passes
-// can consume the same contracts when a quality tier enables them.
-#define RTGI_ENABLE_AUXILIARY_LIGHTING 0
+
 layout(std140, set = 1, binding = 16) uniform RtgiSecondaryLightingParams {
     vec4 sunDirectionAndVisibility;
     vec4 moonDirectionAndVisibility;
@@ -96,27 +68,6 @@ struct RtgiSecondarySurface {
     float skyVisibility;
     // Retained in the hit-surface ABI for voxel validation; analytic GpuLights own local radiance.
     float blockLight;
-};
-
-struct RtgiWorldLightGuide {
-    vec3 primaryCameraRelative;
-    ivec3 primaryCellCoordinate;
-    uvec2 localIndexRange;
-    uint candidateCount;
-};
-
-struct RtgiWorldLightGuideDistribution {
-    vec3 axis;
-    float minimumCosine;
-    float normalizedDistanceSquared;
-    float normalizedEmitterRadiusSquared;
-    float distanceSquared;
-    float emitterRadiusSquared;
-    float rangeSquared;
-    float frontIntegral;
-    float backIntegral;
-    float totalIntegral;
-    float pdfScale;
 };
 
 const float RTGI_METALLIC_DIFFUSE_TRANSPORT_FLOOR = 0.35;
@@ -159,46 +110,31 @@ vec3 rtgiSuppressSolarSkyLobe(vec3 skyRadiance, vec3 worldDirection) {
     return max(skyRadiance, vec3(0.0));
 }
 
-void rtgiWriteResult(ivec2 texel, vec3 indirectRadiance, vec3 emissiveRadiance, float hitDistance,
-                     uint classification, uint emissiveStatus, uint candidateCount,
-                     uint confirmedCount, uint hitIdentityHash) {
-    vec3 combinedRadiance = indirectRadiance + emissiveRadiance;
-    if (!rtgiFinite(indirectRadiance) || !rtgiFinite(emissiveRadiance) || !rtgiFinite(combinedRadiance) ||
-        !rtgiFinite(hitDistance) || any(lessThan(indirectRadiance, vec3(0.0))) ||
-        any(lessThan(emissiveRadiance, vec3(0.0))) || hitDistance < 0.0) {
+void rtgiWriteResult(ivec2 texel, vec3 indirectRadiance, float hitDistance, uint classification,
+                     uint candidateCount, uint confirmedCount, uint hitIdentityHash) {
+    if (!rtgiFinite(indirectRadiance) || !rtgiFinite(hitDistance) ||
+        any(lessThan(indirectRadiance, vec3(0.0))) || hitDistance < 0.0) {
         imageStore(uDiffuseRadianceHitDistance, texel, vec4(0.0));
-        imageStore(uEmissiveDirectRadiance, texel, vec4(0.0));
-        imageStore(uCombinedDiffuseRadianceHitDistance, texel, vec4(0.0));
         imageStore(uValidation, texel,
-                   uvec4(rtgiTraceValidationWord(RTGI_TRACE_CLASS_NON_FINITE, RTGI_EMISSIVE_STATUS_INVALID,
-                                                 candidateCount, confirmedCount),
+                   uvec4(rtgiTraceValidationWord(RTGI_TRACE_CLASS_NON_FINITE, candidateCount, confirmedCount),
                          0u, 0u, 0u));
         return;
     }
     float preExposure = uSecondaryLighting.traceAndEmissionScales.w;
     vec3 preExposedIndirect = indirectRadiance * preExposure;
-    vec3 preExposedCombined = combinedRadiance * preExposure;
-    if (!rtgiFinite(preExposedIndirect) || !rtgiFinite(preExposedCombined)) {
+    if (!rtgiFinite(preExposedIndirect)) {
         imageStore(uDiffuseRadianceHitDistance, texel, vec4(0.0));
-        imageStore(uEmissiveDirectRadiance, texel, vec4(0.0));
-        imageStore(uCombinedDiffuseRadianceHitDistance, texel, vec4(0.0));
         imageStore(uValidation, texel,
-                   uvec4(rtgiTraceValidationWord(RTGI_TRACE_CLASS_NON_FINITE, RTGI_EMISSIVE_STATUS_INVALID,
-                                                 candidateCount, confirmedCount),
+                   uvec4(rtgiTraceValidationWord(RTGI_TRACE_CLASS_NON_FINITE, candidateCount, confirmedCount),
                          0u, 0u, 0u));
         return;
     }
     vec3 storageLimit = vec3(min(RTGI_NRD_FP16_MAX, RTGI_RADIANCE_FIREFLY_CLAMP * preExposure));
     preExposedIndirect = min(preExposedIndirect, storageLimit);
-    preExposedCombined = min(preExposedCombined, storageLimit);
-    vec3 preExposedEmissive = max(preExposedCombined - preExposedIndirect, vec3(0.0));
     imageStore(uDiffuseRadianceHitDistance, texel,
                vec4(preExposedIndirect, min(hitDistance, RTGI_NRD_FP16_MAX)));
-    imageStore(uEmissiveDirectRadiance, texel, vec4(preExposedEmissive, 0.0));
-    imageStore(uCombinedDiffuseRadianceHitDistance, texel,
-               vec4(preExposedCombined, min(hitDistance, RTGI_NRD_FP16_MAX)));
     imageStore(uValidation, texel,
-               uvec4(rtgiTraceValidationWord(classification, emissiveStatus, candidateCount, confirmedCount),
+               uvec4(rtgiTraceValidationWord(classification, candidateCount, confirmedCount),
                      hitIdentityHash, 0u, 0u));
 }
 
@@ -222,7 +158,7 @@ float rtgiOriginBias(vec3 position, vec3 normal, vec3 direction) {
 
 // Moves a ray origin to the geometric side selected by its outgoing direction.
 // This keeps visibility and primary rays outside the source surface for both
-// hemispheres, matching the RT surface-offset contract used by Caustica.
+// hemispheres.
 vec3 rtgiOffsetSurfaceOrigin(vec3 position, vec3 geometricNormal, vec3 outgoingDirection, float bias) {
     float side = dot(geometricNormal, outgoingDirection) < 0.0 ? -1.0 : 1.0;
     return position + geometricNormal * (side * bias);
@@ -536,210 +472,9 @@ bool rtgiAccumulateGpuLight(GpuLight light, RtgiSecondarySurface surface, vec3 s
     return rtgiFinite(radiance);
 }
 
-#if RTGI_ENABLE_AUXILIARY_LIGHTING
-bool rtgiWorldLightGuidedAtPrimary(GpuLight light, RtgiWorldLightGuide guide) {
-    if (gpuLightType(light) != GPU_LIGHT_TYPE_POINT ||
-        !gpuLightContributes(light, GPU_LIGHT_CONTRIBUTION_DIFFUSE)) {
-        return false;
-    }
-    vec3 lightPosition = light.positionAndRange.xyz;
-    float lightRange = light.positionAndRange.w;
-    float emitterRadius = gpuLightPointEmitterRadius(light);
-    float focusRadiusSquared = emitterRadius * lightRange;
-    if (!rtgiFinite(lightPosition) || !rtgiFinite(lightRange) || lightRange <= 0.0 ||
-        !rtgiFinite(emitterRadius) || emitterRadius <= 0.0 ||
-        !rtgiFinite(focusRadiusSquared) || focusRadiusSquared <= 0.0) {
-        return false;
-    }
-    vec3 primaryToLight = lightPosition - guide.primaryCameraRelative;
-    float primaryDistanceSquared = dot(primaryToLight, primaryToLight);
-    if (!rtgiFinite(primaryToLight) || !rtgiFinite(primaryDistanceSquared) ||
-        primaryDistanceSquared <= 1.0e-12) {
-        return false;
-    }
-    vec3 cellMinimum = vec3(guide.primaryCellCoordinate) * uWorldLightGrid.cellSizeAndInverse.x;
-    vec3 cellMaximum = cellMinimum + vec3(uWorldLightGrid.cellSizeAndInverse.x);
-    vec3 closestPoint = clamp(lightPosition, cellMinimum, cellMaximum);
-    vec3 offset = closestPoint - lightPosition;
-    return dot(offset, offset) <= lightRange * lightRange;
-}
-
-float rtgiWorldLightGuideWindowAntiderivative(float cosine, float normalizedDistanceSquared,
-                                              float normalizedEmitterRadiusSquared) {
-    float a = normalizedDistanceSquared;
-    float q = normalizedEmitterRadiusSquared;
-    float aPlusQ = a + q;
-    float root = sqrt(a * aPlusQ);
-    float inverseRoot = sqrt(a / aPlusQ);
-    float k = 1.0 - 2.0 * q * q + q * q * q * q;
-    float p1 = cosine - cosine * cosine * cosine / 3.0;
-    float p2 = cosine - 2.0 * cosine * cosine * cosine / 3.0 +
-               cosine * cosine * cosine * cosine * cosine / 5.0;
-    float p3 = cosine - cosine * cosine * cosine +
-               3.0 * cosine * cosine * cosine * cosine * cosine / 5.0 -
-               cosine * cosine * cosine * cosine * cosine * cosine * cosine / 7.0;
-    return k * atanh(cosine * inverseRoot) / root +
-           a * a * a * p3 - q * a * a * p2 + (q * q - 2.0) * a * p1 +
-           (2.0 * q - q * q * q) * cosine;
-}
-
-float rtgiWorldLightGuideWindowWeight(float cosine, float normalizedDistanceSquared,
-                                      float normalizedEmitterRadiusSquared) {
-    float z = normalizedDistanceSquared * (1.0 - cosine * cosine);
-    float window = 1.0 - z * z;
-    return window * window / (z + normalizedEmitterRadiusSquared);
-}
-
-bool rtgiWorldLightGuideDistribution(GpuLight light, RtgiWorldLightGuide guide,
-                                     out RtgiWorldLightGuideDistribution distribution) {
-    distribution = RtgiWorldLightGuideDistribution(vec3(0.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                                                   0.0, 0.0, 0.0);
-    vec3 primaryToLight = light.positionAndRange.xyz - guide.primaryCameraRelative;
-    float distanceSquared = dot(primaryToLight, primaryToLight);
-    float distance = sqrt(distanceSquared);
-    float emitterRadius = gpuLightPointEmitterRadius(light);
-    float emitterRadiusSquared = emitterRadius * emitterRadius;
-    float lightRange = light.positionAndRange.w;
-    float rangeSquared = lightRange * lightRange;
-    float normalizedDistanceSquared = distanceSquared / rangeSquared;
-    float normalizedEmitterRadiusSquared = emitterRadiusSquared / rangeSquared;
-    float minimumCosine = distanceSquared >= rangeSquared
-                              ? sqrt(1.0 - rangeSquared / distanceSquared)
-                              : -1.0;
-    float frontMinimum = minimumCosine < 0.0 ? 0.0 : minimumCosine;
-    float antiderivativeAtOne = rtgiWorldLightGuideWindowAntiderivative(
-        1.0, normalizedDistanceSquared, normalizedEmitterRadiusSquared);
-    float antiderivativeAtFrontMinimum = rtgiWorldLightGuideWindowAntiderivative(
-        frontMinimum, normalizedDistanceSquared, normalizedEmitterRadiusSquared);
-    float frontIntegral = antiderivativeAtOne - antiderivativeAtFrontMinimum;
-    float backIntegral = 0.0;
-    float totalIntegral = frontIntegral;
-    float pdfScale = 1.0 / (RTGI_TWO_PI * totalIntegral);
-    if (!rtgiFinite(primaryToLight) || !rtgiFinite(distanceSquared) || distanceSquared <= 1.0e-12 ||
-        !rtgiFinite(distance) || distance <= 0.0 || !rtgiFinite(emitterRadius) || emitterRadius <= 0.0 ||
-        !rtgiFinite(emitterRadiusSquared) || emitterRadiusSquared <= 0.0 ||
-        !rtgiFinite(lightRange) || lightRange <= 0.0 || !rtgiFinite(rangeSquared) || rangeSquared <= 0.0 ||
-        !rtgiFinite(normalizedDistanceSquared) || normalizedDistanceSquared <= 0.0 ||
-        !rtgiFinite(normalizedEmitterRadiusSquared) || normalizedEmitterRadiusSquared <= 0.0 ||
-        !rtgiFinite(minimumCosine) || minimumCosine < -1.0 || minimumCosine >= 1.0 ||
-        !rtgiFinite(frontMinimum) || frontMinimum < 0.0 || frontMinimum >= 1.0 ||
-        !rtgiFinite(antiderivativeAtOne) || !rtgiFinite(antiderivativeAtFrontMinimum) ||
-        !rtgiFinite(frontIntegral) || frontIntegral <= 0.0 ||
-        !rtgiFinite(backIntegral) || backIntegral < 0.0 || !rtgiFinite(totalIntegral) || totalIntegral <= 0.0 ||
-        !rtgiFinite(pdfScale) || pdfScale <= 0.0) {
-        return false;
-    }
-    distribution.axis = primaryToLight / distance;
-    distribution.minimumCosine = minimumCosine;
-    distribution.normalizedDistanceSquared = normalizedDistanceSquared;
-    distribution.normalizedEmitterRadiusSquared = normalizedEmitterRadiusSquared;
-    distribution.distanceSquared = distanceSquared;
-    distribution.emitterRadiusSquared = emitterRadiusSquared;
-    distribution.rangeSquared = rangeSquared;
-    distribution.frontIntegral = frontIntegral;
-    distribution.backIntegral = backIntegral;
-    distribution.totalIntegral = totalIntegral;
-    distribution.pdfScale = pdfScale;
-    return rtgiFinite(distribution.axis);
-}
-
-bool rtgiWorldLightGuideProposalPdf(GpuLight light, RtgiWorldLightGuide guide,
-                                    vec3 rayDirection, out float proposalPdf) {
-    proposalPdf = 0.0;
-    if (!rtgiWorldLightGuidedAtPrimary(light, guide)) {
-        return true;
-    }
-    RtgiWorldLightGuideDistribution distribution;
-    if (!rtgiFinite(rayDirection) ||
-        !rtgiWorldLightGuideDistribution(light, guide, distribution)) {
-        return false;
-    }
-    float directionLengthSquared = dot(rayDirection, rayDirection);
-    if (!rtgiFinite(directionLengthSquared) || directionLengthSquared <= 1.0e-12) {
-        return false;
-    }
-    float cosine = min(dot(rayDirection * inversesqrt(directionLengthSquared), distribution.axis), 1.0);
-    float guideMinimumCosine = max(distribution.minimumCosine, 0.0);
-    if (cosine < guideMinimumCosine) {
-        return true;
-    }
-    float windowWeight = cosine < 0.0
-                             ? rtgiWorldLightGuideWindowWeight(
-                                   0.0, distribution.normalizedDistanceSquared,
-                                   distribution.normalizedEmitterRadiusSquared)
-                             : rtgiWorldLightGuideWindowWeight(
-                                   cosine, distribution.normalizedDistanceSquared,
-                                   distribution.normalizedEmitterRadiusSquared);
-    if (!rtgiFinite(windowWeight) || windowWeight < 0.0) {
-        return false;
-    }
-    proposalPdf = distribution.pdfScale * windowWeight;
-    return rtgiFinite(proposalPdf) && proposalPdf >= 0.0;
-}
-
-bool rtgiPrepareWorldLightGuide(vec3 primaryCameraRelative,
-                                out RtgiWorldLightGuide guide) {
-    guide.primaryCameraRelative = primaryCameraRelative;
-    guide.primaryCellCoordinate = ivec3(0);
-    guide.localIndexRange = uvec2(0u);
-    guide.candidateCount = 0u;
-    if (!rtgiFinite(primaryCameraRelative) || uClusterStats[CLUSTER_STATS_BUILD_ERROR] != 0u ||
-        uClusterStats[CLUSTER_STATS_CONTRACT_VERSION] != GPU_LIGHT_CONTRACT_VERSION ||
-        !worldLightGridHeaderValid() ||
-        !worldLightGridCellRange(primaryCameraRelative, guide.localIndexRange)) {
-        return false;
-    }
-    guide.primaryCellCoordinate = ivec3(floor(primaryCameraRelative * uWorldLightGrid.cellSizeAndInverse.y));
-    uint lightCount = uClusterStats[CLUSTER_STATS_LIGHT_COUNT];
-    for (uint listIndex = 0u; listIndex < guide.localIndexRange.y; ++listIndex) {
-        uint lightIndex = uWorldLightIndices[guide.localIndexRange.x + listIndex];
-        if (lightIndex >= lightCount) {
-            return false;
-        }
-        if (rtgiWorldLightGuidedAtPrimary(uClusterLights[lightIndex], guide)) {
-            guide.candidateCount += 1u;
-        }
-    }
-    return true;
-}
-
-bool rtgiWorldLightBalanceWeight(GpuLight light, RtgiWorldLightGuide guide,
-                                 vec3 rayDirection, float primaryDirectionPdf,
-                                 out float balanceWeight) {
-    balanceWeight = 1.0;
-    if (guide.candidateCount == 0u) {
-        return true;
-    }
-    float guideDirectionPdf;
-    if (!rtgiWorldLightGuideProposalPdf(light, guide, rayDirection, guideDirectionPdf)) {
-        return false;
-    }
-    if (guideDirectionPdf <= 0.0) {
-        return true;
-    }
-    float lightSelectionPdf = 1.0 / float(guide.candidateCount);
-    float primarySampleCount = float(RTGI_PRIMARY_SAMPLE_COUNT);
-    float guideSampleCount = float(RTGI_WORLD_LIGHT_GUIDE_SAMPLE_COUNT);
-    float denominator = primarySampleCount * primaryDirectionPdf +
-                        guideSampleCount * lightSelectionPdf * guideDirectionPdf;
-    if (!rtgiFinite(primaryDirectionPdf) || primaryDirectionPdf < 0.0 ||
-        !rtgiFinite(primarySampleCount) || primarySampleCount <= 0.0 ||
-        !rtgiFinite(lightSelectionPdf) || lightSelectionPdf <= 0.0 ||
-        !rtgiFinite(guideSampleCount) || guideSampleCount <= 0.0 ||
-        !rtgiFinite(denominator) || denominator <= 0.0) {
-        return false;
-    }
-    // The caller averages N cosine paths after shading, so their balance
-    // heuristic numerator must contain the complete N * p primary measure.
-    balanceWeight = primarySampleCount * primaryDirectionPdf / denominator;
-    return rtgiFinite(balanceWeight) && balanceWeight >= 0.0 && balanceWeight <= 1.0;
-}
-#endif
-
 bool rtgiAccumulateWorldLights(RtgiSecondarySurface surface, vec3 surfacePosition,
                                vec3 cameraRelativeSurface, vec3 viewDirection, float coneWidth,
-                               float primaryDirectionPdf, RtgiWorldLightGuide guide, ivec2 texel, uint phase,
-                               inout vec3 radiance) {
+                               ivec2 texel, inout vec3 radiance) {
     if (uClusterStats[CLUSTER_STATS_BUILD_ERROR] != 0u ||
         uClusterStats[CLUSTER_STATS_CONTRACT_VERSION] != GPU_LIGHT_CONTRACT_VERSION ||
         !worldLightGridHeaderValid()) {
@@ -760,7 +495,7 @@ bool rtgiAccumulateWorldLights(RtgiSecondarySurface surface, vec3 surfacePositio
     // Sample one light from the complete secondary-hit set. Scaling by the
     // reciprocal selection PDF preserves the full-light estimator while
     // bounding ray-query visibility work independently of light density.
-    float selectionSample = rtgiReferenceStratifiedScalar(pc.frameMaskAndFlags.x + phase, uvec2(texel));
+    float selectionSample = rtgiStratifiedLightSample(pc.frameMaskAndFlags.x, uvec2(texel));
     uint candidateOrdinal = min(uint(selectionSample * float(candidateCount)), candidateCount - 1u);
     uint listIndex = candidateOrdinal < globalLightCount
                          ? candidateOrdinal
@@ -771,500 +506,10 @@ bool rtgiAccumulateWorldLights(RtgiSecondarySurface surface, vec3 surfacePositio
         return false;
     }
     GpuLight light = uClusterLights[lightIndex];
-    float balanceWeight = 1.0;
-#if RTGI_ENABLE_AUXILIARY_LIGHTING
-    if (!rtgiWorldLightBalanceWeight(light, guide, -viewDirection, primaryDirectionPdf, balanceWeight)) {
-        return false;
-    }
-#endif
-    float estimatorWeight = balanceWeight * float(candidateCount);
-    if (!rtgiFinite(estimatorWeight) || estimatorWeight < 0.0) {
-        return false;
-    }
+    float estimatorWeight = float(candidateCount);
     return rtgiAccumulateGpuLight(light, surface, surfacePosition, cameraRelativeSurface,
                                   viewDirection, coneWidth, estimatorWeight, radiance);
 }
-
-#if RTGI_ENABLE_AUXILIARY_LIGHTING
-bool rtgiSelectGuidedWorldLight(RtgiWorldLightGuide guide, ivec2 texel, uint phase,
-                                out GpuLight light, out float selectionPdf) {
-    light = GpuLight(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), uvec4(0u), uvec4(0u));
-    selectionPdf = 0.0;
-    if (guide.candidateCount == 0u) {
-        return true;
-    }
-    uint lightCount = uClusterStats[CLUSTER_STATS_LIGHT_COUNT];
-    float selectionSample = rtgiReferenceStratifiedScalar(pc.frameMaskAndFlags.x + phase, uvec2(texel));
-    uint candidateOrdinal = min(uint(selectionSample * float(guide.candidateCount)), guide.candidateCount - 1u);
-    uint eligibleOrdinal = 0u;
-    for (uint listIndex = 0u; listIndex < guide.localIndexRange.y; ++listIndex) {
-        uint lightIndex = uWorldLightIndices[guide.localIndexRange.x + listIndex];
-        if (lightIndex >= lightCount) {
-            return false;
-        }
-        GpuLight candidate = uClusterLights[lightIndex];
-        if (!rtgiWorldLightGuidedAtPrimary(candidate, guide)) {
-            continue;
-        }
-        if (eligibleOrdinal == candidateOrdinal) {
-            light = candidate;
-            selectionPdf = 1.0 / float(guide.candidateCount);
-            return rtgiFinite(selectionPdf) && selectionPdf > 0.0;
-        }
-        eligibleOrdinal += 1u;
-    }
-    return false;
-}
-
-bool rtgiGuidedWorldLightDirection(GpuLight light, RtgiWorldLightGuide guide,
-                                   vec2 sampleValue, out vec3 rayDirection,
-                                   out float directionPdf) {
-    rayDirection = vec3(0.0);
-    directionPdf = 0.0;
-    RtgiWorldLightGuideDistribution distribution;
-    if (!rtgiFinite(sampleValue) || any(lessThan(sampleValue, vec2(0.0))) ||
-        any(greaterThanEqual(sampleValue, vec2(1.0)))) {
-        return false;
-    }
-    if (!rtgiWorldLightGuideDistribution(light, guide, distribution)) {
-        return false;
-    }
-    float frontMinimum = max(distribution.minimumCosine, 0.0);
-    float target = rtgiWorldLightGuideWindowAntiderivative(
-                       frontMinimum, distribution.normalizedDistanceSquared,
-                       distribution.normalizedEmitterRadiusSquared) +
-                   sampleValue.y * distribution.frontIntegral;
-    float lower = frontMinimum;
-    float upper = 1.0;
-    for (uint iteration = 0u; iteration < 12u; ++iteration) {
-        float middle = 0.5 * (lower + upper);
-        float middleValue = rtgiWorldLightGuideWindowAntiderivative(
-            middle, distribution.normalizedDistanceSquared,
-            distribution.normalizedEmitterRadiusSquared);
-        if (middleValue < target) {
-            lower = middle;
-        } else {
-            upper = middle;
-        }
-    }
-    float cosine = 0.5 * (lower + upper);
-    float coneSample = (1.0 - cosine) / (1.0 - frontMinimum);
-    rayDirection = rtgiUniformConeDirection(vec2(sampleValue.x, coneSample), distribution.axis, frontMinimum);
-    float windowWeight = rtgiWorldLightGuideWindowWeight(
-        cosine, distribution.normalizedDistanceSquared, distribution.normalizedEmitterRadiusSquared);
-    if (!rtgiFinite(cosine) || cosine < frontMinimum || cosine >= 1.0 ||
-        !rtgiFinite(coneSample) || coneSample < 0.0 || coneSample > 1.0 ||
-        !rtgiFinite(windowWeight) || windowWeight <= 0.0) {
-        return false;
-    }
-    directionPdf = distribution.pdfScale * windowWeight;
-    return rtgiFinite(rayDirection) && rtgiFinite(directionPdf) && directionPdf > 0.0;
-}
-
-bool rtgiSampleGuidedWorldLightOnce(RtgiWorldLightGuide guide, vec3 primaryPosition,
-                                    vec3 samplingNormal, vec3 geometricNormal,
-                                    float pixelWorldFootprint, float primarySurfaceDistance,
-                                    ivec2 texel, uint phase, out vec3 radiance) {
-    radiance = vec3(0.0);
-    if (guide.candidateCount == 0u) {
-        return true;
-    }
-    GpuLight light;
-    float selectionPdf;
-    if (!rtgiSelectGuidedWorldLight(guide, texel, phase, light, selectionPdf)) {
-        return false;
-    }
-    uvec2 guideSamplePixel = uvec2(texel) ^ uvec2(0x9e3779b9u, 0x85ebca6bu);
-    vec2 directionSample = rtgiReferenceHammersleySample(pc.frameMaskAndFlags.x + phase, guideSamplePixel);
-    vec3 rayDirection;
-    float directionPdf;
-    if (!rtgiGuidedWorldLightDirection(light, guide, directionSample, rayDirection, directionPdf)) {
-        return false;
-    }
-    float primaryCosine = max(dot(samplingNormal, rayDirection), 0.0);
-    if (primaryCosine <= 0.0 || dot(geometricNormal, rayDirection) <= 0.0) {
-        return true;
-    }
-    float primaryDirectionPdf = primaryCosine / 3.14159265358979323846;
-    float primarySampleCount = float(RTGI_PRIMARY_SAMPLE_COUNT);
-    float guideSampleCount = float(RTGI_WORLD_LIGHT_GUIDE_SAMPLE_COUNT);
-    float balanceDenominator = primarySampleCount * primaryDirectionPdf +
-                               guideSampleCount * selectionPdf * directionPdf;
-    if (!rtgiFinite(primaryDirectionPdf) || primaryDirectionPdf <= 0.0 ||
-        !rtgiFinite(primarySampleCount) || primarySampleCount <= 0.0 ||
-        !rtgiFinite(guideSampleCount) || guideSampleCount <= 0.0 ||
-        !rtgiFinite(selectionPdf) || selectionPdf <= 0.0 ||
-        !rtgiFinite(directionPdf) || directionPdf <= 0.0 ||
-        !rtgiFinite(balanceDenominator) || balanceDenominator <= 0.0) {
-        return false;
-    }
-    float balanceWeight = primaryDirectionPdf / balanceDenominator;
-
-    float originBias = rtgiOriginBias(primaryPosition, geometricNormal, rayDirection);
-    vec3 rayOrigin = rtgiOffsetSurfaceOrigin(primaryPosition, geometricNormal, rayDirection, originBias);
-    float rayMinimum = max(originBias * 0.25, 1.0e-4);
-    rayQueryEXT query;
-    rayQueryInitializeEXT(query, globalBindlessSceneTlas, 0u,
-                          pc.frameMaskAndFlags.y, rayOrigin, rayMinimum, rayDirection,
-                          pc.cameraPositionAndMaxDistance.w);
-    while (rayQueryProceedEXT(query)) {
-        if (rayQueryGetIntersectionTypeEXT(query, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
-            continue;
-        }
-        float candidateDistance = rayQueryGetIntersectionTEXT(query, false);
-        float candidateConeWidth = rtgiConeWidth(pixelWorldFootprint, candidateDistance, primarySurfaceDistance);
-        float sampledOpacity;
-        float sampledLod;
-        uint stableMaterialId;
-        uint stableGeometryId;
-        if (rtgiCandidateAlphaPasses(
-                rayQueryGetIntersectionInstanceCustomIndexEXT(query, false),
-                rayQueryGetIntersectionGeometryIndexEXT(query, false),
-                rayQueryGetIntersectionPrimitiveIndexEXT(query, false),
-                rayQueryGetIntersectionBarycentricsEXT(query, false), candidateConeWidth, sampledOpacity,
-                sampledLod, stableMaterialId, stableGeometryId)) {
-            rayQueryConfirmIntersectionEXT(query);
-        }
-    }
-    if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
-        return true;
-    }
-
-    float hitDistance = rayQueryGetIntersectionTEXT(query, true);
-    float coneWidth = rtgiConeWidth(pixelWorldFootprint, hitDistance, primarySurfaceDistance);
-    RtgiSecondarySurface surface;
-    uint hitIdentityHash;
-    if (!rtgiResolveSecondarySurface(
-            rayQueryGetIntersectionInstanceCustomIndexEXT(query, true),
-            rayQueryGetIntersectionGeometryIndexEXT(query, true),
-            rayQueryGetIntersectionPrimitiveIndexEXT(query, true),
-            rayQueryGetIntersectionBarycentricsEXT(query, true), coneWidth, rayDirection,
-            surface, hitIdentityHash)) {
-        return false;
-    }
-    vec3 surfacePosition = rayOrigin + rayDirection * hitDistance;
-    vec3 cameraRelativeSurface = surfacePosition - pc.cameraPositionAndMaxDistance.xyz;
-    if (!rtgiAccumulateGpuLight(light, surface, surfacePosition, cameraRelativeSurface,
-                                -rayDirection, coneWidth, balanceWeight, radiance)) {
-        return false;
-    }
-    return rtgiFinite(radiance) && all(greaterThanEqual(radiance, vec3(0.0)));
-}
-
-bool rtgiSampleGuidedWorldLights(RtgiWorldLightGuide guide, vec3 primaryPosition,
-                                 vec3 samplingNormal, vec3 geometricNormal,
-                                 float pixelWorldFootprint, float primarySurfaceDistance,
-                                 ivec2 texel, out vec3 radiance) {
-    radiance = vec3(0.0);
-    for (uint sampleIndex = 0u; sampleIndex < RTGI_WORLD_LIGHT_GUIDE_SAMPLE_COUNT; ++sampleIndex) {
-        vec3 sampleRadiance;
-        uint phase = sampleIndex * RTGI_WORLD_LIGHT_GUIDE_PHASE_STRIDE;
-        if (!rtgiSampleGuidedWorldLightOnce(guide, primaryPosition, samplingNormal, geometricNormal,
-                                            pixelWorldFootprint, primarySurfaceDistance,
-                                            texel, phase, sampleRadiance)) {
-            return false;
-        }
-        radiance += sampleRadiance;
-    }
-    return rtgiFinite(radiance) && all(greaterThanEqual(radiance, vec3(0.0)));
-}
-#endif
-
-#if RTGI_ENABLE_AUXILIARY_LIGHTING
-float rtgiEmissiveReceiverCosine(GpuMaterial material, vec3 emitterNormal, vec3 directionToReceiver) {
-    float signedCosine = dot(emitterNormal, directionToReceiver);
-    return gpuMaterialHas(material, GPU_MATERIAL_FLAG_DOUBLE_SIDED) ? abs(signedCosine) : max(signedCosine, 0.0);
-}
-
-bool rtgiSelectEmissiveRecord(float selectionTarget, out uint recordIndex,
-                              out RtgiEmissiveGeometryRecord record) {
-    recordIndex = 0u;
-    record = RtgiEmissiveGeometryRecord(uvec4(0u), vec4(0.0));
-    uint emitterCount = pc.materialGeometryCounts.w;
-    if (emitterCount == 0u || !rtgiFinite(selectionTarget) || selectionTarget < 0.0 || selectionTarget >= 1.0) {
-        return false;
-    }
-    uint lowerIndex = 0u;
-    uint upperIndex = emitterCount;
-    while (lowerIndex < upperIndex) {
-        uint middleIndex = lowerIndex + (upperIndex - lowerIndex) / 2u;
-        if (selectionTarget < uRtgiEmissiveGeometry.records[middleIndex].cumulativeProbabilityArea.x) {
-            upperIndex = middleIndex;
-        } else {
-            lowerIndex = middleIndex + 1u;
-        }
-    }
-    if (lowerIndex >= emitterCount) {
-        return false;
-    }
-    recordIndex = lowerIndex;
-    record = uRtgiEmissiveGeometry.records[lowerIndex];
-    return true;
-}
-
-bool rtgiLoadEmissiveCandidate(uint recordIndex, vec2 barycentrics,
-                               out RtgiEmissiveCandidate candidate) {
-    candidate = RtgiEmissiveCandidate(uvec4(0u), vec2(0.0), 0.0, 0.0);
-    if (recordIndex >= pc.materialGeometryCounts.w || !rtgiFinite(barycentrics) ||
-        any(lessThan(barycentrics, vec2(0.0)))) {
-        return false;
-    }
-    float barycentricSum = barycentrics.x + barycentrics.y;
-    if (!rtgiFinite(barycentricSum) || barycentricSum > 1.0001) {
-        return false;
-    }
-    if (barycentricSum > 1.0) {
-        barycentrics /= barycentricSum;
-    }
-    RtgiEmissiveGeometryRecord record = uRtgiEmissiveGeometry.records[recordIndex];
-    float triangleProbability = record.cumulativeProbabilityArea.y;
-    float area = record.cumulativeProbabilityArea.z;
-    float proposalAreaPdf = triangleProbability / area;
-    if (record.instanceGeometryPrimitiveCount.x >= pc.frameMaskAndFlags.z ||
-        !rtgiFinite(triangleProbability) || triangleProbability <= 0.0 || !rtgiFinite(area) || area <= 0.0 ||
-        !rtgiFinite(proposalAreaPdf) || proposalAreaPdf <= 0.0) {
-        return false;
-    }
-    candidate.instanceGeometryPrimitive = record.instanceGeometryPrimitiveCount;
-    candidate.barycentrics = barycentrics;
-    candidate.proposalAreaPdf = proposalAreaPdf;
-    return true;
-}
-
-bool rtgiBuildEmissiveCandidate(vec3 surfacePosition, vec3 surfaceNormal, vec2 selectionSample,
-                                vec2 barycentricSample, out RtgiEmissiveCandidate candidate,
-                                out float candidateWeight) {
-    candidate = RtgiEmissiveCandidate(uvec4(0u), vec2(0.0), 0.0, 0.0);
-    candidateWeight = 0.0;
-    if (!rtgiFinite(surfacePosition) || !rtgiFinite(surfaceNormal) || !rtgiFinite(selectionSample) ||
-        !rtgiFinite(barycentricSample)) {
-        return false;
-    }
-    uint recordIndex;
-    RtgiEmissiveGeometryRecord record;
-    if (!rtgiSelectEmissiveRecord(selectionSample.x, recordIndex, record)) {
-        return false;
-    }
-    vec2 barycentrics = rtgiUniformTriangleBarycentrics(barycentricSample);
-    if (!rtgiLoadEmissiveCandidate(recordIndex, barycentrics, candidate)) {
-        return false;
-    }
-    uint instanceIndex = candidate.instanceGeometryPrimitive.x;
-    uint geometryIndex = candidate.instanceGeometryPrimitive.y;
-    uint primitiveIndex = candidate.instanceGeometryPrimitive.z;
-    GpuSceneInstance instanceData;
-    GpuSceneGeometry geometry;
-    GpuMaterial material;
-    StaticMeshRayQueryTriangle triangle;
-    if (!staticMeshRayQueryResolveGeometry(instanceIndex, geometryIndex, pc.frameMaskAndFlags.z,
-                                           pc.materialGeometryCounts.x, pc.materialGeometryCounts.y,
-                                           instanceData, geometry, material) ||
-        !staticMeshRayQueryLoadTriangle(geometry, primitiveIndex, triangle)) {
-        return false;
-    }
-    vec3 position0 = gpuSceneTransformPoint(instanceData.worldFromObject, triangle.vertices[0].position);
-    vec3 position1 = gpuSceneTransformPoint(instanceData.worldFromObject, triangle.vertices[1].position);
-    vec3 position2 = gpuSceneTransformPoint(instanceData.worldFromObject, triangle.vertices[2].position);
-    vec3 areaVector = cross(position1 - position0, position2 - position0);
-    float areaDouble = length(areaVector);
-    vec3 emitterPosition = position0 * (1.0 - barycentrics.x - barycentrics.y) +
-                           position1 * barycentrics.x + position2 * barycentrics.y;
-    vec3 toEmitter = emitterPosition - surfacePosition;
-    float distanceSquared = dot(toEmitter, toEmitter);
-    if (!rtgiFinite(position0) || !rtgiFinite(position1) || !rtgiFinite(position2) ||
-        !rtgiFinite(areaDouble) || areaDouble <= 1.0e-8 || !rtgiFinite(toEmitter) ||
-        !rtgiFinite(distanceSquared) || distanceSquared <= 1.0e-8) {
-        return false;
-    }
-    float distance = sqrt(distanceSquared);
-    vec3 direction = toEmitter / distance;
-    float surfaceCosine = max(dot(surfaceNormal, direction), 0.0);
-    float emitterCosine = rtgiEmissiveReceiverCosine(material, areaVector / areaDouble, -direction);
-    vec3 emissionFactor = material.emissiveFactorAndStrength.rgb * material.emissiveFactorAndStrength.w;
-    float emissionLuminance = dot(emissionFactor, vec3(0.2126, 0.7152, 0.0722));
-    if (!rtgiFinite(emissionFactor) || !rtgiFinite(emissionLuminance) || emissionLuminance <= 0.0) {
-        return false;
-    }
-    if (surfaceCosine <= 0.0 || emitterCosine <= 0.0) {
-        return true;
-    }
-    float geometryTerm = surfaceCosine * emitterCosine / distanceSquared;
-    candidate.targetDensity = emissionLuminance * geometryTerm / 3.14159265358979323846;
-    candidateWeight = candidate.targetDensity / candidate.proposalAreaPdf;
-    return rtgiFinite(candidate.targetDensity) && candidate.targetDensity > 0.0 &&
-           rtgiFinite(candidateWeight) && candidateWeight > 0.0;
-}
-
-bool rtgiEvaluateEmissiveCandidate(RtgiEmissiveCandidate candidate, vec3 surfacePosition,
-                                   vec3 surfaceNormal, vec3 originNormal, float pixelWorldFootprint,
-                                   float primarySurfaceDistance, bool traceVisibility,
-                                   out uint emissiveStatus, out vec3 contribution,
-                                   out float targetDensity) {
-    emissiveStatus = RTGI_EMISSIVE_STATUS_INVALID;
-    contribution = vec3(0.0);
-    targetDensity = 0.0;
-    uint instanceIndex = candidate.instanceGeometryPrimitive.x;
-    uint geometryIndex = candidate.instanceGeometryPrimitive.y;
-    uint primitiveIndex = candidate.instanceGeometryPrimitive.z;
-    GpuSceneInstance instanceData;
-    GpuSceneGeometry geometry;
-    GpuMaterial material;
-    StaticMeshRayQueryTriangle triangle;
-    StaticMeshRayQueryAttributes attributes;
-    if (!staticMeshRayQueryResolveGeometry(instanceIndex, geometryIndex, pc.frameMaskAndFlags.z,
-                                           pc.materialGeometryCounts.x, pc.materialGeometryCounts.y,
-                                           instanceData, geometry, material) ||
-        !staticMeshRayQueryLoadTriangle(geometry, primitiveIndex, triangle) ||
-        !staticMeshRayQueryInterpolateAttributes(triangle, candidate.barycentrics, attributes)) {
-        return false;
-    }
-    vec3 position0 = gpuSceneTransformPoint(instanceData.worldFromObject, triangle.vertices[0].position);
-    vec3 position1 = gpuSceneTransformPoint(instanceData.worldFromObject, triangle.vertices[1].position);
-    vec3 position2 = gpuSceneTransformPoint(instanceData.worldFromObject, triangle.vertices[2].position);
-    vec3 areaVector = cross(position1 - position0, position2 - position0);
-    float areaDouble = length(areaVector);
-    vec3 emitterPosition = position0 * (1.0 - candidate.barycentrics.x - candidate.barycentrics.y) +
-                           position1 * candidate.barycentrics.x + position2 * candidate.barycentrics.y;
-    vec3 toEmitter = emitterPosition - surfacePosition;
-    float distanceSquared = dot(toEmitter, toEmitter);
-    if (!rtgiFinite(position0) || !rtgiFinite(position1) || !rtgiFinite(position2) ||
-        !rtgiFinite(areaDouble) || areaDouble <= 1.0e-8 || !rtgiFinite(toEmitter) ||
-        !rtgiFinite(distanceSquared) || distanceSquared <= 1.0e-8 ||
-        !rtgiFinite(candidate.proposalAreaPdf) || candidate.proposalAreaPdf <= 0.0) {
-        return false;
-    }
-    float distance = sqrt(distanceSquared);
-    vec3 direction = toEmitter / distance;
-    vec3 emitterNormal = areaVector / areaDouble;
-    float surfaceCosine = max(dot(surfaceNormal, direction), 0.0);
-    float emitterCosine = rtgiEmissiveReceiverCosine(material, emitterNormal, -direction);
-    if (surfaceCosine <= 0.0 || emitterCosine <= 0.0) {
-        return false;
-    }
-    float emitterConeWidth = rtgiConeWidth(pixelWorldFootprint, distance, primarySurfaceDistance);
-    StaticMeshRayQueryTextureSamples textureSamples;
-    float baseColorLod;
-    if (!rtgiFinite(emitterConeWidth) || emitterConeWidth <= 0.0 ||
-        !staticMeshRayQuerySampleMaterial(triangle, instanceData, material, attributes.uv, emitterConeWidth,
-                                          textureSamples, baseColorLod)) {
-        return false;
-    }
-    if (!materialPassesAlphaTest(material, textureSamples.material.baseColor.a)) {
-        emissiveStatus = RTGI_EMISSIVE_STATUS_SURFACE_REJECTED;
-        return true;
-    }
-    MaterialSample sampledMaterial = decodeGltfMaterial(material, textureSamples.material);
-    vec3 emission = evaluateMaterialEmission(sampledMaterial) * uSecondaryLighting.traceAndEmissionScales.z;
-    if (!rtgiFinite(emission) || all(lessThanEqual(emission, vec3(0.0)))) {
-        emissiveStatus = RTGI_EMISSIVE_STATUS_SURFACE_REJECTED;
-        return true;
-    }
-    if (traceVisibility) {
-        float visibility;
-        if (!rtgiTraceVisibility(surfacePosition, originNormal, direction, distance, 0.0, emitterConeWidth,
-                                 visibility)) {
-            return false;
-        }
-        if (visibility <= 0.0) {
-            emissiveStatus = RTGI_EMISSIVE_STATUS_OCCLUDED;
-            return true;
-        }
-    }
-    float geometryTerm = surfaceCosine * emitterCosine / distanceSquared;
-    contribution = emission * (geometryTerm / 3.14159265358979323846);
-    targetDensity = dot(contribution, vec3(0.2126, 0.7152, 0.0722));
-    if (!rtgiFinite(contribution) || !rtgiFinite(targetDensity) || targetDensity <= 0.0) {
-        return false;
-    }
-    emissiveStatus = RTGI_EMISSIVE_STATUS_VISIBLE;
-    return true;
-}
-
-bool rtgiSampleEmissiveDirect(vec3 surfacePosition, vec3 surfaceNormal, vec3 originNormal,
-                              float pixelWorldFootprint, float primarySurfaceDistance,
-                              ivec2 texel, out uint emissiveStatus, out vec3 radiance) {
-    emissiveStatus = RTGI_EMISSIVE_STATUS_INACTIVE;
-    radiance = vec3(0.0);
-    uint emitterCount = pc.materialGeometryCounts.w;
-    if (emitterCount == 0u) {
-        return true;
-    }
-    if (!rtgiFinite(surfacePosition) || !rtgiFinite(surfaceNormal) || !rtgiFinite(originNormal) ||
-        !rtgiFinite(pixelWorldFootprint) || pixelWorldFootprint <= 0.0 ||
-        !rtgiFinite(primarySurfaceDistance) || primarySurfaceDistance < 0.0) {
-        emissiveStatus = RTGI_EMISSIVE_STATUS_INVALID;
-        return false;
-    }
-
-    uvec2 pixel = uvec2(texel);
-    emissiveStatus = RTGI_EMISSIVE_STATUS_NO_POSITIVE_WEIGHT;
-    for (uint sampleIndex = 0u; sampleIndex < RTGI_EMISSIVE_DIRECT_SAMPLE_COUNT; ++sampleIndex) {
-        uint phase = sampleIndex * RTGI_EMISSIVE_DIRECT_PHASE_STRIDE;
-        vec2 selectionSample = rtgiReferenceHammersleySample(pc.frameMaskAndFlags.x + 17u + phase, pixel);
-        vec2 barycentricSample = rtgiReferenceHammersleySample(pc.frameMaskAndFlags.x + 101u + phase, pixel);
-        RtgiEmissiveCandidate candidate;
-        float candidateWeight;
-        if (!rtgiBuildEmissiveCandidate(surfacePosition, surfaceNormal, selectionSample, barycentricSample,
-                                        candidate, candidateWeight)) {
-            emissiveStatus = RTGI_EMISSIVE_STATUS_INVALID;
-            return false;
-        }
-
-        uint sampleStatus = RTGI_EMISSIVE_STATUS_NO_POSITIVE_WEIGHT;
-        vec3 sampleRadiance = vec3(0.0);
-        if (candidateWeight > 0.0) {
-            vec3 contribution;
-            float targetDensity;
-            if (!rtgiEvaluateEmissiveCandidate(candidate, surfacePosition, surfaceNormal, originNormal,
-                                               pixelWorldFootprint, primarySurfaceDistance, true, sampleStatus,
-                                               contribution, targetDensity)) {
-                emissiveStatus = RTGI_EMISSIVE_STATUS_INVALID;
-                return false;
-            }
-            if (sampleStatus == RTGI_EMISSIVE_STATUS_VISIBLE) {
-                sampleRadiance = contribution / candidate.proposalAreaPdf;
-                if (!rtgiFinite(sampleRadiance) || any(lessThan(sampleRadiance, vec3(0.0)))) {
-                    emissiveStatus = RTGI_EMISSIVE_STATUS_INVALID;
-                    return false;
-                }
-            }
-        }
-        // Emissive status values are ordered by the validation priority contract:
-        // Invalid > Visible > Occluded > SurfaceRejected > NoPositiveWeight.
-        emissiveStatus = max(emissiveStatus, sampleStatus);
-        radiance += sampleRadiance;
-    }
-    radiance /= float(RTGI_EMISSIVE_DIRECT_SAMPLE_COUNT);
-    return rtgiFinite(radiance) && all(greaterThanEqual(radiance, vec3(0.0)));
-}
-#endif
-
-#if RTGI_ENABLE_AUXILIARY_LIGHTING
-bool rtgiEmissiveTriangleRegistered(uint customIndex, uint geometryIndex, uint primitiveIndex) {
-    uint emitterCount = pc.materialGeometryCounts.w;
-    if (emitterCount == 0u) {
-        return false;
-    }
-    uvec3 hitIdentity = uvec3(customIndex, geometryIndex, primitiveIndex);
-    uint lowerIndex = 0u;
-    uint upperIndex = emitterCount;
-    while (lowerIndex < upperIndex) {
-        uint middleIndex = lowerIndex + (upperIndex - lowerIndex) / 2u;
-        uvec3 candidateIdentity = uRtgiEmissiveGeometry.records[middleIndex].instanceGeometryPrimitiveCount.xyz;
-        bool candidateBeforeHit = candidateIdentity.x < hitIdentity.x ||
-                                  (candidateIdentity.x == hitIdentity.x && candidateIdentity.y < hitIdentity.y) ||
-                                  (all(equal(candidateIdentity.xy, hitIdentity.xy)) &&
-                                   candidateIdentity.z < hitIdentity.z);
-        if (candidateBeforeHit) {
-            lowerIndex = middleIndex + 1u;
-        } else {
-            upperIndex = middleIndex;
-        }
-    }
-    return lowerIndex < emitterCount &&
-           all(equal(uRtgiEmissiveGeometry.records[lowerIndex].instanceGeometryPrimitiveCount.xyz, hitIdentity));
-}
-#endif
 
 bool rtgiAccumulateSkyAmbient(RtgiSecondarySurface surface, vec3 surfacePosition, float coneWidth,
                               float originSkyPrior, inout vec3 radiance) {
@@ -1296,9 +541,7 @@ bool rtgiAccumulateSkyAmbient(RtgiSecondarySurface surface, vec3 surfacePosition
 
 bool rtgiShadeSecondarySurface(RtgiSecondarySurface surface, vec3 surfacePosition,
                                vec3 incomingRayDirection, float coneWidth, float originSkyPrior,
-                               float primaryDirectionPdf, bool includeSurfaceEmission,
-                               RtgiWorldLightGuide worldLightGuide, ivec2 texel, uint phase,
-                               out vec3 radiance) {
+                               ivec2 texel, out vec3 radiance) {
     radiance = vec3(0.0);
     vec3 viewDirection = -incomingRayDirection;
     if (!rtgiFinite(surface.albedo) || !rtgiFinite(surface.normal) || !rtgiFinite(surface.geometricNormal) ||
@@ -1309,16 +552,12 @@ bool rtgiShadeSecondarySurface(RtgiSecondarySurface surface, vec3 surfacePositio
         !rtgiFinite(viewDirection)) {
         return false;
     }
-    radiance = includeSurfaceEmission ? surface.emission : vec3(0.0);
+    radiance = surface.emission;
     // Celestial radiance is gated by two conservative voxel sky-light priors:
     // the hit surface's vertex sky light (a surface that cannot see the sky
     // cannot receive direct sun or moon radiance) and the ray-origin
     // surface's sky light (a fully enclosed origin cannot legally receive
-    // sun, moon, or sky-ambient energy in one bounce). Together they reject
-    // shadow rays and GI rays that thread through greedy-mesh T-junction and
-    // corner seam cracks. Emissive and local lights are unaffected; static
-    // mesh hits publish skyVisibility 1; the miss path
-    // applies the origin prior through rtgiPrimarySkyVisibility.
+    // sun, moon, or sky-ambient energy in one bounce).
     float celestialMask = clamp(surface.skyVisibility, 0.0, 1.0);
     celestialMask *= celestialMask * celestialMask;
     celestialMask *= originSkyPrior;
@@ -1332,7 +571,7 @@ bool rtgiShadeSecondarySurface(RtgiSecondarySurface surface, vec3 surfacePositio
     }
     vec3 cameraRelativeSurface = surfacePosition - pc.cameraPositionAndMaxDistance.xyz;
     if (!rtgiAccumulateWorldLights(surface, surfacePosition, cameraRelativeSurface, viewDirection,
-                                   coneWidth, primaryDirectionPdf, worldLightGuide, texel, phase, radiance)) {
+                                   coneWidth, texel, radiance)) {
         return false;
     }
     return rtgiAccumulateSkyAmbient(surface, surfacePosition, coneWidth, originSkyPrior, radiance);
@@ -1347,17 +586,14 @@ struct RtgiPrimaryTraceSample {
     uint hitIdentityHash;
 };
 
-bool rtgiTracePrimarySample(vec3 primaryPosition, vec3 samplingNormal, vec3 geometricNormal,
-                            float pixelWorldFootprint, float primarySurfaceDistance,
-                            float originSkyPrior, ivec2 texel, vec3 rayDirection,
-                            float primaryDirectionPdf, RtgiWorldLightGuide worldLightGuide, uint phase,
-                            out RtgiPrimaryTraceSample result) {
+bool rtgiTracePrimarySample(vec3 primaryPosition, vec3 geometricNormal, float pixelWorldFootprint,
+                            float primarySurfaceDistance, float originSkyPrior, ivec2 texel,
+                            vec3 rayDirection, out RtgiPrimaryTraceSample result) {
     result = RtgiPrimaryTraceSample(vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE, 0u, 0u, 0u);
-    if (!rtgiFinite(primaryPosition) || !rtgiFinite(samplingNormal) || !rtgiFinite(geometricNormal) ||
+    if (!rtgiFinite(primaryPosition) || !rtgiFinite(geometricNormal) ||
         !rtgiFinite(pixelWorldFootprint) || pixelWorldFootprint <= 0.0 ||
         !rtgiFinite(primarySurfaceDistance) || primarySurfaceDistance < 0.0 ||
-        !rtgiFinite(originSkyPrior) || originSkyPrior < 0.0 ||
-        !rtgiFinite(rayDirection) || !rtgiFinite(primaryDirectionPdf) || primaryDirectionPdf < 0.0) {
+        !rtgiFinite(originSkyPrior) || originSkyPrior < 0.0 || !rtgiFinite(rayDirection)) {
         return false;
     }
 
@@ -1405,14 +641,8 @@ bool rtgiTracePrimarySample(vec3 primaryPosition, vec3 samplingNormal, vec3 geom
             return false;
         }
         vec3 surfacePosition = rayOrigin + rayDirection * result.hitDistance;
-        bool includeSurfaceEmission = true;
-#if RTGI_ENABLE_AUXILIARY_LIGHTING
-        includeSurfaceEmission = !staticMeshRayQueryInstancePresent(customIndex, pc.frameMaskAndFlags.z) ||
-                                 !rtgiEmissiveTriangleRegistered(customIndex, geometryIndex, primitiveIndex);
-#endif
         if (!rtgiShadeSecondarySurface(surface, surfacePosition, rayDirection, coneWidth, originSkyPrior,
-                                       primaryDirectionPdf, includeSurfaceEmission, worldLightGuide, texel, phase,
-                                       result.radiance)) {
+                                       texel, result.radiance)) {
             return false;
         }
         result.classification = RTGI_TRACE_CLASS_HIT;
@@ -1439,16 +669,13 @@ void main() {
 
     float depth = texelFetch(uDepthTexture, texel, 0).r;
     if (depth >= 0.9999) {
-        rtgiWriteResult(texel, vec3(0.0), vec3(0.0), 0.0, RTGI_TRACE_CLASS_SKY,
-                        RTGI_EMISSIVE_STATUS_INACTIVE,
-                        0u, 0u, 0u);
+        rtgiWriteResult(texel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_SKY, 0u, 0u, 0u);
         return;
     }
 
     SurfaceMaterialAux materialAux = unpackGBufferMaterialAux(texelFetch(uMaterialAuxTexture, texel, 0));
     if (decodeTranslucentMask(materialAux.materialKind).isTranslucent) {
-        rtgiWriteResult(texel, vec3(0.0), vec3(0.0), 0.0, RTGI_TRACE_CLASS_TRANSLUCENT,
-                        RTGI_EMISSIVE_STATUS_INACTIVE, 0u, 0u, 0u);
+        rtgiWriteResult(texel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_TRANSLUCENT, 0u, 0u, 0u);
         return;
     }
 
@@ -1457,18 +684,12 @@ void main() {
     vec3 adjacentWorldPositionX;
     vec3 adjacentWorldPositionY;
     vec2 pixelSize = 1.0 / pc.renderExtentAndBias.xy;
-    // Reconstruct the screen-space derivatives with each neighbor's own
-    // depth. Reusing the center depth flattens the neighborhood onto a
-    // constant-depth plane, which bends the reconstructed geometric normal
-    // toward the camera at grazing angles; ray origins biased along that
-    // wrong normal start inside or behind the surface and leak.
+    // Reconstruct screen-space derivatives with each neighbor's own depth so
+    // grazing surfaces keep a true geometric normal.
     ivec2 adjacentTexelX = min(texel + ivec2(1, 0), extent - 1);
     ivec2 adjacentTexelY = min(texel + ivec2(0, 1), extent - 1);
     float depthX = texelFetch(uDepthTexture, adjacentTexelX, 0).r;
     float depthY = texelFetch(uDepthTexture, adjacentTexelY, 0).r;
-    // Across sky or strong depth discontinuities the derivative no longer
-    // describes the local surface; fall back to the center depth there so the
-    // footprint stays bounded and the G-buffer normal takes over below.
     bool adjacentDepthValid = depthX < 0.9999 && depthY < 0.9999 &&
                               abs(depthX - depth) < 1.0e-3 && abs(depthY - depth) < 1.0e-3;
     float sampleDepthX = adjacentDepthValid ? depthX : depth;
@@ -1476,8 +697,7 @@ void main() {
     if (!rtgiReconstructWorldPosition(screenUv, depth, worldPosition) ||
         !rtgiReconstructWorldPosition(screenUv + vec2(pixelSize.x, 0.0), sampleDepthX, adjacentWorldPositionX) ||
         !rtgiReconstructWorldPosition(screenUv + vec2(0.0, pixelSize.y), sampleDepthY, adjacentWorldPositionY)) {
-        rtgiWriteResult(texel, vec3(0.0), vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE,
-                        RTGI_EMISSIVE_STATUS_INVALID, 0u, 0u, 0u);
+        rtgiWriteResult(texel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE, 0u, 0u, 0u);
         return;
     }
     vec3 normal = unpackGBufferNormal(texelFetch(uNormalAoTexture, texel, 0));
@@ -1487,16 +707,10 @@ void main() {
                                               adjacentWorldPositionY - worldPosition);
     float geometricNormalLengthSquared = dot(reconstructedGeometricNormal, reconstructedGeometricNormal);
     if (!rtgiFinite(worldPosition) || !rtgiFinite(normal) || !rtgiFinite(reconstructedGeometricNormal)) {
-        rtgiWriteResult(texel, vec3(0.0), vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE,
-                        RTGI_EMISSIVE_STATUS_INVALID, 0u, 0u, 0u);
+        rtgiWriteResult(texel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE, 0u, 0u, 0u);
         return;
     }
     normal = normalize(normal);
-    // Voxel faces are axis-aligned even when LabPBR changes the shading normal.
-    // Keep the ray origin and sampling hemisphere on that exact face plane so
-    // animated samples cannot move through block corners or greedy-mesh seams.
-    // Static meshes retain screen-space plane reconstruction because their
-    // geometric normals are not restricted to the world axes.
     if (!voxelPrimarySurface && adjacentDepthValid && extent.x >= 2 && extent.y >= 2 &&
         geometricNormalLengthSquared > 1.0e-12) {
         vec3 candidateNormal = reconstructedGeometricNormal * inversesqrt(geometricNormalLengthSquared);
@@ -1512,71 +726,35 @@ void main() {
     float pixelWorldFootprint =
         max(length(adjacentWorldPositionX - worldPosition), length(adjacentWorldPositionY - worldPosition));
     if (!rtgiFinite(pixelWorldFootprint) || pixelWorldFootprint <= 0.0) {
-        rtgiWriteResult(texel, vec3(0.0), vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE,
-                        RTGI_EMISSIVE_STATUS_INVALID, 0u, 0u, 0u);
+        rtgiWriteResult(texel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE, 0u, 0u, 0u);
         return;
     }
 
-    // A voxel normal map changes the BRDF but not the solid block boundary.
-    // Sampling its perturbed hemisphere creates near-tangent directions that
-    // can enter an adjacent face through a greedy-mesh seam. Use the exact
-    // axis-aligned face for voxel transport; arbitrary static meshes retain
-    // their smooth shading-normal distribution.
     vec3 samplingNormal = voxelPrimarySurface ? geometricNormal : normal;
     float primarySurfaceDistance = length(worldPosition - pc.cameraPositionAndMaxDistance.xyz);
-    uint emissiveStatus = RTGI_EMISSIVE_STATUS_INACTIVE;
-    vec3 emissiveRadiance = vec3(0.0);
-    vec3 guidedWorldLightRadiance = vec3(0.0);
-    RtgiWorldLightGuide worldLightGuide = RtgiWorldLightGuide(vec3(0.0), ivec3(0), uvec2(0u), 0u);
-#if RTGI_ENABLE_AUXILIARY_LIGHTING
-    if (!rtgiSampleEmissiveDirect(worldPosition, samplingNormal, geometricNormal, pixelWorldFootprint,
-                                  primarySurfaceDistance, texel, emissiveStatus, emissiveRadiance) ||
-        !rtgiPrepareWorldLightGuide(worldPosition - pc.cameraPositionAndMaxDistance.xyz, worldLightGuide) ||
-        !rtgiSampleGuidedWorldLights(worldLightGuide, worldPosition, samplingNormal, geometricNormal,
-                                     pixelWorldFootprint, primarySurfaceDistance, texel,
-                                     guidedWorldLightRadiance)) {
-        rtgiWriteResult(texel, vec3(0.0), vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE,
-                        RTGI_EMISSIVE_STATUS_INVALID, 0u, 0u, 0u);
-        return;
-    }
-#endif
 
     ivec2 noiseExtent = textureSize(uBlueNoiseTexture, 0);
     ivec2 noiseTexel = ivec2(uvec2(texel) % uvec2(noiseExtent));
     vec2 blueNoise = texelFetch(uBlueNoiseTexture, noiseTexel, 0).rg;
     float originSkyLight = clamp(texelFetch(uVoxelLightTexture, texel, 0).r, 0.0, 1.0);
     float originSkyPrior = originSkyLight * originSkyLight * originSkyLight;
-    RtgiPrimaryTraceSample guideSample;
-    vec3 primaryRadiance = vec3(0.0);
-    for (uint sampleIndex = 0u; sampleIndex < RTGI_PRIMARY_SAMPLE_COUNT; ++sampleIndex) {
-        uint phase = sampleIndex * RTGI_PRIMARY_SAMPLE_PHASE_STRIDE;
-        vec2 sampleValue = pc.materialGeometryCounts.z != 0u
-                               ? rtgiReferenceHammersleySample(pc.frameMaskAndFlags.x + phase, uvec2(texel))
-                               : fract(blueNoise + rtgiPixelScrambledCranleyPattersonRotation(
-                                                       pc.frameMaskAndFlags.x + phase, uvec2(texel)));
-        vec3 rayDirection = rtgiCosineHemisphereDirection(sampleValue, samplingNormal);
-        if (dot(rayDirection, geometricNormal) < 0.0) {
-            rayDirection = normalize(reflect(rayDirection, geometricNormal));
-        }
-        float primaryDirectionPdf = max(dot(samplingNormal, rayDirection), 0.0) / 3.14159265358979323846;
-        RtgiPrimaryTraceSample primarySample;
-        if (!rtgiTracePrimarySample(worldPosition, samplingNormal, geometricNormal, pixelWorldFootprint,
-                                    primarySurfaceDistance, originSkyPrior, texel, rayDirection,
-                                    primaryDirectionPdf, worldLightGuide, phase, primarySample)) {
-            rtgiWriteResult(texel, vec3(0.0), vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE, emissiveStatus,
-                            primarySample.candidateCount, primarySample.confirmedCount, 0u);
-            return;
-        }
-        primaryRadiance += primarySample.radiance;
-        if (sampleIndex == 0u) {
-            // NRD accepts one hit-distance and material identity per pixel.
-            // Keep the first primary event while averaging radiance separately.
-            guideSample = primarySample;
-        }
+
+    vec2 sampleValue = pc.materialGeometryCounts.z != 0u
+                           ? rtgiReferenceR2Sample(pc.frameMaskAndFlags.x, uvec2(texel))
+                           : fract(blueNoise + rtgiPixelScrambledCranleyPattersonRotation(
+                                                   pc.frameMaskAndFlags.x, uvec2(texel)));
+    vec3 rayDirection = rtgiCosineHemisphereDirection(sampleValue, samplingNormal);
+    if (dot(rayDirection, geometricNormal) < 0.0) {
+        rayDirection = normalize(reflect(rayDirection, geometricNormal));
     }
-    primaryRadiance /= float(RTGI_PRIMARY_SAMPLE_COUNT);
-    vec3 radiance = primaryRadiance + guidedWorldLightRadiance;
-    rtgiWriteResult(texel, radiance, emissiveRadiance, guideSample.hitDistance, guideSample.classification,
-                    emissiveStatus, guideSample.candidateCount, guideSample.confirmedCount,
-                    guideSample.hitIdentityHash);
+
+    RtgiPrimaryTraceSample primarySample;
+    if (!rtgiTracePrimarySample(worldPosition, geometricNormal, pixelWorldFootprint, primarySurfaceDistance,
+                                originSkyPrior, texel, rayDirection, primarySample)) {
+        rtgiWriteResult(texel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE,
+                        primarySample.candidateCount, primarySample.confirmedCount, 0u);
+        return;
+    }
+    rtgiWriteResult(texel, primarySample.radiance, primarySample.hitDistance, primarySample.classification,
+                    primarySample.candidateCount, primarySample.confirmedCount, primarySample.hitIdentityHash);
 }

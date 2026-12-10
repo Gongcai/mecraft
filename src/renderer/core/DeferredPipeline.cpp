@@ -600,9 +600,7 @@ void DeferredPipeline::initializePasses(GameResources& resources, shadow::Shadow
     m_ssgiPass = std::make_unique<SsgiPass>();
     m_rtgiTracePass = std::make_unique<RtgiTracePass>();
     m_nrdGuidePrepPass = std::make_unique<NrdGuidePrepPass>();
-    m_rtgiEmissiveTemporalPass = std::make_unique<RtgiEmissiveTemporalPass>();
     m_rtgiSignalPackPass = std::make_unique<RtgiSignalPackPass>();
-    m_rtgiValidationComposePass = std::make_unique<RtgiValidationComposePass>();
 #if defined(MECRAFT_ENABLE_NRD)
     m_nrdBridge = std::make_unique<renderer::nrd::NrdRenderGraphBridge>();
     m_nrdClearHistory = true;
@@ -698,12 +696,8 @@ void DeferredPipeline::shutdown() {
     if (m_nrdBridge)
         m_nrdBridge->shutdown();
 #endif
-    if (m_rtgiValidationComposePass)
-        m_rtgiValidationComposePass->shutdown();
     if (m_rtgiSignalPackPass)
         m_rtgiSignalPackPass->shutdown();
-    if (m_rtgiEmissiveTemporalPass)
-        m_rtgiEmissiveTemporalPass->shutdown();
     if (m_nrdGuidePrepPass)
         m_nrdGuidePrepPass->shutdown();
     if (m_rtgiTracePass)
@@ -757,9 +751,7 @@ void DeferredPipeline::shutdown() {
     m_nrdBridge.reset();
     m_nrdClearHistory = true;
 #endif
-    m_rtgiValidationComposePass.reset();
     m_rtgiSignalPackPass.reset();
-    m_rtgiEmissiveTemporalPass.reset();
     m_nrdGuidePrepPass.reset();
     m_rtgiTracePass.reset();
     m_dofPass.reset();
@@ -847,7 +839,8 @@ bool DeferredPipeline::ensureRtgiValidationOutputTextures(RhiDevice& rhiDevice, 
 
     m_rtgiValidationOutputWidth = width;
     m_rtgiValidationOutputHeight = height;
-    m_rtgiValidationOutputInitialized = false;
+    m_rtgiRawValidationOutputInitialized = false;
+    m_nrdValidationOutputsInitialized = false;
     return true;
 }
 
@@ -886,7 +879,9 @@ void DeferredPipeline::destroyRtgiValidationOutputTextures(RhiDevice& rhiDevice)
     m_rtgiLeakageViewZValidationView = {};
     m_rtgiValidationOutputWidth = 0u;
     m_rtgiValidationOutputHeight = 0u;
-    m_rtgiValidationOutputInitialized = false;
+    m_rtgiRawValidationOutputInitialized = false;
+    m_nrdValidationOutputsInitialized = false;
+    m_rtgiLeakageGuidesCaptured = false;
 }
 
 void DeferredPipeline::invalidateHistory() {
@@ -895,9 +890,6 @@ void DeferredPipeline::invalidateHistory() {
 #if defined(MECRAFT_ENABLE_NRD)
     m_nrdClearHistory = true;
 #endif
-    if (m_rtgiEmissiveTemporalPass) {
-        m_rtgiEmissiveTemporalPass->invalidateHistory();
-    }
     if (m_cloudPass) {
         m_cloudPass->invalidateHistory();
     }
@@ -928,6 +920,7 @@ FrameOutput DeferredPipeline::renderFrame(const FrameContext& ctx, const RenderS
     m_waterRenderedAfterTemporal = false;
     m_rtgiRawDiffuseTexture = {};
     m_nrdDiffuseTexture = {};
+    m_rtgiLeakageGuidesCaptured = false;
 
     // Ensure deferred targets are sized correctly
     if (!targets.ensureSize(windowWidth, windowHeight, m_currentSettings.shadow.resolution)) {
@@ -948,9 +941,6 @@ FrameOutput DeferredPipeline::renderFrame(const FrameContext& ctx, const RenderS
         }
         if (m_volumetricPass) {
             m_volumetricPass->invalidateHistory();
-        }
-        if (m_rtgiEmissiveTemporalPass) {
-            m_rtgiEmissiveTemporalPass->invalidateHistory();
         }
     }
 
@@ -1050,6 +1040,7 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
     const bool rtgiEnabled = settings.rtgi.enabled;
     const bool nrdEnabled = rtgiEnabled && settings.nrd.enabled;
     const bool rtgiReferenceSampling = rtgiEnabled && settings.rtgi.referenceSamplingEnabled && !nrdEnabled;
+    const bool captureRtgiValidation = rtgiEnabled && ctx.captureRtgiValidationOutputs;
     if (nrdEnabled && (!std::isfinite(ctx.deltaTime) || ctx.deltaTime < 0.0f)) {
         MECRAFT_LOG_STREAM(std::cerr << "[DeferredPipeline] NRD requires a finite non-negative frame delta\n");
         return false;
@@ -1071,8 +1062,7 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
     if (nrdEnabled) {
 #if defined(MECRAFT_ENABLE_NRD)
         if (!rhiDevice.capabilities().storageImageExtendedFormats || m_nrdGuidePrepPass == nullptr ||
-            m_rtgiEmissiveTemporalPass == nullptr || m_rtgiSignalPackPass == nullptr ||
-            m_rtgiValidationComposePass == nullptr || m_nrdBridge == nullptr) {
+            m_rtgiSignalPackPass == nullptr || m_nrdBridge == nullptr) {
             MECRAFT_LOG_STREAM(std::cerr << "[DeferredPipeline] NRD production requirements are unavailable\n");
             return false;
         }
@@ -1114,9 +1104,6 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
 #if defined(MECRAFT_ENABLE_NRD)
     if (rtgiTraceInspectionChanged) {
         m_nrdClearHistory = true;
-    }
-    if (m_rtgiEmissiveTemporalPass != nullptr && (!nrdEnabled || m_nrdClearHistory || nrdTemporalReset)) {
-        m_rtgiEmissiveTemporalPass->invalidateHistory();
     }
 #endif
     const bool ssaoEnabled = settings.ssao.enabled;
@@ -1233,7 +1220,6 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
     bool clusteredLightingGraphPrepared = false;
     uint32_t clusteredLightingSlotIndex = std::numeric_limits<uint32_t>::max();
     bool rtgiTraceGraphPrepared = false;
-    bool rtgiEmissiveTemporalGraphPrepared = false;
     bool skyIblGraphPrepared = false;
     bool reflectionProbeCaptureGraphPrepared = false;
     bool reflectionProbeGridGraphPrepared = false;
@@ -1273,10 +1259,6 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
         if (rtgiTraceGraphPrepared) {
             m_rtgiTracePass->finishGraphExecution(false, RhiSubmissionToken{});
             rtgiTraceGraphPrepared = false;
-        }
-        if (rtgiEmissiveTemporalGraphPrepared) {
-            m_rtgiEmissiveTemporalPass->finishGraphExecution(false);
-            rtgiEmissiveTemporalGraphPrepared = false;
         }
         if (localShadowGraphPrepared) {
             m_localShadowPass->finishGraphExecution(false);
@@ -1565,11 +1547,9 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
     RgTextureHandle grassColormap;
     RgTextureHandle foliageColormap;
     RgTextureHandle rtgiRawDiffuse;
-    RgTextureHandle rtgiEmissiveDirect;
     RgTextureHandle rtgiRawValidationOutput;
     RgTextureHandle rtgiValidation;
-    RgTextureHandle rtgiRelaxDiffuse;
-    RgTextureHandle rtgiReblurDiffuse;
+    RgTextureHandle rtgiPackedDiffuse;
     RgTextureHandle nrdMotion;
     RgTextureHandle nrdNormalRoughness;
     RgTextureHandle nrdViewZ;
@@ -1629,41 +1609,53 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
     }
 
     if (rtgiEnabled) {
-        if (!ensureRtgiValidationOutputTextures(rhiDevice, ctx.temporalExtents.renderExtent.width,
-                                                ctx.temporalExtents.renderExtent.height)) {
-            return failGraphSetup(__LINE__);
-        }
-        RhiTextureDesc rawValidationOutputDesc;
-        RhiTextureDesc denoisedValidationOutputDesc;
-        RhiTextureDesc leakageNormalValidationOutputDesc;
-        RhiTextureDesc leakageViewZValidationOutputDesc;
-        if (!rhiDevice.getTextureDesc(m_rtgiRawDiffuseValidationTexture, rawValidationOutputDesc) ||
-            !rhiDevice.getTextureDesc(m_nrdDiffuseValidationTexture, denoisedValidationOutputDesc) ||
-            !rhiDevice.getTextureDesc(m_rtgiLeakageNormalValidationTexture, leakageNormalValidationOutputDesc) ||
-            !rhiDevice.getTextureDesc(m_rtgiLeakageViewZValidationTexture, leakageViewZValidationOutputDesc)) {
-            return failGraphSetup(__LINE__);
-        }
-        const RhiResourceState validationOutputInitialState =
-            m_rtgiValidationOutputInitialized ? RhiResourceState::ShaderRead : RhiResourceState::Undefined;
-        rtgiRawValidationOutput = m_renderGraph.importTexture(
-            {"RTGI.RawDiffuseValidationOutput", m_rtgiRawDiffuseValidationTexture, rawValidationOutputDesc,
-             validationOutputInitialState, RhiResourceState::ShaderRead, m_rtgiRawDiffuseValidationView,
-             RhiQueueType::Graphics, RhiQueueType::Graphics});
-        nrdDiffuseValidationOutput = m_renderGraph.importTexture(
-            {"NRD.DiffuseValidationOutput", m_nrdDiffuseValidationTexture, denoisedValidationOutputDesc,
-             validationOutputInitialState, RhiResourceState::ShaderRead, m_nrdDiffuseValidationView,
-             RhiQueueType::Graphics, RhiQueueType::Graphics});
-        rtgiLeakageNormalValidationOutput = m_renderGraph.importTexture(
-            {"RTGI.LeakageNormalValidationOutput", m_rtgiLeakageNormalValidationTexture,
-             leakageNormalValidationOutputDesc, validationOutputInitialState, RhiResourceState::ShaderRead,
-             m_rtgiLeakageNormalValidationView, RhiQueueType::Graphics, RhiQueueType::Graphics});
-        rtgiLeakageViewZValidationOutput = m_renderGraph.importTexture(
-            {"RTGI.LeakageViewZValidationOutput", m_rtgiLeakageViewZValidationTexture, leakageViewZValidationOutputDesc,
-             validationOutputInitialState, RhiResourceState::ShaderRead, m_rtgiLeakageViewZValidationView,
-             RhiQueueType::Graphics, RhiQueueType::Graphics});
-        if (!rtgiRawValidationOutput.isValid() || !nrdDiffuseValidationOutput.isValid() ||
-            !rtgiLeakageNormalValidationOutput.isValid() || !rtgiLeakageViewZValidationOutput.isValid()) {
-            return failGraphSetup(__LINE__);
+        if (captureRtgiValidation) {
+            if (!ensureRtgiValidationOutputTextures(rhiDevice, ctx.temporalExtents.renderExtent.width,
+                                                    ctx.temporalExtents.renderExtent.height)) {
+                return failGraphSetup(__LINE__);
+            }
+            RhiTextureDesc rawValidationOutputDesc;
+            if (!rhiDevice.getTextureDesc(m_rtgiRawDiffuseValidationTexture, rawValidationOutputDesc)) {
+                return failGraphSetup(__LINE__);
+            }
+            const RhiResourceState rawInitialState =
+                m_rtgiRawValidationOutputInitialized ? RhiResourceState::ShaderRead : RhiResourceState::Undefined;
+            rtgiRawValidationOutput = m_renderGraph.importTexture(
+                {"RTGI.RawDiffuseValidationOutput", m_rtgiRawDiffuseValidationTexture, rawValidationOutputDesc,
+                 rawInitialState, RhiResourceState::ShaderRead, m_rtgiRawDiffuseValidationView,
+                 RhiQueueType::Graphics, RhiQueueType::Graphics});
+            if (!rtgiRawValidationOutput.isValid()) {
+                return failGraphSetup(__LINE__);
+            }
+            if (nrdEnabled) {
+                RhiTextureDesc denoisedValidationOutputDesc;
+                RhiTextureDesc leakageNormalValidationOutputDesc;
+                RhiTextureDesc leakageViewZValidationOutputDesc;
+                if (!rhiDevice.getTextureDesc(m_nrdDiffuseValidationTexture, denoisedValidationOutputDesc) ||
+                    !rhiDevice.getTextureDesc(m_rtgiLeakageNormalValidationTexture,
+                                              leakageNormalValidationOutputDesc) ||
+                    !rhiDevice.getTextureDesc(m_rtgiLeakageViewZValidationTexture, leakageViewZValidationOutputDesc)) {
+                    return failGraphSetup(__LINE__);
+                }
+                const RhiResourceState nrdValidationInitialState =
+                    m_nrdValidationOutputsInitialized ? RhiResourceState::ShaderRead : RhiResourceState::Undefined;
+                nrdDiffuseValidationOutput = m_renderGraph.importTexture(
+                    {"NRD.DiffuseValidationOutput", m_nrdDiffuseValidationTexture, denoisedValidationOutputDesc,
+                     nrdValidationInitialState, RhiResourceState::ShaderRead, m_nrdDiffuseValidationView,
+                     RhiQueueType::Graphics, RhiQueueType::Graphics});
+                rtgiLeakageNormalValidationOutput = m_renderGraph.importTexture(
+                    {"RTGI.LeakageNormalValidationOutput", m_rtgiLeakageNormalValidationTexture,
+                     leakageNormalValidationOutputDesc, nrdValidationInitialState, RhiResourceState::ShaderRead,
+                     m_rtgiLeakageNormalValidationView, RhiQueueType::Graphics, RhiQueueType::Graphics});
+                rtgiLeakageViewZValidationOutput = m_renderGraph.importTexture(
+                    {"RTGI.LeakageViewZValidationOutput", m_rtgiLeakageViewZValidationTexture,
+                     leakageViewZValidationOutputDesc, nrdValidationInitialState, RhiResourceState::ShaderRead,
+                     m_rtgiLeakageViewZValidationView, RhiQueueType::Graphics, RhiQueueType::Graphics});
+                if (!nrdDiffuseValidationOutput.isValid() || !rtgiLeakageNormalValidationOutput.isValid() ||
+                    !rtgiLeakageViewZValidationOutput.isValid()) {
+                    return failGraphSetup(__LINE__);
+                }
+            }
         }
         if (!importTexture(terrainAlbedoTexture, {}, RhiResourceState::ShaderRead, terrainAlbedo) ||
             !importTexture(terrainNormalTexture, {}, RhiResourceState::ShaderRead, terrainNormal) ||
@@ -1687,7 +1679,7 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
             handle = m_renderGraph.createTexture({name, desc, RhiResourceState::ShaderRead});
             return handle.isValid();
         };
-        // Validation exports the resolved linear HDR RTGI outputs through a texture-to-buffer copy.
+        // Validation exports the resolved linear HDR RTGI outputs through a texture-to-texture copy.
         // Every transient signal sharing this usage must therefore support TransferSrc.
         const RhiTextureUsageFlags sampledStorage = rhiFlag(RhiTextureUsage::Sampled) |
                                                     rhiFlag(RhiTextureUsage::Storage) |
@@ -1696,16 +1688,12 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
         const RhiTextureUsageFlags nrdValidationUsage = sampledStorage | rhiFlag(RhiTextureUsage::ColorAttachment);
         if (!createRtgiTexture("RTGI.RawDiffuseRadianceHitDistance", RhiTextureFormat::Rgba16Float, sampledStorage,
                                rtgiRawDiffuse) ||
-            !createRtgiTexture("RTGI.EmissiveDirectRadiance", RhiTextureFormat::Rgba16Float, sampledStorage,
-                               rtgiEmissiveDirect) ||
             !createRtgiTexture("RTGI.Validation", RhiTextureFormat::Rg32Uint, sampledStorage, rtgiValidation)) {
             return failGraphSetup(__LINE__);
         }
         if (nrdEnabled &&
-            (!createRtgiTexture("RTGI.RelaxDiffuseRadianceHitDistance", RhiTextureFormat::Rgba16Float, sampledStorage,
-                                rtgiRelaxDiffuse) ||
-             !createRtgiTexture("RTGI.ReblurDiffuseRadianceHitDistance", RhiTextureFormat::Rgba16Float, sampledStorage,
-                                rtgiReblurDiffuse) ||
+            (!createRtgiTexture("RTGI.PackedDiffuseRadianceHitDistance", RhiTextureFormat::Rgba16Float, sampledStorage,
+                                rtgiPackedDiffuse) ||
              !createRtgiTexture("NRD.Motion", RhiTextureFormat::Rgba16Float, sampledStorage, nrdMotion) ||
              !createRtgiTexture("NRD.NormalRoughness", RhiTextureFormat::Rgb10A2Unorm, sampledStorage,
                                 nrdNormalRoughness) ||
@@ -1725,7 +1713,8 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
         DeferredRenderTargets* const targetsPointer = &targets;
         m_renderGraph.setPreRecordCallback([this, targetsPointer, sceneLighting, sceneComposite, transparentComposite,
                                             transparentCompositeDepth, reflection, cloud, rtgiRawValidationOutput,
-                                            nrdOutputDiffuse, nrdDiffuseValidationOutput]() {
+                                            nrdOutputDiffuse, nrdDiffuseValidationOutput,
+                                            rtgiLeakageNormalValidationOutput, rtgiLeakageViewZValidationOutput]() {
             const auto publish = [this, targetsPointer](const DeferredTransientTarget target,
                                                         const RgTextureHandle handle) {
                 targetsPointer->publishTransientTarget(target, m_renderGraph.resolvedTexture(handle),
@@ -1742,6 +1731,8 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
             m_nrdDiffuseTexture = nrdOutputDiffuse.isValid() && nrdDiffuseValidationOutput.isValid()
                                       ? m_nrdDiffuseValidationTexture
                                       : RhiTextureHandle{};
+            m_rtgiLeakageGuidesCaptured =
+                rtgiLeakageNormalValidationOutput.isValid() && rtgiLeakageViewZValidationOutput.isValid();
         });
     }
 
@@ -2152,7 +2143,6 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
     reflectionProbeGridGraphPrepared = true;
 
     RgTextureHandle rtgiDiffuseTexture = albedo;
-    RgTextureHandle rtgiEmissiveTexture = albedo;
     DeferredLightingPass::RtgiDiffuseEncoding rtgiDiffuseEncoding = DeferredLightingPass::RtgiDiffuseEncoding::Disabled;
     float rtgiRadianceScale = 1.0f;
     if (rtgiEnabled) {
@@ -2169,8 +2159,6 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
         rtgiResources.foliageColormap = foliageColormap;
         rtgiResources.skyCapture = skyCapture;
         rtgiResources.diffuseRadianceHitDistance = rtgiRawDiffuse;
-        rtgiResources.emissiveDirectRadiance = rtgiEmissiveDirect;
-        rtgiResources.combinedDiffuseRadianceHitDistance = rtgiRawValidationOutput;
         rtgiResources.validation = rtgiValidation;
 
         RtgiTracePass::LightingResources rtgiLighting;
@@ -2210,8 +2198,27 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
             return failGraphSetup(__LINE__);
         }
         rtgiTraceGraphPrepared = true;
+        if (captureRtgiValidation) {
+            const uint32_t validationWidth = ctx.temporalExtents.renderExtent.width;
+            const uint32_t validationHeight = ctx.temporalExtents.renderExtent.height;
+            RenderGraphPassBuilder rawValidationCopy = m_renderGraph.addPass(
+                {"RTGI.RawDiffuseValidationCopy", RgPassType::Copy, RhiQueueType::Graphics,
+                 /*threadSafeRecord=*/true});
+            rawValidationCopy.dependsOn(graphTail)
+                .readTexture(rtgiRawDiffuse, RhiResourceState::TransferSrc)
+                .writeTexture(rtgiRawValidationOutput, RhiResourceState::TransferDst)
+                .setExecute([rtgiRawDiffuse, rtgiRawValidationOutput, validationWidth,
+                             validationHeight](RgPassContext& pass) {
+                    RhiTextureCopy copy;
+                    copy.src = pass.texture(rtgiRawDiffuse);
+                    copy.dst = pass.texture(rtgiRawValidationOutput);
+                    copy.extent = {validationWidth, validationHeight, 1u};
+                    pass.commandList().copyTexture(copy);
+                    return true;
+                });
+            graphTail = rawValidationCopy.handle();
+        }
         rtgiDiffuseTexture = rtgiRawDiffuse;
-        rtgiEmissiveTexture = rtgiEmissiveDirect;
         rtgiDiffuseEncoding = DeferredLightingPass::RtgiDiffuseEncoding::LinearRgb;
         // The raw trace target and Scene HDR use the same pre-exposed domain.
         rtgiRadianceScale = 1.0f;
@@ -2229,8 +2236,7 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
             RtgiSignalPackPass::GraphResources packResources;
             packResources.rawDiffuseRadianceHitDistance = rtgiRawDiffuse;
             packResources.depth = depth;
-            packResources.relaxDiffuseRadianceHitDistance = rtgiRelaxDiffuse;
-            packResources.reblurDiffuseRadianceHitDistance = rtgiReblurDiffuse;
+            packResources.packedDiffuseRadianceHitDistance = rtgiPackedDiffuse;
             packResources.validation = rtgiValidation;
             graphTail = m_rtgiSignalPackPass->addGraphPass(m_renderGraph, ctx, packSettings, packResources, graphTail);
             if (!graphTail.isValid()) {
@@ -2239,6 +2245,10 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
 
             NrdGuidePrepPass::Settings guideSettings;
             guideSettings.denoisingRange = settings.nrd.denoisingRange;
+            guideSettings.historyValid = !m_nrdClearHistory && !nrdTemporalReset;
+            guideSettings.useJitteredProjection = traceSettings.useJitteredProjection;
+            guideSettings.useVoxelGeometricNormal = m_shared->terrain != nullptr;
+            guideSettings.writeLeakageGuides = captureRtgiValidation;
             NrdGuidePrepPass::GraphResources guideResources;
             guideResources.depth = depth;
             guideResources.normalAo = normalAo;
@@ -2248,35 +2258,14 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
             guideResources.normalRoughness = nrdNormalRoughness;
             guideResources.viewZ = nrdViewZ;
             guideResources.reprojectionCoverage = nrdReprojectionCoverage;
-            guideResources.leakageNormal = rtgiLeakageNormalValidationOutput;
-            guideResources.leakageViewZ = rtgiLeakageViewZValidationOutput;
-            guideSettings.historyValid = !m_nrdClearHistory && !nrdTemporalReset;
-            guideSettings.useJitteredProjection = traceSettings.useJitteredProjection;
-            guideSettings.useVoxelGeometricNormal = m_shared->terrain != nullptr;
+            if (captureRtgiValidation) {
+                guideResources.leakageNormal = rtgiLeakageNormalValidationOutput;
+                guideResources.leakageViewZ = rtgiLeakageViewZValidationOutput;
+            }
             graphTail = m_nrdGuidePrepPass->addGraphPass(m_renderGraph, ctx, guideSettings, guideResources, graphTail);
             if (!graphTail.isValid()) {
                 return failGraphSetup(__LINE__);
             }
-
-            RtgiEmissiveTemporalPass::Settings emissiveTemporalSettings;
-            emissiveTemporalSettings.historyValid = guideSettings.historyValid;
-            emissiveTemporalSettings.relativeDepthThreshold = settings.nrd.disocclusionThreshold;
-            emissiveTemporalSettings.maximumViewZ = settings.nrd.denoisingRange * 2.0f;
-            RtgiEmissiveTemporalPass::GraphResources emissiveTemporalResources;
-            emissiveTemporalResources.currentEmissiveDirectRadiance = rtgiEmissiveDirect;
-            emissiveTemporalResources.motion = nrdMotion;
-            emissiveTemporalResources.reprojectionCoverage = nrdReprojectionCoverage;
-            emissiveTemporalResources.normalRoughness = nrdNormalRoughness;
-            emissiveTemporalResources.viewZ = nrdViewZ;
-            const RtgiEmissiveTemporalPass::GraphOutput emissiveTemporalOutput =
-                m_rtgiEmissiveTemporalPass->addGraphPass(m_renderGraph, ctx, emissiveTemporalSettings,
-                                                         emissiveTemporalResources, graphTail);
-            if (!emissiveTemporalOutput.isValid()) {
-                return failGraphSetup(__LINE__);
-            }
-            graphTail = emissiveTemporalOutput.pass;
-            rtgiEmissiveTexture = emissiveTemporalOutput.filteredEmissiveDirectRadiance;
-            rtgiEmissiveTemporalGraphPrepared = true;
 
             // NRD deliberately skips pixels beyond denoisingRange. Define
             // those pixels as zero indirect radiance before every dispatch so
@@ -2298,12 +2287,10 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
             graphTail = nrdOutputInit.handle();
 
             renderer::nrd::NrdExternalResources externalResources;
-            const RgTextureHandle nrdInputSignal =
-                settings.nrd.method == NrdDiffuseMethod::Relax ? rtgiRelaxDiffuse : rtgiReblurDiffuse;
             if (!externalResources.bind(::nrd::ResourceType::IN_MV, nrdMotion) ||
                 !externalResources.bind(::nrd::ResourceType::IN_NORMAL_ROUGHNESS, nrdNormalRoughness) ||
                 !externalResources.bind(::nrd::ResourceType::IN_VIEWZ, nrdViewZ) ||
-                !externalResources.bind(::nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, nrdInputSignal) ||
+                !externalResources.bind(::nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, rtgiPackedDiffuse) ||
                 !externalResources.bind(::nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, nrdOutputDiffuse) ||
                 !externalResources.bind(::nrd::ResourceType::OUT_VALIDATION, nrdValidation)) {
                 return failGraphSetup(__LINE__);
@@ -2388,18 +2375,25 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
                 return failGraphSetup(__LINE__);
             }
             graphTail = nrdDispatch.lastPass;
-            RtgiValidationComposePass::Settings composeSettings;
-            composeSettings.encoding = settings.nrd.method == NrdDiffuseMethod::Relax
-                                           ? RtgiValidationComposePass::Encoding::RelaxLinearRgb
-                                           : RtgiValidationComposePass::Encoding::ReblurYCoCg;
-            RtgiValidationComposePass::GraphResources composeResources;
-            composeResources.denoisedIndirectRadianceHitDistance = nrdOutputDiffuse;
-            composeResources.emissiveDirectRadiance = rtgiEmissiveTexture;
-            composeResources.combinedValidationRadiance = nrdDiffuseValidationOutput;
-            graphTail = m_rtgiValidationComposePass->addGraphPass(m_renderGraph, ctx, composeSettings, composeResources,
-                                                                  graphTail);
-            if (!graphTail.isValid()) {
-                return failGraphSetup(__LINE__);
+            if (captureRtgiValidation) {
+                const uint32_t validationWidth = ctx.temporalExtents.renderExtent.width;
+                const uint32_t validationHeight = ctx.temporalExtents.renderExtent.height;
+                RenderGraphPassBuilder nrdValidationCopy = m_renderGraph.addPass(
+                    {"NRD.DiffuseValidationCopy", RgPassType::Copy, RhiQueueType::Graphics,
+                     /*threadSafeRecord=*/true});
+                nrdValidationCopy.dependsOn(graphTail)
+                    .readTexture(nrdOutputDiffuse, RhiResourceState::TransferSrc)
+                    .writeTexture(nrdDiffuseValidationOutput, RhiResourceState::TransferDst)
+                    .setExecute([nrdOutputDiffuse, nrdDiffuseValidationOutput, validationWidth,
+                                 validationHeight](RgPassContext& pass) {
+                        RhiTextureCopy copy;
+                        copy.src = pass.texture(nrdOutputDiffuse);
+                        copy.dst = pass.texture(nrdDiffuseValidationOutput);
+                        copy.extent = {validationWidth, validationHeight, 1u};
+                        pass.commandList().copyTexture(copy);
+                        return true;
+                    });
+                graphTail = nrdValidationCopy.handle();
             }
             rtgiDiffuseTexture = nrdOutputDiffuse;
             rtgiDiffuseEncoding = settings.nrd.method == NrdDiffuseMethod::Reblur
@@ -2452,13 +2446,11 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
         .readTexture(rippleNormal, RhiResourceState::ShaderRead)
         .readWriteTexture(sceneLighting, RhiResourceState::RenderTarget);
     if (rtgiDiffuseEncoding != DeferredLightingPass::RtgiDiffuseEncoding::Disabled) {
-        lighting.readTexture(rtgiDiffuseTexture, RhiResourceState::ShaderRead)
-            .readTexture(rtgiEmissiveTexture, RhiResourceState::ShaderRead);
+        lighting.readTexture(rtgiDiffuseTexture, RhiResourceState::ShaderRead);
     }
-    lighting.setExecute([&, rtgiDiffuseTexture, rtgiEmissiveTexture, rtgiDiffuseEncoding,
-                         rtgiRadianceScale](RgPassContext& pass) {
+    lighting.setExecute([&, rtgiDiffuseTexture, rtgiDiffuseEncoding, rtgiRadianceScale](RgPassContext& pass) {
         return m_lightingPass->execute(pass.commandList(), ctx, settings, targets, pass.textureView(rtgiDiffuseTexture),
-                                       pass.textureView(rtgiEmissiveTexture), rtgiDiffuseEncoding, rtgiRadianceScale,
+                                       rtgiDiffuseEncoding, rtgiRadianceScale,
                                        clusteredLightingResources.consumerBindGroup,
                                        clusteredLightingResources.activeLightCount, clusteredLightingResources.grid);
     });
@@ -3060,7 +3052,7 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
                                    transparencyMask,
                                    f0Metallic,
                                    objectMaterialId,
-                                   rtgiRawValidationOutput.isValid() ? rtgiRawValidationOutput : sceneLighting,
+                                   rtgiRawDiffuse.isValid() ? rtgiRawDiffuse : sceneLighting,
                                    rtgiValidation.isValid() ? rtgiValidation : objectMaterialId,
                                    nrdMotion.isValid() ? nrdMotion : velocity,
                                    nrdNormalRoughness.isValid() ? nrdNormalRoughness : normalAo,
@@ -3251,12 +3243,15 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
         MECRAFT_LOG_STREAM(std::cerr << "[DeferredPipeline] Render Graph execution failed: " << executed.message
                                      << '\n');
     }
-    if (executed.succeeded() && rtgiEnabled) {
-        m_rtgiValidationOutputInitialized = true;
+    if (executed.succeeded() && captureRtgiValidation) {
+        m_rtgiRawValidationOutputInitialized = true;
+        if (nrdEnabled) {
+            m_nrdValidationOutputsInitialized = true;
+        }
     }
     // A restarted NRD frame still consumes its trace sample. Advancing after
     // every successful temporal dispatch prevents sample zero from being
-    // repeated and preserves the exact 0..31 quality half-sequence.
+    // repeated across restarted histories.
     if (executed.succeeded() && (rtgiReferenceSampling || nrdEnabled) && !rtgiTraceInspection) {
         ++m_rtgiTemporalSampleIndex;
     }
@@ -3268,9 +3263,6 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
     }
     if (rtgiTraceGraphPrepared) {
         m_rtgiTracePass->finishGraphExecution(executed.succeeded(), executed.completionToken());
-    }
-    if (rtgiEmissiveTemporalGraphPrepared) {
-        m_rtgiEmissiveTemporalPass->finishGraphExecution(executed.succeeded());
     }
 #if defined(MECRAFT_ENABLE_NRD)
     if (m_nrdBridge != nullptr && m_nrdBridge->framePending()) {
@@ -4159,8 +4151,8 @@ FrameOutput DeferredPipeline::buildFrameOutput(const FrameContext& ctx) {
     output.skipPostProcess = false;
     output.rtgiRawDiffuse = m_rtgiRawDiffuseTexture;
     output.nrdDiffuse = m_nrdDiffuseTexture;
-    output.rtgiLeakageNormal = m_rtgiLeakageNormalValidationTexture;
-    output.rtgiLeakageViewZ = m_rtgiLeakageViewZValidationTexture;
+    output.rtgiLeakageNormal = m_rtgiLeakageGuidesCaptured ? m_rtgiLeakageNormalValidationTexture : RhiTextureHandle{};
+    output.rtgiLeakageViewZ = m_rtgiLeakageGuidesCaptured ? m_rtgiLeakageViewZValidationTexture : RhiTextureHandle{};
     output.nrdDiffuseEncoding = m_currentSettings.nrd.method == NrdDiffuseMethod::Reblur
                                     ? NrdDiffuseOutputEncoding::ReblurYCoCg
                                     : NrdDiffuseOutputEncoding::LinearRgb;
@@ -4168,7 +4160,8 @@ FrameOutput DeferredPipeline::buildFrameOutput(const FrameContext& ctx) {
     output.hasRtgiRawDiffuse = output.rtgiRawDiffuse.isValid();
     output.hasNrdDiffuse = output.nrdDiffuse.isValid();
     output.hasRtgiLeakageGuides =
-        output.hasNrdDiffuse && output.rtgiLeakageNormal.isValid() && output.rtgiLeakageViewZ.isValid();
+        m_rtgiLeakageGuidesCaptured && output.hasNrdDiffuse && output.rtgiLeakageNormal.isValid() &&
+        output.rtgiLeakageViewZ.isValid();
 
     return output;
 }

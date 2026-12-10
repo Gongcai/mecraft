@@ -373,6 +373,7 @@ struct ModelSceneDeferredRenderer::Impl {
     bool viewportUsesFsr1 = false;
     bool initialized = false;
     bool hasPreviousContext = false;
+    bool captureRtgiValidationOutputs = false;
     TemporalResetReasons pendingTemporalResetReasons = temporalResetReasonBit(TemporalResetReason::FirstFrame);
     std::string error;
 };
@@ -485,6 +486,7 @@ void ModelSceneDeferredRenderer::shutdown() {
     state.renderHeight = 0u;
     state.viewportUsesFsr1 = false;
     state.hasPreviousContext = false;
+    state.captureRtgiValidationOutputs = false;
     state.pendingTemporalResetReasons = temporalResetReasonBit(TemporalResetReason::FirstFrame);
     state.initialized = false;
 }
@@ -585,6 +587,7 @@ bool ModelSceneDeferredRenderer::render(const glm::mat4& view, const glm::mat4& 
         return false;
     }
     FrameContext context = *builtContext;
+    context.captureRtgiValidationOutputs = state.captureRtgiValidationOutputs;
     std::vector<renderer::contracts::SceneLight> lights;
     std::string lightError;
     if (state.geometryProvider == nullptr ||
@@ -791,6 +794,10 @@ void ModelSceneDeferredRenderer::setSettings(const RenderSettings& settings) {
     }
     state.settings = settings;
     state.invalidateTemporalHistory(resetReasons);
+}
+
+void ModelSceneDeferredRenderer::setRtgiValidationCaptureRequested(const bool requested) {
+    m_impl->captureRtgiValidationOutputs = requested;
 }
 
 RenderSettings ModelSceneDeferredRenderer::defaultSettings() {

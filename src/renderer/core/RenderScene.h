@@ -186,6 +186,7 @@ public:
     void setEyeInWater(bool inWater);
     void setRenderLocalPlayerModel(bool visible);
     void setHeldBlockLightValue(int value);
+    void setRtgiValidationCaptureRequested(bool requested) { m_captureRtgiValidationOutputs = requested; }
     [[nodiscard]] bool setSceneLights(std::vector<renderer::contracts::SceneLight> lights);
 
     // R7: Legacy bridge methods removed — use renderFrame() instead
@@ -401,6 +402,7 @@ private:
     bool m_eyeInWater = false;
     bool m_renderLocalPlayerModel = false;
     bool m_renderFirstPersonHeldItem = false;
+    bool m_captureRtgiValidationOutputs = false;
     renderer::lighting::VoxelLightRegistry m_voxelLightRegistry;
 
     // Pipeline implementations (Phase 9)

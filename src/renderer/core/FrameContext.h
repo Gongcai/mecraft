@@ -249,6 +249,10 @@ struct FrameContext {
 
     // Whether the first-person held item should be emitted into the deferred GBuffer.
     bool renderFirstPersonHeldItem = false;
+
+    // Whether this frame exports non-aliased RTGI HDR and leakage validation outputs.
+    // Normal production frames leave this false so zero persistent validation textures are allocated or written.
+    bool captureRtgiValidationOutputs = false;
 };
 
 #endif // MECRAFT_FRAME_CONTEXT_H

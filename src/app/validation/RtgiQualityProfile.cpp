@@ -30,17 +30,18 @@ using Json = nlohmann::json;
 }
 
 [[nodiscard]] bool readProfile(const Json& source, RtgiQualityProfile& profile) {
-    if (!source.is_object() || source.size() != 8u || !source.contains("id") || !source.contains("version") ||
+    if (!source.is_object() || source.size() != 9u || !source.contains("id") || !source.contains("version") ||
         !source.contains("scene_contract_id") || !source.contains("render_settings_id") ||
         !source.contains("camera_time_seconds") || !source.contains("capture_width") ||
-        !source.contains("capture_height") || !source.contains("roi")) {
+        !source.contains("capture_height") || !source.contains("reference_spp") || !source.contains("roi")) {
         return false;
     }
     if (!source.at("id").is_string() || !source.at("scene_contract_id").is_string() ||
         !source.at("render_settings_id").is_string() || !source.at("camera_time_seconds").is_number() ||
         !readUint32(source.at("version"), profile.version) ||
         !readUint32(source.at("capture_width"), profile.captureWidth) ||
-        !readUint32(source.at("capture_height"), profile.captureHeight)) {
+        !readUint32(source.at("capture_height"), profile.captureHeight) ||
+        !readUint32(source.at("reference_spp"), profile.referenceSpp)) {
         return false;
     }
     profile.id = source.at("id").get<std::string>();
@@ -56,9 +57,9 @@ using Json = nlohmann::json;
     return profile.version == kRtgiQualityProfileVersion && validIdentifier(profile.id) &&
            validIdentifier(profile.sceneContractId) && validIdentifier(profile.renderSettingsId) &&
            std::isfinite(profile.cameraTimeSeconds) && profile.cameraTimeSeconds >= 0.0 && profile.captureWidth != 0u &&
-           profile.captureHeight != 0u && profile.roi.width != 0u && profile.roi.height != 0u &&
-           profile.roi.x <= profile.captureWidth && profile.roi.y <= profile.captureHeight &&
-           profile.roi.width <= profile.captureWidth - profile.roi.x &&
+           profile.captureHeight != 0u && validRtgiQualityReferenceSpp(profile.referenceSpp) &&
+           profile.roi.width != 0u && profile.roi.height != 0u && profile.roi.x <= profile.captureWidth &&
+           profile.roi.y <= profile.captureHeight && profile.roi.width <= profile.captureWidth - profile.roi.x &&
            profile.roi.height <= profile.captureHeight - profile.roi.y;
 }
 

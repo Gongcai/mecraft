@@ -8,9 +8,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uRawDiffuseRadianceHitDistance;
 layout(set = 0, binding = 1) uniform sampler2D uDepthTexture;
-layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uRelaxDiffuseRadianceHitDistance;
-layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uReblurDiffuseRadianceHitDistance;
-layout(set = 0, binding = 4, rg32ui) uniform uimage2D uValidation;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uPackedDiffuseRadianceHitDistance;
+layout(set = 0, binding = 3, rg32ui) uniform uimage2D uValidation;
 
 #if defined(MECRAFT_RTGI_SIGNAL_PACK_RELAX) && defined(MECRAFT_RTGI_SIGNAL_PACK_REBLUR)
 #error "RTGI signal pack requires exactly one NRD method"
@@ -27,20 +26,12 @@ layout(push_constant) uniform RtgiSignalPackPushConstants {
 } pc;
 
 void rtgiSignalPackWriteZero(ivec2 texel) {
-#if defined(MECRAFT_RTGI_SIGNAL_PACK_RELAX)
-    imageStore(uRelaxDiffuseRadianceHitDistance, texel, vec4(0.0));
-#else
-    imageStore(uReblurDiffuseRadianceHitDistance, texel, vec4(0.0));
-#endif
+    imageStore(uPackedDiffuseRadianceHitDistance, texel, vec4(0.0));
 }
 
 void rtgiSignalPackFail(ivec2 texel, uvec4 validation) {
     rtgiSignalPackWriteZero(texel);
-    const uint classificationAndEmissiveMask =
-        RTGI_TRACE_VALIDATION_CLASSIFICATION_MASK |
-        (RTGI_TRACE_VALIDATION_EMISSIVE_STATUS_MASK << RTGI_TRACE_VALIDATION_EMISSIVE_STATUS_SHIFT);
-    uint validationWord = (validation.x & ~classificationAndEmissiveMask) | RTGI_TRACE_CLASS_NON_FINITE |
-                          (RTGI_EMISSIVE_STATUS_INVALID << RTGI_TRACE_VALIDATION_EMISSIVE_STATUS_SHIFT);
+    uint validationWord = (validation.x & ~RTGI_TRACE_VALIDATION_CLASSIFICATION_MASK) | RTGI_TRACE_CLASS_NON_FINITE;
     imageStore(uValidation, texel, uvec4(validationWord, validation.y, 0u, 0u));
 }
 
@@ -96,7 +87,7 @@ void main() {
         rtgiSignalPackFail(texel, validation);
         return;
     }
-    imageStore(uRelaxDiffuseRadianceHitDistance, texel, relaxSignal);
+    imageStore(uPackedDiffuseRadianceHitDistance, texel, relaxSignal);
 #else
     float viewZ;
     if (!rtgiSignalPackReconstructViewZ(texel, depth, viewZ)) {
@@ -112,6 +103,6 @@ void main() {
         rtgiSignalPackFail(texel, validation);
         return;
     }
-    imageStore(uReblurDiffuseRadianceHitDistance, texel, reblurSignal);
+    imageStore(uPackedDiffuseRadianceHitDistance, texel, reblurSignal);
 #endif
 }

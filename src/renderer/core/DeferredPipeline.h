@@ -11,10 +11,8 @@
 #include "../passes/SsaoPass.h"
 #include "../passes/SsgiPass.h"
 #include "../passes/NrdGuidePrepPass.h"
-#include "../passes/RtgiEmissiveTemporalPass.h"
 #include "../passes/RtgiSignalPackPass.h"
 #include "../passes/RtgiTracePass.h"
-#include "../passes/RtgiValidationComposePass.h"
 #include "../passes/HiZPass.h"
 #include "../passes/VelocityPass.h"
 #include "../passes/ReflectionPass.h"
@@ -125,9 +123,7 @@ private:
     std::unique_ptr<SsgiPass> m_ssgiPass;
     std::unique_ptr<RtgiTracePass> m_rtgiTracePass;
     std::unique_ptr<NrdGuidePrepPass> m_nrdGuidePrepPass;
-    std::unique_ptr<RtgiEmissiveTemporalPass> m_rtgiEmissiveTemporalPass;
     std::unique_ptr<RtgiSignalPackPass> m_rtgiSignalPackPass;
-    std::unique_ptr<RtgiValidationComposePass> m_rtgiValidationComposePass;
 #if defined(MECRAFT_ENABLE_NRD)
     std::unique_ptr<renderer::nrd::NrdRenderGraphBridge> m_nrdBridge;
     bool m_nrdClearHistory = true;
@@ -182,7 +178,9 @@ private:
     RhiTextureViewHandle m_rtgiLeakageViewZValidationView;
     uint32_t m_rtgiValidationOutputWidth = 0u;
     uint32_t m_rtgiValidationOutputHeight = 0u;
-    bool m_rtgiValidationOutputInitialized = false;
+    bool m_rtgiRawValidationOutputInitialized = false;
+    bool m_nrdValidationOutputsInitialized = false;
+    bool m_rtgiLeakageGuidesCaptured = false;
     int m_heldBlockLightValue = 0;
     std::vector<renderer::contracts::SceneLight> m_sceneLights;
 

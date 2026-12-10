@@ -1492,6 +1492,7 @@ RenderScene::buildFrameContext(const IWorldView& worldView, const Camera& camera
     // State flags
     ctx.moonShadowActive = ctx.skyColors.moonVisibility > ctx.skyColors.sunVisibility;
     ctx.eyeInWater = m_eyeInWater;
+    ctx.captureRtgiValidationOutputs = m_captureRtgiValidationOutputs;
 
     // Multi-ray outdoor check is only needed while sky precipitation effects are active.
     if (ctx.weather.skyWetness > 0.01f) {

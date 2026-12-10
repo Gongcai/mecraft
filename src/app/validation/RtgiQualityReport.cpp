@@ -13,6 +13,7 @@
 #include <iomanip>
 #include <sstream>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace app::validation {
@@ -26,6 +27,12 @@ using Json = nlohmann::json;
 struct SequenceData final {
     std::vector<RtgiLinearImage> frames;
     std::vector<glm::dvec3> sum;
+};
+
+struct ReferenceSequenceData final {
+    std::vector<glm::dvec3> fullSum;
+    std::vector<glm::dvec3> firstHalfRoiSum;
+    std::vector<glm::dvec3> secondHalfRoiSum;
 };
 
 [[nodiscard]] std::string frameName(const std::string_view prefix, const uint32_t index) {
@@ -50,8 +57,12 @@ struct SequenceData final {
     }
     std::vector<std::string> expected;
     expected.reserve(frameCount);
+    std::unordered_set<std::string> expectedSet;
+    expectedSet.reserve(frameCount);
     for (uint32_t index = 0u; index < frameCount; ++index) {
-        expected.push_back(frameName(prefix, index));
+        std::string name = frameName(prefix, index);
+        expectedSet.insert(name);
+        expected.push_back(std::move(name));
     }
     const std::filesystem::directory_iterator end;
     for (; iterator != end; iterator.increment(directoryError)) {
@@ -61,7 +72,7 @@ struct SequenceData final {
         }
         const std::filesystem::directory_entry& entry = *iterator;
         const std::string name = entry.path().filename().generic_u8string();
-        if (sequenceFileName(name, prefix) && std::find(expected.begin(), expected.end(), name) == expected.end()) {
+        if (sequenceFileName(name, prefix) && expectedSet.find(name) == expectedSet.end()) {
             detail = entry.path().generic_u8string();
             return RtgiQualityReportError::UnexpectedSequenceFrame;
         }
@@ -162,33 +173,54 @@ struct SequenceData final {
     return RtgiQualityReportError::None;
 }
 
-[[nodiscard]] RtgiLinearImage averageRoi(const SequenceData& sequence, const uint32_t frameCount,
-                                         const RtgiValidationRoi& roi) {
+[[nodiscard]] RtgiQualityReportError loadReferenceSequence(const std::filesystem::path& directory,
+                                                           const std::string_view prefix, const uint32_t frameCount,
+                                                           const RtgiQualityProfile& profile,
+                                                           ReferenceSequenceData& data, std::string& detail) {
+    data = {};
+    const RtgiQualityReportError nameError = validateSequenceNames(directory, prefix, frameCount, detail);
+    if (nameError != RtgiQualityReportError::None) {
+        return nameError;
+    }
+    const size_t fullPixelCount = static_cast<size_t>(profile.captureWidth) * profile.captureHeight;
+    const size_t roiPixelCount = static_cast<size_t>(profile.roi.width) * profile.roi.height;
+    data.fullSum.assign(fullPixelCount, glm::dvec3{0.0});
+    data.firstHalfRoiSum.assign(roiPixelCount, glm::dvec3{0.0});
+    data.secondHalfRoiSum.assign(roiPixelCount, glm::dvec3{0.0});
+
+    const uint32_t halfCount = frameCount / 2u;
+    std::vector<glm::vec3> pixels;
+    for (uint32_t frame = 0u; frame < frameCount; ++frame) {
+        const std::filesystem::path path = directory / frameName(prefix, frame);
+        const RtgiQualityReportError loadError =
+            loadFrame(path, profile.captureWidth, profile.captureHeight, pixels, detail);
+        if (loadError != RtgiQualityReportError::None) {
+            return loadError;
+        }
+        for (size_t pixel = 0u; pixel < fullPixelCount; ++pixel) {
+            data.fullSum[pixel] += glm::dvec3{pixels[pixel]};
+        }
+        std::vector<glm::dvec3>& halfSum = frame < halfCount ? data.firstHalfRoiSum : data.secondHalfRoiSum;
+        for (uint32_t localY = 0u; localY < profile.roi.height; ++localY) {
+            const size_t srcRow = static_cast<size_t>(profile.roi.y + localY) * profile.captureWidth + profile.roi.x;
+            const size_t dstRow = static_cast<size_t>(localY) * profile.roi.width;
+            for (uint32_t localX = 0u; localX < profile.roi.width; ++localX) {
+                halfSum[dstRow + localX] += glm::dvec3{pixels[srcRow + localX]};
+            }
+        }
+    }
+    return RtgiQualityReportError::None;
+}
+
+[[nodiscard]] RtgiLinearImage averageRoiSum(const std::vector<glm::dvec3>& sum, const uint32_t frameCount,
+                                            const RtgiValidationRoi& roi) {
     RtgiLinearImage image;
     image.width = roi.width;
     image.height = roi.height;
-    image.pixels.resize(sequence.sum.size());
+    image.pixels.resize(sum.size());
     const double inverseFrameCount = 1.0 / static_cast<double>(frameCount);
     for (size_t pixel = 0u; pixel < image.pixels.size(); ++pixel) {
-        image.pixels[pixel] = glm::vec3{sequence.sum[pixel] * inverseFrameCount};
-    }
-    return image;
-}
-
-[[nodiscard]] RtgiLinearImage averageFrameRange(const std::vector<RtgiLinearImage>& frames, const size_t begin,
-                                                const size_t end) {
-    RtgiLinearImage image;
-    image.width = frames.front().width;
-    image.height = frames.front().height;
-    image.pixels.assign(frames.front().pixels.size(), glm::vec3{0.0f});
-    for (size_t frame = begin; frame < end; ++frame) {
-        for (size_t pixel = 0u; pixel < image.pixels.size(); ++pixel) {
-            image.pixels[pixel] += frames[frame].pixels[pixel];
-        }
-    }
-    const float inverseFrameCount = 1.0f / static_cast<float>(end - begin);
-    for (glm::vec3& pixel : image.pixels) {
-        pixel *= inverseFrameCount;
+        image.pixels[pixel] = glm::vec3{sum[pixel] * inverseFrameCount};
     }
     return image;
 }
@@ -202,17 +234,18 @@ struct SequenceData final {
     return sum / static_cast<double>(image.pixels.size());
 }
 
-[[nodiscard]] RtgiQualityReportError writeAveragedReference(const SequenceData& sequence, const uint32_t frameCount,
+[[nodiscard]] RtgiQualityReportError writeAveragedReference(const ReferenceSequenceData& sequence,
+                                                            const uint32_t frameCount,
                                                             const RtgiQualityProfile& profile,
                                                             const std::filesystem::path& outputPath,
                                                             RtgiLinearImage& referenceRoi, std::string& detail) {
     const double inverseFrameCount = 1.0 / static_cast<double>(frameCount);
-    std::vector<uint16_t> rgba16f(sequence.sum.size() * 4u);
+    std::vector<uint16_t> rgba16f(sequence.fullSum.size() * 4u);
     referenceRoi.width = profile.roi.width;
     referenceRoi.height = profile.roi.height;
     referenceRoi.pixels.resize(static_cast<size_t>(profile.roi.width) * profile.roi.height);
-    for (size_t pixel = 0u; pixel < sequence.sum.size(); ++pixel) {
-        const glm::dvec3 average = sequence.sum[pixel] * inverseFrameCount;
+    for (size_t pixel = 0u; pixel < sequence.fullSum.size(); ++pixel) {
+        const glm::dvec3 average = sequence.fullSum[pixel] * inverseFrameCount;
         for (uint32_t channel = 0u; channel < 3u; ++channel) {
             if (!std::isfinite(average[channel]) || average[channel] < 0.0 || average[channel] > 65504.0) {
                 detail = "reference average pixel " + std::to_string(pixel);
@@ -342,21 +375,42 @@ struct SequenceData final {
                                                  const RtgiQualityProfile& profile,
                                                  const RtgiQualityReportSummary& summary, std::string& detail) {
     Json gates;
+    gates["reference_convergence"] = Json{
+        {"evidence_available", true},
+        {"reference_spp", profile.referenceSpp},
+        {"half_split_spp", profile.referenceSpp / 2u},
+        {"luminance_ssim",
+         gateJson(true, summary.referenceConvergence.luminanceSsim, ">=", kRtgiReferenceHalfSsimThreshold,
+                  summary.referenceConvergence.luminanceSsim >= kRtgiReferenceHalfSsimThreshold)},
+        {"relative_luminance_error_p95",
+         gateJson(true, summary.referenceConvergence.relativeLuminanceErrorP95, "<=",
+                  kRtgiReferenceHalfErrorP95Threshold,
+                  summary.referenceConvergence.relativeLuminanceErrorP95 <= kRtgiReferenceHalfErrorP95Threshold)},
+        {"passed", summary.referenceConvergencePassed}};
     gates["variance_reduction"] =
         gateJson(true, summary.variance.reductionPercent, ">=", kRtgiVarianceReductionThresholdPercent,
                  summary.varianceReductionPassed);
+    gates["mean_luminance_bias"] =
+        gateJson(true, summary.comparison.meanLuminanceRelativeBias, "<=", kRtgiMeanLuminanceBiasThreshold,
+                 summary.meanLuminanceBiasPassed);
     gates["luminance_ssim"] = gateJson(true, summary.comparison.luminanceSsim, ">=", kRtgiLuminanceSsimThreshold,
                                        summary.luminanceSsimPassed);
+    gates["relative_luminance_error_p50"] =
+        gateJson(true, summary.comparison.relativeLuminanceErrorP50, "<=", kRtgiRelativeLuminanceErrorP50Threshold,
+                 summary.comparison.relativeLuminanceErrorP50 <= kRtgiRelativeLuminanceErrorP50Threshold);
     gates["relative_luminance_error_p95"] =
         gateJson(true, summary.comparison.relativeLuminanceErrorP95, "<=", kRtgiRelativeLuminanceErrorP95Threshold,
-                 summary.relativeLuminanceErrorPassed);
+                 summary.comparison.relativeLuminanceErrorP95 <= kRtgiRelativeLuminanceErrorP95Threshold);
     gates["radiance_validation"] = Json{{"evidence_available", true},
                                         {"non_finite_pixel_count", 0u},
                                         {"negative_radiance_pixel_count", 0u},
                                         {"passed", summary.radianceValidationPassed}};
     gates["leakage_band"] = Json{{"evidence_available", true},
                                  {"boundary_pixel_count", summary.leakage.boundaryPixelCount},
+                                 {"boundary_neighborhood_pixel_count", summary.leakage.boundaryNeighborhoodPixelCount},
                                  {"leakage_pixel_count", summary.leakage.leakagePixelCount},
+                                 {"leaked_neighborhood_ratio", summary.leakage.leakedNeighborhoodRatio},
+                                 {"band_width_p99_pixels", summary.leakage.bandWidthP99Pixels},
                                  {"maximum_band_width_pixels", summary.leakage.maximumBandWidthPixels},
                                  {"maximum_band_pixel",
                                   {{"coordinate_space", "capture"},
@@ -382,7 +436,8 @@ struct SequenceData final {
                                     summary.leakage.seedRelativeDepthDifferenceAtMaximum},
                                    {"world_normal_dot", summary.leakage.seedNormalDotAtMaximum}}},
                                  {"comparison", "<="},
-                                 {"threshold", renderer::contracts::kRtgiLeakageMaximumBandWidthPixels},
+                                 {"band_width_p99_threshold", renderer::contracts::kRtgiLeakageMaximumBandWidthPixels},
+                                 {"leaked_neighborhood_ratio_threshold", kRtgiLeakageNeighborhoodRatioThreshold},
                                  {"passed", summary.leakageBandPassed}};
     gates["as_pending"] = Json{{"evidence_available", true},
                                {"mode", "conservative_whole_frame_mask"},
@@ -402,6 +457,7 @@ struct SequenceData final {
                 {"render_settings_id", profile.renderSettingsId},
                 {"capture_width", profile.captureWidth},
                 {"capture_height", profile.captureHeight},
+                {"reference_spp", profile.referenceSpp},
                 {"roi",
                  {{"x", profile.roi.x},
                   {"y", profile.roi.y},
@@ -410,7 +466,8 @@ struct SequenceData final {
               {"samples",
                {{"quality_raw", kRtgiQualitySequenceFrameCount},
                 {"quality_denoised", kRtgiQualitySequenceFrameCount},
-                {"reference_raw", kRtgiQualityReferenceSpp}}},
+                {"denoised_evaluation_frame", "steady_state_final_frame"},
+                {"reference_raw", profile.referenceSpp}}},
               {"outputs",
                {{"reference_exr", request.referenceOutputPath.generic_u8string()},
                 {"validation_capture_report", request.validationCaptureReportPath.generic_u8string()},
@@ -424,7 +481,10 @@ struct SequenceData final {
                 {"variance_reduction_percent", summary.variance.reductionPercent},
                 {"raw_mean_luminance", summary.rawMeanLuminance},
                 {"denoised_mean_luminance", summary.denoisedMeanLuminance},
+                {"denoised_sequence_mean_luminance", summary.denoisedSequenceMeanLuminance},
+                {"denoised_sequence_mean_relative_bias", summary.denoisedSequenceMeanRelativeBias},
                 {"reference_mean_luminance", summary.referenceMeanLuminance},
+                {"mean_luminance_relative_bias", summary.comparison.meanLuminanceRelativeBias},
                 {"reference_half_luminance_ssim", summary.referenceConvergence.luminanceSsim},
                 {"reference_half_relative_luminance_error_p95",
                  summary.referenceConvergence.relativeLuminanceErrorP95},
@@ -433,6 +493,8 @@ struct SequenceData final {
                 {"relative_luminance_error_p95", summary.comparison.relativeLuminanceErrorP95}}},
               {"diagnostics",
                {{"absolute_luminance_error_p95", summary.comparison.absoluteLuminanceErrorP95},
+                {"relative_error_anchor_floor", summary.comparison.relativeErrorAnchorFloor},
+                {"ssim_exposure_normalization_scale", summary.comparison.exposureNormalizationScale},
                 {"relative_p95_pixel",
                  {{"coordinate_space", "capture"},
                   {"x", profile.roi.x + summary.comparison.relativeP95X},
@@ -454,13 +516,13 @@ struct SequenceData final {
                   {"first_half_luminance", summary.referenceConvergence.comparedLuminanceAtRelativeP95},
                   {"second_half_luminance", summary.referenceConvergence.referenceLuminanceAtRelativeP95}}},
                 {"reference_half_luminance_ssim",
-                 gateJson(true, summary.referenceConvergence.luminanceSsim, ">=", kRtgiLuminanceSsimThreshold,
-                          summary.referenceConvergence.luminanceSsim >= kRtgiLuminanceSsimThreshold)},
+                 gateJson(true, summary.referenceConvergence.luminanceSsim, ">=", kRtgiReferenceHalfSsimThreshold,
+                          summary.referenceConvergence.luminanceSsim >= kRtgiReferenceHalfSsimThreshold)},
                 {"reference_half_relative_luminance_error_p95",
                  gateJson(true, summary.referenceConvergence.relativeLuminanceErrorP95, "<=",
-                          kRtgiRelativeLuminanceErrorP95Threshold,
+                          kRtgiReferenceHalfErrorP95Threshold,
                           summary.referenceConvergence.relativeLuminanceErrorP95 <=
-                              kRtgiRelativeLuminanceErrorP95Threshold)}}},
+                              kRtgiReferenceHalfErrorP95Threshold)}}},
               {"gates", std::move(gates)},
               {"available_metrics_passed", summary.availableMetricsPassed},
               {"complete_static_gate_passed", summary.completeStaticGatePassed},
@@ -519,7 +581,7 @@ RtgiQualityReportError generateRtgiQualityReport(const RtgiQualityReportRequest&
 
     SequenceData raw;
     SequenceData denoised;
-    SequenceData reference;
+    ReferenceSequenceData reference;
     error = loadSequence(request.qualitySequenceDirectory, "rtgi_raw_", kRtgiQualitySequenceFrameCount, profile,
                          true, false, raw, detail);
     if (error != RtgiQualityReportError::None) {
@@ -530,8 +592,8 @@ RtgiQualityReportError generateRtgiQualityReport(const RtgiQualityReportRequest&
     if (error != RtgiQualityReportError::None) {
         return error;
     }
-    error = loadSequence(request.referenceSequenceDirectory, "rtgi_raw_", kRtgiQualityReferenceSpp, profile, true,
-                         true, reference, detail);
+    error = loadReferenceSequence(request.referenceSequenceDirectory, "rtgi_raw_", profile.referenceSpp, profile,
+                                  reference, detail);
     if (error != RtgiQualityReportError::None) {
         return error;
     }
@@ -552,16 +614,18 @@ RtgiQualityReportError generateRtgiQualityReport(const RtgiQualityReportRequest&
         return RtgiQualityReportError::MetricEvaluationFailed;
     }
 
-    const RtgiLinearImage rawAverage = averageRoi(raw, kRtgiQualitySequenceFrameCount, profile.roi);
-    const RtgiLinearImage denoisedAverage = averageRoi(denoised, kRtgiQualitySequenceFrameCount, profile.roi);
+    const RtgiLinearImage rawAverage = averageRoiSum(raw.sum, kRtgiQualitySequenceFrameCount, profile.roi);
+    const RtgiLinearImage denoisedSequenceAverage =
+        averageRoiSum(denoised.sum, kRtgiQualitySequenceFrameCount, profile.roi);
+    const RtgiLinearImage& denoisedSteadyState = denoised.frames.back();
     RtgiLinearImage referenceAverage;
-    error = writeAveragedReference(reference, kRtgiQualityReferenceSpp, profile, request.referenceOutputPath,
+    error = writeAveragedReference(reference, profile.referenceSpp, profile, request.referenceOutputPath,
                                    referenceAverage, detail);
     if (error != RtgiQualityReportError::None) {
         return error;
     }
     const RtgiQualityMetricError comparisonError = renderer::contracts::compareRtgiLinearReference(
-        denoisedAverage, referenceAverage, croppedRoi, summary.comparison);
+        denoisedSteadyState, referenceAverage, croppedRoi, summary.comparison);
     if (comparisonError != RtgiQualityMetricError::None) {
         detail = renderer::contracts::rtgiQualityMetricErrorStableId(comparisonError);
         return RtgiQualityReportError::MetricEvaluationFailed;
@@ -573,15 +637,16 @@ RtgiQualityReportError generateRtgiQualityReport(const RtgiQualityReportRequest&
         return error;
     }
     const RtgiQualityMetricError leakageError = renderer::contracts::calculateRtgiLeakageBand(
-        denoisedAverage, referenceAverage, leakageNormal, leakageViewZ, croppedRoi, summary.leakage);
+        denoisedSteadyState, referenceAverage, leakageNormal, leakageViewZ, croppedRoi, summary.leakage);
     if (leakageError != RtgiQualityMetricError::None) {
         detail = renderer::contracts::rtgiQualityMetricErrorStableId(leakageError);
         return RtgiQualityReportError::MetricEvaluationFailed;
     }
-    const size_t referenceHalfFrameCount = reference.frames.size() / 2u;
-    const RtgiLinearImage referenceFirstHalf = averageFrameRange(reference.frames, 0u, referenceHalfFrameCount);
+    const uint32_t referenceHalfFrameCount = profile.referenceSpp / 2u;
+    const RtgiLinearImage referenceFirstHalf =
+        averageRoiSum(reference.firstHalfRoiSum, referenceHalfFrameCount, profile.roi);
     const RtgiLinearImage referenceSecondHalf =
-        averageFrameRange(reference.frames, referenceHalfFrameCount, reference.frames.size());
+        averageRoiSum(reference.secondHalfRoiSum, referenceHalfFrameCount, profile.roi);
     const RtgiQualityMetricError convergenceError = renderer::contracts::compareRtgiLinearReference(
         referenceFirstHalf, referenceSecondHalf, croppedRoi, summary.referenceConvergence);
     if (convergenceError != RtgiQualityMetricError::None) {
@@ -590,24 +655,41 @@ RtgiQualityReportError generateRtgiQualityReport(const RtgiQualityReportRequest&
     }
 
     summary.rawMeanLuminance = meanLuminance(rawAverage);
-    summary.denoisedMeanLuminance = meanLuminance(denoisedAverage);
-    summary.referenceMeanLuminance = meanLuminance(referenceAverage);
+    summary.denoisedMeanLuminance = summary.comparison.comparedMeanLuminance;
+    summary.denoisedSequenceMeanLuminance = meanLuminance(denoisedSequenceAverage);
+    summary.referenceMeanLuminance = summary.comparison.referenceMeanLuminance;
+    summary.denoisedSequenceMeanRelativeBias =
+        std::abs(summary.denoisedSequenceMeanLuminance - summary.referenceMeanLuminance) /
+        std::max(summary.referenceMeanLuminance, renderer::contracts::kRtgiMeanLuminanceFloor);
 
+    summary.referenceConvergencePassed =
+        summary.referenceConvergence.luminanceSsim >= kRtgiReferenceHalfSsimThreshold &&
+        summary.referenceConvergence.relativeLuminanceErrorP95 <= kRtgiReferenceHalfErrorP95Threshold;
     summary.varianceReductionPassed = summary.variance.reductionPercent >= kRtgiVarianceReductionThresholdPercent;
+    summary.meanLuminanceBiasPassed = summary.comparison.meanLuminanceRelativeBias <= kRtgiMeanLuminanceBiasThreshold;
     summary.luminanceSsimPassed = summary.comparison.luminanceSsim >= kRtgiLuminanceSsimThreshold;
     summary.relativeLuminanceErrorPassed =
+        summary.comparison.relativeLuminanceErrorP50 <= kRtgiRelativeLuminanceErrorP50Threshold &&
         summary.comparison.relativeLuminanceErrorP95 <= kRtgiRelativeLuminanceErrorP95Threshold;
-    summary.referenceConvergencePassed =
-        summary.referenceConvergence.luminanceSsim >= kRtgiLuminanceSsimThreshold &&
-        summary.referenceConvergence.relativeLuminanceErrorP95 <= kRtgiRelativeLuminanceErrorP95Threshold;
     summary.radianceValidationPassed = true;
     summary.leakageBandPassed =
-        summary.leakage.maximumBandWidthPixels <= renderer::contracts::kRtgiLeakageMaximumBandWidthPixels;
-    summary.availableMetricsPassed = summary.varianceReductionPassed && summary.luminanceSsimPassed &&
+        summary.leakage.boundaryPixelCount > 0u &&
+        summary.leakage.bandWidthP99Pixels <= renderer::contracts::kRtgiLeakageMaximumBandWidthPixels &&
+        summary.leakage.leakedNeighborhoodRatio <= kRtgiLeakageNeighborhoodRatioThreshold;
+    summary.availableMetricsPassed = summary.referenceConvergencePassed && summary.varianceReductionPassed &&
+                                     summary.meanLuminanceBiasPassed && summary.luminanceSsimPassed &&
                                      summary.relativeLuminanceErrorPassed && summary.radianceValidationPassed &&
                                      summary.asPendingPassed && summary.leakageBandPassed;
     summary.completeStaticGatePassed = summary.availableMetricsPassed;
-    return writeReport(request, profile, summary, detail);
+    const RtgiQualityReportError writeError = writeReport(request, profile, summary, detail);
+    if (writeError != RtgiQualityReportError::None) {
+        return writeError;
+    }
+    if (!summary.referenceConvergencePassed) {
+        detail = "reference half-split self-convergence gate failed";
+        return RtgiQualityReportError::ReferenceNotConverged;
+    }
+    return RtgiQualityReportError::None;
 }
 
 const char* rtgiQualityReportErrorStableId(const RtgiQualityReportError error) {
@@ -625,6 +707,7 @@ const char* rtgiQualityReportErrorStableId(const RtgiQualityReportError error) {
     case RtgiQualityReportError::AveragedRadianceOutOfRange: return "AveragedRadianceOutOfRange";
     case RtgiQualityReportError::ReferenceWriteFailed: return "ReferenceWriteFailed";
     case RtgiQualityReportError::MetricEvaluationFailed: return "MetricEvaluationFailed";
+    case RtgiQualityReportError::ReferenceNotConverged: return "ReferenceNotConverged";
     case RtgiQualityReportError::ValidationCaptureReportReadFailed: return "ValidationCaptureReportReadFailed";
     case RtgiQualityReportError::ValidationCaptureReportMismatch: return "ValidationCaptureReportMismatch";
     case RtgiQualityReportError::ReportWriteFailed: return "ReportWriteFailed";

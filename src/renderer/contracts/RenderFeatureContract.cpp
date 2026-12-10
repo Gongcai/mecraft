@@ -207,7 +207,7 @@ uint64_t currentImplementedRenderFeatureMask() {
     return featureBit(RenderFeature::DeferredPbr) | featureBit(RenderFeature::CascadedSunShadows) |
            featureBit(RenderFeature::Ssao) | featureBit(RenderFeature::Ssgi) | featureBit(RenderFeature::Ssr) |
            featureBit(RenderFeature::GltfMaterials) | featureBit(RenderFeature::ClusteredLighting) |
-           featureBit(RenderFeature::PbrImageBasedLighting) |
+           featureBit(RenderFeature::PbrImageBasedLighting) | featureBit(RenderFeature::ReflectionProbeGrid) |
            featureBit(RenderFeature::RayTracedGlobalIllumination) | featureBit(RenderFeature::NrdDenoiser);
 }
 

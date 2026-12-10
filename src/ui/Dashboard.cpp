@@ -1185,13 +1185,6 @@ void Dashboard::showPerformanceStats(World& world, RenderResourceHub& render, Re
                 ImGui::TextUnformatted("RTGI Trace Detail");
                 ImGui::Text("Trace: %.3f ms  Extent: %ux%u", traceGpuMs, rtgiCounters.width, rtgiCounters.height);
                 ImGui::Text("Primary: %.3f M rays", primaryRayMillions);
-                if (renderer::contracts::kRtgiAuxiliaryLightingEnabled) {
-                    ImGui::Text("Auxiliary budget: %u guide + %u emissive estimate / primary pixel",
-                                renderer::contracts::kRtgiWorldLightGuideSampleCount,
-                                renderer::contracts::kRtgiEmissiveDirectSampleCount);
-                } else {
-                    ImGui::TextUnformatted("Auxiliary estimators: compiled out");
-                }
                 ImGui::Text("Primary sample 0: %llu candidates (%.2f/ray)  %llu confirmed (%.1f%%)",
                             static_cast<unsigned long long>(rtgiCounters.candidateCount),
                             candidateCountPerFirstPrimaryRay,
@@ -1203,12 +1196,6 @@ void Dashboard::showPerformanceStats(World& world, RenderResourceHub& render, Re
                             static_cast<unsigned long long>(rtgiCounters.skyPixelCount),
                             static_cast<unsigned long long>(rtgiCounters.translucentPixelCount),
                             static_cast<unsigned long long>(rtgiCounters.nonFinitePixelCount));
-                ImGui::Text("Emissive NEE: %llu visible  %llu occluded",
-                            static_cast<unsigned long long>(rtgiCounters.emissiveVisiblePixelCount),
-                            static_cast<unsigned long long>(rtgiCounters.emissiveOccludedPixelCount));
-                ImGui::Text("Emissive NEE: %llu rejected  %llu inactive",
-                            static_cast<unsigned long long>(rtgiCounters.emissiveSurfaceRejectedPixelCount),
-                            static_cast<unsigned long long>(rtgiCounters.emissiveInactivePixelCount));
             }
             if (graphStats.passes.empty()) {
                 ImGui::Text("GPU timings: waiting");

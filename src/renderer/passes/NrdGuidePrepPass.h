@@ -40,6 +40,9 @@ public:
         // Uses the axis-aligned voxel surface normal for leakage diagnostics.
         // NRD normal/roughness continues to use the G-buffer shading normal.
         bool useVoxelGeometricNormal = false;
+        // Writes the optional validation leakage guide textures (bindings 8 and 9).
+        // Normal production frames leave this disabled so zero leakage outputs are bound or written.
+        bool writeLeakageGuides = false;
     };
 
     /// Latest successfully recorded guide dispatch diagnostics.
@@ -80,20 +83,27 @@ private:
         RhiTextureViewHandle leakageViewZ;
     };
 
+    struct PipelineVariant final {
+        RhiShaderHandle shader;
+        RhiBindGroupLayoutHandle bindGroupLayout;
+        RhiPipelineLayoutHandle pipelineLayout;
+        RhiPipelineHandle pipeline;
+        RhiBindGroupHandle bindGroup;
+        std::array<RhiTextureViewHandle, 10u> boundViews{};
+    };
+
     [[nodiscard]] bool recordGuide(RhiCommandList& commandList, const FrameContext& ctx, const Settings& settings,
                                    const GuideViews& views);
-    [[nodiscard]] bool ensurePipeline(RhiDevice& rhiDevice);
-    [[nodiscard]] bool ensureBindGroup(RhiDevice& rhiDevice, const GuideViews& views, uint32_t width, uint32_t height);
+    [[nodiscard]] bool ensurePipeline(RhiDevice& rhiDevice, bool writeLeakageGuides);
+    [[nodiscard]] bool ensureBindGroup(RhiDevice& rhiDevice, bool writeLeakageGuides, const GuideViews& views,
+                                       uint32_t width, uint32_t height);
+    void destroyPipelineVariant(PipelineVariant& variant);
     void destroyRhiResources();
 
     RhiDevice* m_rhiDevice = nullptr;
-    RhiShaderHandle m_shader;
     RhiSamplerHandle m_sampler;
-    RhiBindGroupLayoutHandle m_bindGroupLayout;
-    RhiPipelineLayoutHandle m_pipelineLayout;
-    RhiPipelineHandle m_pipeline;
-    RhiBindGroupHandle m_bindGroup;
-    std::array<RhiTextureViewHandle, 10u> m_boundViews{};
+    PipelineVariant m_standardVariant;
+    PipelineVariant m_leakageVariant;
     Stats m_stats;
 };
 

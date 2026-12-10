@@ -57,14 +57,20 @@ int main() {
     RtgiReferenceComparisonMetrics comparison;
     const bool exactComparison =
         compareRtgiLinearReference(reference, reference, roi, comparison) == RtgiQualityMetricError::None &&
-        std::abs(comparison.luminanceSsim - 1.0) < 1.0e-12 && comparison.relativeLuminanceErrorP50 == 0.0 &&
-        comparison.relativeLuminanceErrorP95 == 0.0 && comparison.absoluteLuminanceErrorP95 == 0.0 &&
+        std::abs(comparison.luminanceSsim - 1.0) < 1.0e-12 &&
+        std::abs(comparison.meanLuminanceRelativeBias) < 1.0e-12 &&
+        std::abs(comparison.comparedMeanLuminance - 3.5) < 1.0e-6 &&
+        std::abs(comparison.referenceMeanLuminance - 3.5) < 1.0e-6 &&
+        std::abs(comparison.relativeErrorAnchorFloor - (0.05 * 3.5)) < 1.0e-6 &&
+        comparison.relativeLuminanceErrorP50 == 0.0 && comparison.relativeLuminanceErrorP95 == 0.0 &&
+        comparison.absoluteLuminanceErrorP95 == 0.0 &&
         std::abs(comparison.comparedLuminanceAtRelativeP95 - 5.0) < 1.0e-6 &&
         std::abs(comparison.referenceLuminanceAtRelativeP95 - 5.0) < 1.0e-6 &&
-        comparison.denominatorFloorPixelPercent == 0.0 &&
-        comparison.relativeP95X == 1u && comparison.relativeP95Y == 1u;
+        comparison.denominatorFloorPixelPercent == 0.0 && comparison.relativeP95X == 1u &&
+        comparison.relativeP95Y == 1u;
     if (!requireTrue(exactComparison, "an image must exactly match itself in linear reference metrics")) {
         std::cerr << "[rtgi_quality_validation_contract_test] exact metrics: ssim=" << comparison.luminanceSsim
+                  << " bias=" << comparison.meanLuminanceRelativeBias
                   << " p50=" << comparison.relativeLuminanceErrorP50
                   << " p95=" << comparison.relativeLuminanceErrorP95
                   << " absolute_p95=" << comparison.absoluteLuminanceErrorP95
@@ -75,11 +81,44 @@ int main() {
         return 1;
     }
 
+    // Mean-anchored relative error must avoid amplifying invisible dark-pixel noise.
+    // Mean is 0.75025, anchor floor is 0.05 * 0.75025 = 0.0375125, so the 0.0 and 0.001 pixels both use the floor.
     const RtgiLinearImage denominatorFloor = makeImage({0.0f, 0.001f, 1.0f, 2.0f});
     if (!requireTrue(compareRtgiLinearReference(denominatorFloor, denominatorFloor, roi, comparison) ==
                              RtgiQualityMetricError::None &&
-                         comparison.denominatorFloorPixelPercent == 25.0,
-                     "reference diagnostics must count pixels that use the relative-error denominator floor")) {
+                         comparison.denominatorFloorPixelPercent == 50.0,
+                     "reference diagnostics must count pixels below the mean-anchored relative-error floor")) {
+        return 1;
+    }
+
+    // Exposure-normalized 11x11 local SSIM must remain sensitive to 2x errors in dark interiors
+    // where unnormalized linear LDR SSIM constants (C1/C2) previously saturated near 1.0.
+    constexpr uint32_t kLocalSsimExtent = 16u;
+    const RtgiValidationRoi localSsimRoi{0u, 0u, kLocalSsimExtent, kLocalSsimExtent};
+    const RtgiLinearImage darkRef = makeConstantImage(kLocalSsimExtent, kLocalSsimExtent, glm::vec3(0.002f));
+    const RtgiLinearImage darkDen = makeConstantImage(kLocalSsimExtent, kLocalSsimExtent, glm::vec3(0.001f));
+    if (!requireTrue(compareRtgiLinearReference(darkDen, darkRef, localSsimRoi, comparison) ==
+                             RtgiQualityMetricError::None &&
+                         comparison.luminanceSsim < 0.90 &&
+                         std::abs(comparison.meanLuminanceRelativeBias - 0.5) < 1.0e-5,
+                     "exposure-normalized 11x11 local SSIM must detect 2x errors in dark scenes")) {
+        return 1;
+    }
+
+    // Local 11x11 sliding-window SSIM must penalize spatial phase inversion even when global mean & variance match.
+    RtgiLinearImage stripeRef = makeConstantImage(kLocalSsimExtent, kLocalSsimExtent, glm::vec3(0.2f));
+    RtgiLinearImage stripeDen = makeConstantImage(kLocalSsimExtent, kLocalSsimExtent, glm::vec3(0.2f));
+    for (uint32_t y = 0u; y < kLocalSsimExtent; ++y) {
+        for (uint32_t x = 0u; x < kLocalSsimExtent; ++x) {
+            const bool bright = ((x / 4u) + (y / 4u)) % 2u == 0u;
+            stripeRef.pixels[static_cast<size_t>(y) * kLocalSsimExtent + x] = glm::vec3(bright ? 1.0f : 0.1f);
+            stripeDen.pixels[static_cast<size_t>(y) * kLocalSsimExtent + x] = glm::vec3(bright ? 0.1f : 1.0f);
+        }
+    }
+    if (!requireTrue(compareRtgiLinearReference(stripeDen, stripeRef, localSsimRoi, comparison) ==
+                             RtgiQualityMetricError::None &&
+                         comparison.luminanceSsim < 0.25 && comparison.meanLuminanceRelativeBias < 1.0e-6,
+                     "11x11 local SSIM must penalize inverted local structure despite zero mean bias")) {
         return 1;
     }
 
@@ -103,7 +142,11 @@ int main() {
     RtgiLeakageBandMetrics leakageMetrics;
     if (!requireTrue(calculateRtgiLeakageBand(leakageDenoised, leakageReference, leakageNormals, leakageDepth,
                                               leakageRoi, leakageMetrics) == RtgiQualityMetricError::None &&
-                         leakageMetrics.boundaryPixelCount == 6u && leakageMetrics.leakagePixelCount == 21u &&
+                         leakageMetrics.boundaryPixelCount == 6u &&
+                         leakageMetrics.boundaryNeighborhoodPixelCount == 21u &&
+                         leakageMetrics.leakagePixelCount == 21u &&
+                         std::abs(leakageMetrics.leakedNeighborhoodRatio - 1.0) < 1.0e-12 &&
+                         leakageMetrics.bandWidthP99Pixels == 3u &&
                          leakageMetrics.maximumBandWidthPixels == 3u && leakageMetrics.maximumBandX == 6u &&
                          leakageMetrics.maximumBandY == 0u && leakageMetrics.maximumBandSeedX == 3u &&
                          leakageMetrics.maximumBandSeedY == 0u &&
@@ -115,8 +158,8 @@ int main() {
                          leakageMetrics.seedNormalDotAtMaximum > 0.999 &&
                          !leakageMetrics.positiveErrorAtMaximum,
                      "leakage measurement must expand connected error from fixed depth boundaries") ||
-        !requireTrue(leakageMetrics.maximumBandWidthPixels > kRtgiLeakageMaximumBandWidthPixels,
-                     "a three-pixel stable leakage band must fail the fixed two-pixel threshold")) {
+        !requireTrue(leakageMetrics.bandWidthP99Pixels > kRtgiLeakageMaximumBandWidthPixels,
+                     "a three-pixel stable leakage band must fail the fixed two-pixel p99 threshold")) {
         return 1;
     }
     for (uint32_t y = 0u; y < kLeakageHeight; ++y) {
@@ -125,8 +168,22 @@ int main() {
     }
     if (!requireTrue(calculateRtgiLeakageBand(leakageDenoised, leakageReference, leakageNormals, leakageDepth,
                                               leakageRoi, leakageMetrics) == RtgiQualityMetricError::None &&
-                         leakageMetrics.maximumBandWidthPixels == 2u,
-                     "a two-pixel connected error band must satisfy the fixed leakage threshold")) {
+                         leakageMetrics.maximumBandWidthPixels == 2u && leakageMetrics.bandWidthP99Pixels == 2u,
+                     "a two-pixel connected error band must measure a two-pixel p99 band width")) {
+        return 1;
+    }
+    // Non-leaking boundary pixels must NOT expand BFS into disconnected interior errors.
+    RtgiLinearImage disconnectedErrorDenoised = leakageReference;
+    for (uint32_t y = 0u; y < kLeakageHeight; ++y) {
+        disconnectedErrorDenoised.pixels[static_cast<size_t>(y) * kLeakageWidth + 4u] = glm::vec3(1.5f);
+        disconnectedErrorDenoised.pixels[static_cast<size_t>(y) * kLeakageWidth + 5u] = glm::vec3(1.5f);
+    }
+    if (!requireTrue(calculateRtgiLeakageBand(disconnectedErrorDenoised, leakageReference, leakageNormals, leakageDepth,
+                                              leakageRoi, leakageMetrics) == RtgiQualityMetricError::None &&
+                         leakageMetrics.boundaryPixelCount == 6u && leakageMetrics.leakagePixelCount == 0u &&
+                         leakageMetrics.bandWidthP99Pixels == 0u && leakageMetrics.maximumBandWidthPixels == 0u &&
+                         leakageMetrics.leakedNeighborhoodRatio == 0.0,
+                     "non-leaking boundary seeds must not expand BFS into disconnected interior errors")) {
         return 1;
     }
     RtgiLinearImage invalidNormals = leakageNormals;

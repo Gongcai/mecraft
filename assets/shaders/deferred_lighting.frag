@@ -62,8 +62,7 @@ layout(binding = 19) uniform sampler2D uF0MetallicTex;
 
 #ifdef MECRAFT_RTGI_DIFFUSE
 layout(binding = 20) uniform sampler2D uRtgiDiffuseTex;
-layout(binding = 21) uniform sampler2D uRtgiEmissiveDirectTex;
-#define MECRAFT_DEFERRED_LIGHTING_PARAMS_BINDING 22
+#define MECRAFT_DEFERRED_LIGHTING_PARAMS_BINDING 21
 #else
 #define MECRAFT_DEFERRED_LIGHTING_PARAMS_BINDING 20
 #endif
@@ -246,15 +245,13 @@ vec3 nrdYCoCgToLinear(vec3 color) {
 }
 
 vec3 sampleRtgiDiffuse(vec2 textureUv) {
-    vec3 indirectRadiance = vec3(0.0);
     if (uRtgiEncoding == 1) {
-        indirectRadiance = max(texture(uRtgiDiffuseTex, textureUv).rgb, vec3(0.0)) * uRtgiRadianceScale;
+        return max(texture(uRtgiDiffuseTex, textureUv).rgb, vec3(0.0)) * uRtgiRadianceScale;
     }
     if (uRtgiEncoding == 2) {
-        indirectRadiance = nrdYCoCgToLinear(texture(uRtgiDiffuseTex, textureUv).rgb) * uRtgiRadianceScale;
+        return nrdYCoCgToLinear(texture(uRtgiDiffuseTex, textureUv).rgb) * uRtgiRadianceScale;
     }
-    vec3 emissiveDirectRadiance = max(texture(uRtgiEmissiveDirectTex, textureUv).rgb, vec3(0.0));
-    return indirectRadiance + emissiveDirectRadiance;
+    return vec3(0.0);
 }
 #endif
 
