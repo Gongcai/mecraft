@@ -24,6 +24,13 @@ struct CachedVoxelLightSource final {
     BlockID blockId = RUNTIME_ID_NULL;
     BlockStateId state = NULL_BLOCK_STATE;
     renderer::contracts::StableLightId lightId;
+    glm::dvec3 worldPositionMeters{0.0};
+    renderer::contracts::SceneLight templateSceneLight;
+};
+
+struct FlattenedVoxelLight final {
+    glm::dvec3 worldPositionMeters{0.0};
+    renderer::contracts::SceneLight templateSceneLight;
 };
 
 struct CachedVoxelLightChunk final {
@@ -143,6 +150,7 @@ struct VoxelLightRegistry::Impl final {
     std::size_t sourceCount = 0u;
     std::unordered_map<int64_t, CachedVoxelLightChunk> chunks;
     std::vector<int64_t> orderedChunkKeys;
+    std::vector<FlattenedVoxelLight> flattenedSources;
     std::string error;
 };
 
@@ -182,7 +190,55 @@ bool VoxelLightRegistry::Impl::rebuildChunk(const CachedVoxelLightChunk* previou
                     }
                     lightId = *allocated;
                 }
-                rebuilt.sources.push_back({localIndex, blockId, state, lightId});
+
+                const BlockDef& block = BlockRegistry::getFast(blockId);
+                if (!block.analyticLight.has_value()) {
+                    setError("cached voxel light references a block without an analytic definition");
+                    return false;
+                }
+                const BlockAnalyticLightDefinition& definition = *block.analyticLight;
+                const std::optional<glm::vec3> positionOffset = voxelLightPositionOffset(block, definition, state);
+                if (!positionOffset.has_value()) {
+                    setError("voxel analytic light has an invalid torch-facing state [block=" +
+                             BlockRegistry::getNamespacedId(blockId).full() + "]");
+                    return false;
+                }
+
+                const glm::dvec3 worldPos{static_cast<double>(chunk.m_chunkX) * Chunk::SIZE_X + x + positionOffset->x,
+                                          static_cast<double>(y) + positionOffset->y,
+                                          static_cast<double>(chunk.m_chunkZ) * Chunk::SIZE_Z + z + positionOffset->z};
+
+                using namespace renderer::contracts;
+                GpuLightNormalizationInput input;
+                input.lightId = lightId;
+                input.type = GpuLightType::Point;
+                input.positionMeters = glm::vec3(0.0f);
+                input.rangeMeters = definition.rangeMeters;
+                input.pointEmitterRadiusMeters = definition.pointEmitterRadiusMeters;
+                input.pointSelfShadowRadiusMeters = definition.pointSelfShadowRadiusMeters;
+                input.colorLinear = definition.colorLinear;
+                input.intensity = definition.luminousFluxLumens;
+                input.intensityUnit = GpuLightIntensityUnit::Lumen;
+                input.contributionFlags = gpuLightContributionFlagBit(GpuLightContributionFlag::Diffuse) |
+                                          gpuLightContributionFlagBit(GpuLightContributionFlag::Specular) |
+                                          gpuLightContributionFlagBit(GpuLightContributionFlag::Volumetric);
+                const GpuLightNormalizationResult normalized = normalizeGpuLight(input);
+                if (!normalized.succeeded()) {
+                    setError("voxel light normalization failed [block=" +
+                             BlockRegistry::getNamespacedId(blockId).full() +
+                             ", error=" + gpuLightNormalizationErrorStableId(normalized.error) +
+                             ", field=" + gpuLightFieldStableId(normalized.field) + "]");
+                    return false;
+                }
+
+                SceneLight templateSceneLight;
+                templateSceneLight.light = normalized.light;
+                templateSceneLight.requestedShadowPolicy =
+                    definition.shadowPolicy == BlockAnalyticLightShadowPolicy::RasterCached
+                        ? GpuLightShadowPolicy::RasterCached
+                        : GpuLightShadowPolicy::None;
+
+                rebuilt.sources.push_back({localIndex, blockId, state, lightId, worldPos, templateSceneLight});
             }
         }
     }
@@ -195,6 +251,7 @@ bool VoxelLightRegistry::Impl::synchronize(const IWorldView& currentWorldView) {
         sourceSetChanged = sourceCount != 0u;
         chunks.clear();
         orderedChunkKeys.clear();
+        flattenedSources.clear();
         sourceCount = 0u;
         worldView = &currentWorldView;
         activeChunkRevision = 0u;
@@ -269,6 +326,14 @@ bool VoxelLightRegistry::Impl::synchronize(const IWorldView& currentWorldView) {
         orderedChunkKeys.push_back(entry.key);
         sourceCount += chunks.at(entry.key).sources.size();
     }
+    flattenedSources.clear();
+    flattenedSources.reserve(sourceCount);
+    for (const int64_t key : orderedChunkKeys) {
+        const CachedVoxelLightChunk& chunk = chunks.at(key);
+        for (const CachedVoxelLightSource& source : chunk.sources) {
+            flattenedSources.push_back({source.worldPositionMeters, source.templateSceneLight});
+        }
+    }
     activeChunkRevision = currentActiveRevision;
     blockContentRevision = currentContentRevision;
     if (sourceSetChanged) {
@@ -293,66 +358,26 @@ bool VoxelLightRegistry::buildSceneLights(const IWorldView& worldView, const glm
         return false;
     }
 
-    using namespace renderer::contracts;
-    std::vector<SceneLight> built;
-    built.reserve(m_impl->sourceCount);
-    for (const int64_t chunkKey : m_impl->orderedChunkKeys) {
-        const CachedVoxelLightChunk& chunk = m_impl->chunks.at(chunkKey);
-        for (const CachedVoxelLightSource& source : chunk.sources) {
-            const BlockDef& block = BlockRegistry::getFast(source.blockId);
-            if (!block.analyticLight.has_value()) {
-                m_impl->setError("cached voxel light references a block without an analytic definition");
-                return false;
-            }
-            const BlockAnalyticLightDefinition& definition = *block.analyticLight;
-            const std::optional<glm::vec3> positionOffset = voxelLightPositionOffset(block, definition, source.state);
-            if (!positionOffset.has_value()) {
-                m_impl->setError("voxel analytic light has an invalid torch-facing state [block=" +
-                                 BlockRegistry::getNamespacedId(source.blockId).full() + "]");
-                return false;
-            }
-            const uint32_t y = source.localBlockIndex / static_cast<uint32_t>(Chunk::SIZE_X * Chunk::SIZE_Z);
-            const uint32_t horizontal = source.localBlockIndex % static_cast<uint32_t>(Chunk::SIZE_X * Chunk::SIZE_Z);
-            const uint32_t z = horizontal / static_cast<uint32_t>(Chunk::SIZE_X);
-            const uint32_t x = horizontal % static_cast<uint32_t>(Chunk::SIZE_X);
-            const double worldX =
-                static_cast<double>(chunk.chunkX) * Chunk::SIZE_X + x + positionOffset->x;
-            const double worldY = static_cast<double>(y) + positionOffset->y;
-            const double worldZ =
-                static_cast<double>(chunk.chunkZ) * Chunk::SIZE_Z + z + positionOffset->z;
-
-            GpuLightNormalizationInput input;
-            input.lightId = source.lightId;
-            input.type = GpuLightType::Point;
-            input.positionMeters = {static_cast<float>(worldX - cameraPositionMeters.x),
-                                    static_cast<float>(worldY - cameraPositionMeters.y),
-                                    static_cast<float>(worldZ - cameraPositionMeters.z)};
-            input.rangeMeters = definition.rangeMeters;
-            input.pointEmitterRadiusMeters = definition.pointEmitterRadiusMeters;
-            input.pointSelfShadowRadiusMeters = definition.pointSelfShadowRadiusMeters;
-            input.colorLinear = definition.colorLinear;
-            input.intensity = definition.luminousFluxLumens;
-            input.intensityUnit = GpuLightIntensityUnit::Lumen;
-            input.contributionFlags = gpuLightContributionFlagBit(GpuLightContributionFlag::Diffuse) |
-                                      gpuLightContributionFlagBit(GpuLightContributionFlag::Specular) |
-                                      gpuLightContributionFlagBit(GpuLightContributionFlag::Volumetric);
-            const GpuLightNormalizationResult normalized = normalizeGpuLight(input);
-            if (!normalized.succeeded()) {
-                m_impl->setError(
-                    "voxel light normalization failed [block=" + BlockRegistry::getNamespacedId(source.blockId).full() +
-                    ", error=" + gpuLightNormalizationErrorStableId(normalized.error) +
-                    ", field=" + gpuLightFieldStableId(normalized.field) + "]");
-                return false;
-            }
-            SceneLight sceneLight;
-            sceneLight.light = normalized.light;
-            sceneLight.requestedShadowPolicy = definition.shadowPolicy == BlockAnalyticLightShadowPolicy::RasterCached
-                                                   ? GpuLightShadowPolicy::RasterCached
-                                                   : GpuLightShadowPolicy::None;
-            built.push_back(sceneLight);
+    lights.clear();
+    lights.reserve(m_impl->flattenedSources.size());
+    const double camX = static_cast<double>(cameraPositionMeters.x);
+    const double camY = static_cast<double>(cameraPositionMeters.y);
+    const double camZ = static_cast<double>(cameraPositionMeters.z);
+    for (const FlattenedVoxelLight& source : m_impl->flattenedSources) {
+        const float relX = static_cast<float>(source.worldPositionMeters.x - camX);
+        const float relY = static_cast<float>(source.worldPositionMeters.y - camY);
+        const float relZ = static_cast<float>(source.worldPositionMeters.z - camZ);
+        if (!std::isfinite(relX) || !std::isfinite(relY) || !std::isfinite(relZ)) {
+            m_impl->setError("voxel light relative position is not finite");
+            lights.clear();
+            return false;
         }
+        renderer::contracts::SceneLight sceneLight = source.templateSceneLight;
+        sceneLight.light.positionAndRange.x = relX;
+        sceneLight.light.positionAndRange.y = relY;
+        sceneLight.light.positionAndRange.z = relZ;
+        lights.push_back(sceneLight);
     }
-    lights = std::move(built);
     m_impl->error.clear();
     return true;
 }
@@ -365,6 +390,7 @@ void VoxelLightRegistry::reset() {
     m_impl->sourceCount = 0u;
     m_impl->chunks.clear();
     m_impl->orderedChunkKeys.clear();
+    m_impl->flattenedSources.clear();
     m_impl->error.clear();
     if (attached) {
         ++m_impl->lightRevision;

@@ -130,6 +130,8 @@ public:
     [[nodiscard]] RhiBindGroupHandle consumerBindGroup(uint32_t slotIndex) const;
 
 private:
+    struct BuildFrameData;
+
     struct BufferResource final {
         RhiBufferHandle handle;
         uint64_t capacityBytes = 0u;
@@ -164,6 +166,8 @@ private:
 
         /// Last graph submission that may still read or write this slot.
         RhiSubmissionToken lastUseToken;
+        /// Reusable per-slot frame snapshot storage avoiding per-frame heap churn.
+        std::shared_ptr<BuildFrameData> frameData;
     };
 
     struct ComputeStage final {
@@ -240,7 +244,9 @@ private:
     bool m_emptyBuildScheduled = false;
     std::vector<renderer::contracts::GpuLight> m_lights;
     std::vector<renderer::contracts::GpuClusterLightBounds> m_lightBounds;
+    renderer::contracts::WorldLightGridBuildScratch m_worldLightGridScratch;
     renderer::contracts::WorldLightGridBuildResult m_worldLightGrid;
+    mutable std::vector<uint32_t> m_validationStableIds;
     std::vector<uint32_t> m_zeroClusterWords;
     std::vector<uint32_t> m_zeroCoverageMaskWords;
     renderer::contracts::ClusterGrid m_grid;

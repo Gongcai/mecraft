@@ -60,6 +60,45 @@ struct WorldLightGridBuildResult final {
     [[nodiscard]] bool succeeded() const { return error == WorldLightGridBuildError::None; }
 };
 
+/// Reusable scratch buffers for deterministic sparse world-light grid construction.
+/// Retaining one instance across frames avoids per-frame heap allocations while
+/// preserving identical deterministic output.
+struct WorldLightGridBuildScratch final {
+    struct CellBucket final {
+        glm::ivec3 coordinate{0};
+        uint32_t cellSlot = 0u;
+        uint32_t generation = 0u;
+    };
+
+    struct UniqueCell final {
+        glm::ivec3 coordinate{0};
+        uint32_t count = 0u;
+    };
+
+    struct CellLightEntry final {
+        uint32_t cellSlot = 0u;
+        uint32_t lightIndex = 0u;
+    };
+
+    std::vector<uint32_t> globalIndices;
+    std::vector<CellBucket> buckets;
+    std::vector<UniqueCell> uniqueCells;
+    std::vector<CellLightEntry> entries;
+    std::vector<uint32_t> sortedSlots;
+    std::vector<uint32_t> writeCursors;
+    uint32_t generation = 0u;
+};
+
+/// Builds a deterministic sparse camera-relative world grid from one light revision
+/// into caller-owned result and scratch buffers.
+/// Directional lights occupy the leading global-index range; finite lights are assigned
+/// to every intersecting 16-meter cell after an exact sphere/AABB test.
+/// @param lights Complete normalized camera-relative light snapshot.
+/// @param scratch Reusable temporary buffers cleared and reused across builds.
+/// @param outResult Receives grid records and compact indices, or a precise error without partial output.
+void buildWorldLightGrid(const std::vector<GpuLight>& lights, WorldLightGridBuildScratch& scratch,
+                         WorldLightGridBuildResult& outResult);
+
 /// Builds a deterministic sparse camera-relative world grid from one light revision.
 /// Directional lights occupy the leading global-index range; finite lights are assigned
 /// to every intersecting 16-meter cell after an exact sphere/AABB test.

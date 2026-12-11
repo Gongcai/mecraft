@@ -14,7 +14,6 @@
 #include <limits>
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include <utility>
 
 namespace {
@@ -158,8 +157,8 @@ bool ClusteredLightingPass::validateLights() const {
     if (m_lights.size() > kClusterMaxLightCount) {
         return false;
     }
-    std::unordered_set<uint32_t> stableIds;
-    stableIds.reserve(m_lights.size());
+    m_validationStableIds.clear();
+    m_validationStableIds.reserve(m_lights.size());
     for (const GpuLight& light : m_lights) {
         const uint32_t type = light.classificationAndIdentity.x;
         const uint32_t stableId = light.classificationAndIdentity.y;
@@ -170,9 +169,10 @@ bool ClusteredLightingPass::validateLights() const {
             light.resourcesAndFlags.w != kGpuLightContractVersion ||
             (light.resourcesAndFlags.z & ~kGpuLightKnownContributionFlags) != 0u || !gpuLightPackedRangeValid(light) ||
             !finite(light.positionAndRange) || !finite(light.direction) || !finite(light.colorAndIntensity) ||
-            !finite(light.spotCosinesAndRectSize) || !stableIds.insert(stableId).second) {
+            !finite(light.spotCosinesAndRectSize)) {
             return false;
         }
+        m_validationStableIds.push_back(stableId);
         const bool noShadow = shadowPolicy == static_cast<uint32_t>(GpuLightShadowPolicy::None);
         if (noShadow != (shadowIndex == kGpuLightInvalidResourceIndex)) {
             return false;
@@ -191,7 +191,9 @@ bool ClusteredLightingPass::validateLights() const {
             }
         }
     }
-    return true;
+    std::sort(m_validationStableIds.begin(), m_validationStableIds.end());
+    return std::adjacent_find(m_validationStableIds.begin(), m_validationStableIds.end()) ==
+           m_validationStableIds.end();
 }
 
 bool ClusteredLightingPass::prepareGraphFrame(RhiDevice& rhiDevice, const FrameContext& ctx, const uint32_t renderWidth,
@@ -221,23 +223,31 @@ bool ClusteredLightingPass::prepareGraphFrame(RhiDevice& rhiDevice, const FrameC
         return false;
     }
     slot.lastUseToken = {};
-    if (!consumeReadback(rhiDevice) || !validateLights() || !buildCoverage(ctx, renderWidth, renderHeight) ||
+    if (!consumeReadback(rhiDevice) || !buildCoverage(ctx, renderWidth, renderHeight) ||
         !buildScanPlan() || !ensurePipelines(rhiDevice) || !ensureBuffers(rhiDevice, slot) ||
         !ensureBuildBindGroups(rhiDevice, slot) || !ensureConsumerBindGroup(rhiDevice, slot)) {
         return false;
     }
-    auto frame = std::make_shared<BuildFrameData>();
-    frame->slotIndex = m_activeSlot;
-    frame->grid = m_grid;
-    frame->inverseProjection = m_inverseProjection;
-    frame->indexCapacity = m_indexCapacity;
-    frame->lights = m_lights;
-    frame->lightBounds = m_lightBounds;
-    frame->worldLightGrid = m_worldLightGrid;
-    frame->zeroClusterWords = m_zeroClusterWords;
-    frame->zeroCoverageMaskWords = m_zeroCoverageMaskWords;
-    frame->scanLevels = m_scanLevels;
-    m_preparedFrame = std::move(frame);
+    if (slot.frameData == nullptr || slot.frameData.use_count() != 1) {
+        slot.frameData = std::make_shared<BuildFrameData>();
+    }
+    BuildFrameData& frame = *slot.frameData;
+    frame.slotIndex = m_activeSlot;
+    frame.grid = m_grid;
+    frame.inverseProjection = m_inverseProjection;
+    frame.indexCapacity = m_indexCapacity;
+    frame.lights.assign(m_lights.begin(), m_lights.end());
+    frame.lightBounds.assign(m_lightBounds.begin(), m_lightBounds.end());
+    frame.worldLightGrid.header = m_worldLightGrid.header;
+    frame.worldLightGrid.cells.assign(m_worldLightGrid.cells.begin(), m_worldLightGrid.cells.end());
+    frame.worldLightGrid.lightIndices.assign(m_worldLightGrid.lightIndices.begin(),
+                                             m_worldLightGrid.lightIndices.end());
+    frame.worldLightGrid.maxLightsPerCell = m_worldLightGrid.maxLightsPerCell;
+    frame.worldLightGrid.error = m_worldLightGrid.error;
+    frame.zeroClusterWords.assign(m_zeroClusterWords.begin(), m_zeroClusterWords.end());
+    frame.zeroCoverageMaskWords.assign(m_zeroCoverageMaskWords.begin(), m_zeroCoverageMaskWords.end());
+    frame.scanLevels.assign(m_scanLevels.begin(), m_scanLevels.end());
+    m_preparedFrame = slot.frameData;
     m_prepared = true;
     return true;
 }
@@ -323,7 +333,7 @@ bool ClusteredLightingPass::buildCoverage(const FrameContext& ctx, const uint32_
     if (!finite(m_inverseProjection)) {
         return false;
     }
-    m_worldLightGrid = buildWorldLightGrid(m_lights);
+    buildWorldLightGrid(m_lights, m_worldLightGridScratch, m_worldLightGrid);
     if (!m_worldLightGrid.succeeded()) {
         MECRAFT_LOG_STREAM(std::cerr << "[ClusteredLightingPass] World light grid build failed: "
                                      << worldLightGridBuildErrorStableId(m_worldLightGrid.error) << '\n');
@@ -1209,6 +1219,7 @@ void ClusteredLightingPass::destroyBuffers() {
 void ClusteredLightingPass::shutdown() {
     for (BuildSlot& slot : m_buildSlots) {
         destroyBuildBindGroups(slot);
+        slot.frameData.reset();
     }
     destroyPipelines();
     destroyBuffers();
