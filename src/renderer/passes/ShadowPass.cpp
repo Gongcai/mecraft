@@ -218,7 +218,7 @@ bool ShadowPass::prepareGraphFrame(const FrameContext& ctx, const RenderSettings
         m_terrainRenderer->clearTransparentBatches();
         m_terrainRenderer->collectShadowChunks(*worldView, ctx.camera.position, shadowDistance, &shadowCuller,
                                                cascadeCullers, m_cascadeOpaqueRanges, m_cascadeCutoutRanges,
-                                               m_cascadeTransparentRanges);
+                                               m_cascadeTransparentRanges, kTransparentShadowCasterCascadeCount);
         m_terrainRenderer->syncTransparentBatches();
         m_visibleTotal = shadowCuller.getVisibleCount();
         m_culledTotal = shadowCuller.getCulledCount();

@@ -30,38 +30,10 @@ void ShadowCasterCuller::setup(float halfPlaneLength, float renderDistanceMul, c
     m_cullingMode = "BoxCulling";
 }
 
-bool ShadowCasterCuller::isAabbVisible(const glm::vec3& aabbMin, const glm::vec3& aabbMax) const {
-    // Iris BoxCuller.isCulled:
-    //   if (maxX < minAllowedX || minX > maxAllowedX) return true;
-    //   if (maxY < minAllowedY || minY > maxAllowedY) return true;
-    //   return maxZ < minAllowedZ || minZ > maxAllowedZ;
-    //
-    // Returns true if culled. We return true if VISIBLE (not culled).
-
-    if (aabbMax.x < m_minAllowedX || aabbMin.x > m_maxAllowedX)
-        return false;
-    if (aabbMax.y < m_minAllowedY || aabbMin.y > m_maxAllowedY)
-        return false;
-    if (aabbMax.z < m_minAllowedZ || aabbMin.z > m_maxAllowedZ)
-        return false;
-    return true;
-}
-
 void ShadowCasterCuller::resetCounters() {
     m_visibleCount = 0;
     m_culledCount = 0;
-    m_maxCasterDistance = 0.0f;
-}
-
-void ShadowCasterCuller::recordVisible(float distance) {
-    ++m_visibleCount;
-    if (distance > m_maxCasterDistance) {
-        m_maxCasterDistance = distance;
-    }
-}
-
-void ShadowCasterCuller::recordCulled() {
-    ++m_culledCount;
+    m_maxCasterDistanceSq = 0.0f;
 }
 
 } // namespace shadow

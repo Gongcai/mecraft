@@ -175,12 +175,14 @@ public:
     [[nodiscard]] const TransparentPassPlan& transparentPassPlan() const;
 
     /// Collect chunks/ranges for all 4 shadow cascades in a single scene traversal.
+    /// @param transparentCascadeCount Number of leading cascades that consume transparent shadow casters.
     void collectShadowChunks(const IWorldView& worldView, const glm::vec3& cameraPos, float maxShadowDistance,
                              shadow::ShadowCasterCuller* shadowCuller,
                              const std::array<CascadeAabbCuller, 4>& cascadeCullers,
                              std::array<std::vector<GpuMeshRange>, 4>& outOpaqueRanges,
                              std::array<std::vector<GpuMeshRange>, 4>& outCutoutRanges,
-                             std::array<std::vector<GpuMeshRange>, 4>& outTransparentRanges);
+                             std::array<std::vector<GpuMeshRange>, 4>& outTransparentRanges,
+                             int transparentCascadeCount = 4);
 
     /// Traverses active terrain once and bins opaque/cutout ranges for every
     /// local-shadow volume. Point lights use sphere-AABB intersection; Spot

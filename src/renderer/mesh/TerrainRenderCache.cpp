@@ -291,6 +291,7 @@ void TerrainRenderCache::refreshChunkRenderColumnCache(ChunkRenderColumnCache& c
                                  glm::vec3(Chunk::SIZE_X, static_cast<float>(yBase + SubChunk::SIZE), Chunk::SIZE_Z);
 
         column.subChunkRenderable[scy] = 1u;
+        column.renderableScys[static_cast<size_t>(column.renderableCount)] = static_cast<uint8_t>(scy);
         column.subChunkBoundsMin[scy] = boundsMin;
         column.subChunkBoundsMax[scy] = boundsMax;
         WorldGpuMesh& cachedMesh = column.subChunkMeshes[scy];

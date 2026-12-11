@@ -9,43 +9,74 @@
 
 namespace {
 
-bool isCascadeAabbVisible(const glm::vec3& boundsMin, const glm::vec3& boundsMax, const CascadeAabbCuller& culler) {
-    const glm::vec3 center = (boundsMin + boundsMax) * 0.5f;
-    const glm::vec3 extents = (boundsMax - boundsMin) * 0.5f;
+/// Tests an AABB (expressed as center and half-extents) against one shadow cascade.
+/// Orthographic cascades have clipW == 1 and skip the perspective divide; axes
+/// exit early so rejected boxes avoid computing unused extent dot products.
+/// @param center World-space AABB center.
+/// @param extents World-space AABB half-extents.
+/// @param culler Precomputed cascade projection and clip-extent basis.
+/// @return True when the AABB intersects the padded cascade volume.
+bool isCascadeAabbVisible(const glm::vec3& center, const glm::vec3& extents, const CascadeAabbCuller& culler) {
     const glm::mat4& m = culler.viewProj;
+    const float clipW = m[0][3] * center.x + m[1][3] * center.y + m[2][3] * center.z + m[3][3];
+    const float xyLimit = 1.0f + culler.xyPaddingNdc;
 
-    const glm::vec4 clipCenter = m * glm::vec4(center, 1.0f);
-    const float invW = 1.0f / clipCenter.w;
-
-    // Orthographic shadow cascades are affine, so projecting center/extents gives the exact AABB in clip space.
-    const glm::vec3 clipExtents(glm::dot(culler.absClipExtentX, extents), glm::dot(culler.absClipExtentY, extents),
-                                glm::dot(culler.absClipExtentZ, extents));
-
-    const glm::vec3 ndcCenter(clipCenter.x * invW, clipCenter.y * invW, clipCenter.z * invW);
-    const glm::vec3 ndcExtents = clipExtents * std::abs(invW);
-    const glm::vec3 minNdc = ndcCenter - ndcExtents;
-    const glm::vec3 maxNdc = ndcCenter + ndcExtents;
-
-    const float xyPad = culler.xyPaddingNdc;
-    const float zPad = culler.zPaddingNdc;
-    bool visible =
-        !(maxNdc.x < -1.0f - xyPad || minNdc.x > 1.0f + xyPad || maxNdc.y < -1.0f - xyPad || minNdc.y > 1.0f + xyPad);
-    if (visible && culler.useZCulling) {
-        visible = !(maxNdc.z < -1.0f - zPad || minNdc.z > 1.0f + zPad);
+    if (clipW == 1.0f) {
+        const float clipX = m[0][0] * center.x + m[1][0] * center.y + m[2][0] * center.z + m[3][0];
+        const float extX = glm::dot(culler.absClipExtentX, extents);
+        if (std::abs(clipX) > xyLimit + extX) {
+            return false;
+        }
+        const float clipY = m[0][1] * center.x + m[1][1] * center.y + m[2][1] * center.z + m[3][1];
+        const float extY = glm::dot(culler.absClipExtentY, extents);
+        if (std::abs(clipY) > xyLimit + extY) {
+            return false;
+        }
+        if (culler.useZCulling) {
+            const float clipZ = m[0][2] * center.x + m[1][2] * center.y + m[2][2] * center.z + m[3][2];
+            const float extZ = glm::dot(culler.absClipExtentZ, extents);
+            if (std::abs(clipZ) > (1.0f + culler.zPaddingNdc) + extZ) {
+                return false;
+            }
+        }
+        return true;
     }
-    return visible;
+
+    const float invW = 1.0f / clipW;
+    const float absInvW = std::abs(invW);
+    const float ndcX = (m[0][0] * center.x + m[1][0] * center.y + m[2][0] * center.z + m[3][0]) * invW;
+    const float extX = glm::dot(culler.absClipExtentX, extents) * absInvW;
+    if (std::abs(ndcX) > xyLimit + extX) {
+        return false;
+    }
+    const float ndcY = (m[0][1] * center.x + m[1][1] * center.y + m[2][1] * center.z + m[3][1]) * invW;
+    const float extY = glm::dot(culler.absClipExtentY, extents) * absInvW;
+    if (std::abs(ndcY) > xyLimit + extY) {
+        return false;
+    }
+    if (culler.useZCulling) {
+        const float ndcZ = (m[0][2] * center.x + m[1][2] * center.y + m[2][2] * center.z + m[3][2]) * invW;
+        const float extZ = glm::dot(culler.absClipExtentZ, extents) * absInvW;
+        if (std::abs(ndcZ) > (1.0f + culler.zPaddingNdc) + extZ) {
+            return false;
+        }
+    }
+    return true;
 }
 
 unsigned int buildCascadeVisibilityMask(const glm::vec3& boundsMin, const glm::vec3& boundsMax,
                                         const std::array<CascadeAabbCuller, 4>& cascadeCullers,
                                         const unsigned int candidateMask = 0xFu) {
+    const glm::vec3 center = (boundsMin + boundsMax) * 0.5f;
+    const glm::vec3 extents = (boundsMax - boundsMin) * 0.5f;
     unsigned int mask = 0;
     for (int c = 0; c < 4; ++c) {
-        if ((candidateMask & (1u << c)) == 0 || !cascadeCullers[c].enabled) {
+        const unsigned int bit = 1u << c;
+        if ((candidateMask & bit) == 0 || !cascadeCullers[c].enabled) {
             continue;
         }
-        if (isCascadeAabbVisible(boundsMin, boundsMax, cascadeCullers[c])) {
-            mask |= 1u << c;
+        if (isCascadeAabbVisible(center, extents, cascadeCullers[c])) {
+            mask |= bit;
         }
     }
     return mask;
@@ -223,10 +254,9 @@ void TerrainRenderer::renderOpaqueChunksAndCollectPasses(const IWorldView& world
         if (shadowCuller) {
             const bool visible = shadowCuller->isAabbVisible(boundsMin, boundsMax);
             if (visible) {
-                // Compute distance from camera to AABB center for debug
                 const glm::vec3 center = (boundsMin + boundsMax) * 0.5f;
-                const float dist = glm::length(center - m_cameraPos);
-                shadowCuller->recordVisible(dist);
+                const glm::vec3 delta = center - m_cameraPos;
+                shadowCuller->recordVisibleDistanceSq(glm::dot(delta, delta));
             } else {
                 shadowCuller->recordCulled();
             }
@@ -336,10 +366,8 @@ void TerrainRenderer::renderOpaqueChunksAndCollectPasses(const IWorldView& world
 
             const float cutoutLimitBlocks = m_cutoutRenderDistanceChunks * static_cast<float>(Chunk::SIZE_X);
             const float cutoutLimitSq = cutoutLimitBlocks * cutoutLimitBlocks;
-            for (int scy = 0; scy < Chunk::NUM_SUB_CHUNKS; ++scy) {
-                if (column.subChunkRenderable[scy] == 0u) {
-                    continue;
-                }
+            for (int r = 0; r < column.renderableCount; ++r) {
+                const int scy = static_cast<int>(column.renderableScys[static_cast<size_t>(r)]);
                 const WorldGpuMesh& mesh = column.subChunkMeshes[scy];
 
 #ifdef MECRAFT_DEBUG
@@ -417,7 +445,8 @@ void TerrainRenderer::collectShadowChunks(const IWorldView& worldView, const glm
                                           const std::array<CascadeAabbCuller, 4>& cascadeCullers,
                                           std::array<std::vector<GpuMeshRange>, 4>& outOpaqueRanges,
                                           std::array<std::vector<GpuMeshRange>, 4>& outCutoutRanges,
-                                          std::array<std::vector<GpuMeshRange>, 4>& outTransparentRanges) {
+                                          std::array<std::vector<GpuMeshRange>, 4>& outTransparentRanges,
+                                          const int transparentCascadeCount) {
     resetDebugCounters();
     m_terrainCache->syncChunkRenderColumns(worldView);
     std::vector<ChunkRenderColumnCache>& chunkRenderColumns = m_terrainCache->chunkRenderColumns();
@@ -427,6 +456,9 @@ void TerrainRenderer::collectShadowChunks(const IWorldView& worldView, const glm
 
     const bool distanceCull = maxShadowDistance > 0.0f || shadowCuller != nullptr;
     const float maxCameraDistanceSq = maxShadowDistance * maxShadowDistance;
+    const float cutoutLimitBlocks = m_cutoutRenderDistanceChunks * static_cast<float>(Chunk::SIZE_X);
+    const float cutoutLimitSq = cutoutLimitBlocks * cutoutLimitBlocks;
+    const int clampedTransparentCascades = std::clamp(transparentCascadeCount, 0, 4);
 
     auto boundsWithinCameraDistance = [&](const glm::vec3& boundsMin, const glm::vec3& boundsMax) {
         if (!distanceCull) {
@@ -436,8 +468,8 @@ void TerrainRenderer::collectShadowChunks(const IWorldView& worldView, const glm
             const bool visible = shadowCuller->isAabbVisible(boundsMin, boundsMax);
             if (visible) {
                 const glm::vec3 center = (boundsMin + boundsMax) * 0.5f;
-                const float dist = glm::length(center - cameraPos);
-                shadowCuller->recordVisible(dist);
+                const glm::vec3 delta = center - cameraPos;
+                shadowCuller->recordVisibleDistanceSq(glm::dot(delta, delta));
             } else {
                 shadowCuller->recordCulled();
             }
@@ -491,7 +523,7 @@ void TerrainRenderer::collectShadowChunks(const IWorldView& worldView, const glm
 
         for (size_t i = regionBegin; i < regionEnd; ++i) {
             ChunkRenderColumnCache& column = chunkRenderColumns[i];
-            if (column.chunk == nullptr || !column.columnHasBounds) {
+            if (column.chunk == nullptr || !column.columnHasBounds || column.renderableCount == 0) {
                 continue;
             }
 
@@ -504,32 +536,23 @@ void TerrainRenderer::collectShadowChunks(const IWorldView& worldView, const glm
                 continue;
             }
 
-            const glm::vec3 offset = column.worldOffset;
-            const float cutoutLimitBlocks = m_cutoutRenderDistanceChunks * static_cast<float>(Chunk::SIZE_X);
-            const float cutoutLimitSq = cutoutLimitBlocks * cutoutLimitBlocks;
-            for (int scy = 0; scy < Chunk::NUM_SUB_CHUNKS; ++scy) {
-                const SubChunk* sc = column.chunk->getSubChunk(scy);
-                if (!sc)
-                    continue;
-                const SubChunkMesh& mesh = sc->getMesh();
-                if (!mesh.inGlobalPool)
-                    continue;
-                if (mesh.opaqueRange.vertexCount == 0 && mesh.cutoutRange.vertexCount == 0 &&
-                    mesh.cutoutDistanceRange.vertexCount == 0 && mesh.transparentRange.vertexCount == 0 &&
-                    mesh.waterRange.vertexCount == 0) {
+            const bool columnFullyInsideBox =
+                shadowCuller != nullptr && shadowCuller->isAabbFullyInside(column.columnBoundsMin, column.columnBoundsMax);
+
+            for (int r = 0; r < column.renderableCount; ++r) {
+                const int scy = static_cast<int>(column.renderableScys[static_cast<size_t>(r)]);
+                const WorldGpuMesh& mesh = column.subChunkMeshes[scy];
+                const glm::vec3& boundsMin = column.subChunkBoundsMin[scy];
+                const glm::vec3& boundsMax = column.subChunkBoundsMax[scy];
+
+                if (columnFullyInsideBox) {
+                    const glm::vec3 center = (boundsMin + boundsMax) * 0.5f;
+                    const glm::vec3 delta = center - cameraPos;
+                    shadowCuller->recordVisibleDistanceSq(glm::dot(delta, delta));
+                } else if (!boundsWithinCameraDistance(boundsMin, boundsMax)) {
                     continue;
                 }
 
-                const int yBase = scy * SubChunk::SIZE;
-                const glm::vec3 derivedMin(offset.x, offset.y + static_cast<float>(yBase), offset.z);
-                const glm::vec3 derivedMax(offset.x + static_cast<float>(Chunk::SIZE_X),
-                                           offset.y + static_cast<float>(yBase + SubChunk::SIZE),
-                                           offset.z + static_cast<float>(Chunk::SIZE_Z));
-                const glm::vec3 boundsMin = mesh.hasBounds ? mesh.boundsMin : derivedMin;
-                const glm::vec3 boundsMax = mesh.hasBounds ? mesh.boundsMax : derivedMax;
-                if (!boundsWithinCameraDistance(boundsMin, boundsMax)) {
-                    continue;
-                }
                 const unsigned int cascadeMask =
                     buildCascadeVisibilityMask(boundsMin, boundsMax, cascadeCullers, columnCascadeMask);
                 if (cascadeMask == 0) {
@@ -537,38 +560,41 @@ void TerrainRenderer::collectShadowChunks(const IWorldView& worldView, const glm
                 }
 
                 bool cutoutDistanceVisible = false;
-                if (mesh.cutoutDistanceRange.vertexCount > 0) {
-                    const glm::vec3 sectionCenter(offset.x + static_cast<float>(Chunk::SIZE_X) * 0.5f,
-                                                  offset.y + static_cast<float>(yBase) +
-                                                      static_cast<float>(SubChunk::SIZE) * 0.5f,
-                                                  offset.z + static_cast<float>(Chunk::SIZE_Z) * 0.5f);
-                    const glm::vec2 toCameraXZ(sectionCenter.x - cameraPos.x, sectionCenter.z - cameraPos.z);
-                    const float distanceSq = glm::dot(toCameraXZ, toCameraXZ);
-                    cutoutDistanceVisible = !m_cutoutDistanceLimitEnabled || distanceSq <= cutoutLimitSq;
+                if (mesh.cutoutDistance.vertexCount > 0) {
+                    if (!m_cutoutDistanceLimitEnabled) {
+                        cutoutDistanceVisible = true;
+                    } else {
+                        const glm::vec3 sectionCenter = (boundsMin + boundsMax) * 0.5f;
+                        const float dx = sectionCenter.x - cameraPos.x;
+                        const float dz = sectionCenter.z - cameraPos.z;
+                        cutoutDistanceVisible = (dx * dx + dz * dz) <= cutoutLimitSq;
+                    }
                 }
 
-                // Bin to cascades from the visibility mask computed for this
-                // sub-chunk.
+                // Bin to cascades from the visibility mask computed for this sub-chunk.
                 for (int c = 0; c < 4; ++c) {
-                    if ((columnCascadeMask & (1u << c)) == 0) {
+                    const unsigned int bit = 1u << c;
+                    if ((columnCascadeMask & bit) == 0) {
                         continue;
                     }
-                    if ((cascadeMask & (1u << c)) != 0) {
+                    if ((cascadeMask & bit) != 0) {
                         cascadeCullers[c].visibleCount++;
-                        if (mesh.opaqueRange.vertexCount > 0) {
-                            outOpaqueRanges[c].push_back(mesh.opaqueRange);
+                        if (mesh.opaque.vertexCount > 0) {
+                            outOpaqueRanges[c].push_back(mesh.opaque);
                         }
-                        if (mesh.cutoutRange.vertexCount > 0) {
-                            outCutoutRanges[c].push_back(mesh.cutoutRange);
+                        if (mesh.cutout.vertexCount > 0) {
+                            outCutoutRanges[c].push_back(mesh.cutout);
                         }
                         if (cutoutDistanceVisible) {
-                            outCutoutRanges[c].push_back(mesh.cutoutDistanceRange);
+                            outCutoutRanges[c].push_back(mesh.cutoutDistance);
                         }
-                        if (mesh.transparentRange.vertexCount > 0) {
-                            outTransparentRanges[c].push_back(mesh.transparentRange);
-                        }
-                        if (mesh.waterRange.vertexCount > 0) {
-                            outTransparentRanges[c].push_back(mesh.waterRange);
+                        if (c < clampedTransparentCascades) {
+                            if (mesh.transparent.vertexCount > 0) {
+                                outTransparentRanges[c].push_back(mesh.transparent);
+                            }
+                            if (mesh.water.vertexCount > 0) {
+                                outTransparentRanges[c].push_back(mesh.water);
+                            }
                         }
                     } else {
                         cascadeCullers[c].culledCount++;

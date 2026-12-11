@@ -68,6 +68,8 @@ struct ChunkRenderColumnCache {
     std::array<TransparentSubChunkCache, Chunk::NUM_SUB_CHUNKS> transparentSubChunks{};
     // Stable per-sub-chunk render state consumed by the main terrain traversal.
     std::array<uint8_t, Chunk::NUM_SUB_CHUNKS> subChunkRenderable{};
+    /// Compact list of renderable sub-chunk Y indices in [0, renderableCount).
+    std::array<uint8_t, Chunk::NUM_SUB_CHUNKS> renderableScys{};
     std::array<glm::vec3, Chunk::NUM_SUB_CHUNKS> subChunkBoundsMin{};
     std::array<glm::vec3, Chunk::NUM_SUB_CHUNKS> subChunkBoundsMax{};
     std::array<WorldGpuMesh, Chunk::NUM_SUB_CHUNKS> subChunkMeshes{};
