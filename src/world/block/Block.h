@@ -370,9 +370,18 @@ public:
     static void ensureInitialized();
     static const BlockDef& get(BlockID id);
     static const BlockDef& getFast(BlockID id);
-    [[nodiscard]] static uint8_t getOpacityFast(BlockID id);
-    [[nodiscard]] static uint8_t getLightLevelFast(BlockID id);
-    [[nodiscard]] static bool isLightSourceFast(BlockID id);
+    /// Returns the block's light attenuation [0..15] from a compact L1-resident table.
+    [[nodiscard]] static inline uint8_t getOpacityFast(const BlockID id) {
+        return id < s_opacities.size() ? s_opacities[id] : s_opacities[0];
+    }
+    /// Returns the block's emitted light level [0..15] from a compact L1-resident table.
+    [[nodiscard]] static inline uint8_t getLightLevelFast(const BlockID id) {
+        return id < s_lightLevels.size() ? s_lightLevels[id] : s_lightLevels[0];
+    }
+    /// Reports whether the block is registered as a light emitter from a compact L1-resident table.
+    [[nodiscard]] static inline bool isLightSourceFast(const BlockID id) {
+        return (id < s_isLightSources.size() ? s_isLightSources[id] : s_isLightSources[0]) != 0u;
+    }
     [[nodiscard]] static BlockID findByName(const std::string& name);
     [[nodiscard]] static BlockID requireIdByName(const std::string& name);
     [[nodiscard]] static bool tryGetIdByName(const std::string& name, BlockID& outId);
@@ -392,6 +401,9 @@ public:
 private:
     static IdRegistry s_idRegistry;
     static std::vector<BlockDef> s_blocks; // index = BlockID (RuntimeId)
+    static std::vector<uint8_t> s_opacities; // compact opacity lookup indexed by BlockID
+    static std::vector<uint8_t> s_lightLevels; // compact emitted light level lookup indexed by BlockID
+    static std::vector<uint8_t> s_isLightSources; // compact light emitter flag lookup indexed by BlockID
     static std::vector<NamespacedId> s_blockDropIds; // index = BlockID
     static std::unordered_map<NamespacedId, BlockID> s_idLookup; // fast reverse lookup
     static bool s_initialized;

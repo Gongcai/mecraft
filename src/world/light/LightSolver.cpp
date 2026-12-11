@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstring>
 #include <utility>
 
 #include "../block/Block.h"
@@ -22,7 +23,9 @@ namespace {
 struct SolverContext {
     const LightJob& job;
     bool hasBlockSnapshot = false;
-    std::vector<uint8_t> opacitySnapshot;
+    const uint8_t* opacitySnapshot = nullptr;
+    int highestNonZeroOpacityY = -1;
+    int highestNonAirY = -1;
 };
 
 template <typename T> class WorkQueue {
@@ -59,10 +62,12 @@ private:
 };
 
 struct LightNode {
-    int x = 0;
-    int y = 0;
-    int z = 0;
+    uint32_t idx = 0u;
 };
+
+MECRAFT_FORCEINLINE LightNode makeLightNode(const int x, const int y, const int z) {
+    return LightNode{static_cast<uint32_t>(x) | (static_cast<uint32_t>(z) << 4u) | (static_cast<uint32_t>(y) << 8u)};
+}
 
 struct RemovalNode {
     int x = 0;
@@ -139,15 +144,57 @@ MECRAFT_FORCEINLINE bool isInteriorCell(const int x, const int y, const int z) {
     return x > 0 && x < (Chunk::SIZE_X - 1) && y > 0 && y < (Chunk::SIZE_Y - 1) && z > 0 && z < (Chunk::SIZE_Z - 1);
 }
 
+// Per-worker buffers reused across solve() calls to avoid heap allocations per job.
+struct SolverBuffers {
+    WorkQueue<RemovalNode> skyRemove;
+    WorkQueue<RemovalNode> blockRemove;
+    WorkQueue<LightNode> skyAdd;
+    WorkQueue<LightNode> blockAdd;
+    std::vector<uint8_t> opacitySnapshot;
+};
+
+thread_local SolverBuffers t_buf;
+
+void ensureBuffersReserved() {
+    if (t_buf.skyRemove.capacity() == 0) {
+        t_buf.skyRemove.reserve(Chunk::BLOCK_COUNT);
+        t_buf.blockRemove.reserve(Chunk::BLOCK_COUNT);
+        t_buf.skyAdd.reserve(Chunk::BLOCK_COUNT);
+        t_buf.blockAdd.reserve(Chunk::BLOCK_COUNT);
+    }
+}
+
 SolverContext makeSolverContext(const LightJob& job) {
     BlockRegistry::ensureInitialized();
 
-    SolverContext context{job, job.blockSnapshot.size() == Chunk::BLOCK_COUNT};
+    SolverContext context{job, job.blockSnapshot.size() == Chunk::BLOCK_COUNT, nullptr, -1, -1};
     if (context.hasBlockSnapshot) {
-        context.opacitySnapshot.resize(Chunk::BLOCK_COUNT);
-        for (std::size_t i = 0; i < Chunk::BLOCK_COUNT; ++i) {
-            context.opacitySnapshot[i] = BlockRegistry::getOpacityFast(job.blockSnapshot[i]);
+        t_buf.opacitySnapshot.resize(Chunk::BLOCK_COUNT);
+        uint8_t* const opacities = t_buf.opacitySnapshot.data();
+        const BlockID* const blocks = job.blockSnapshot.data();
+        int highestNonZeroY = -1;
+        int highestNonAirY = -1;
+        for (int y = 0; y < Chunk::SIZE_Y; ++y) {
+            const std::size_t layerBase = static_cast<std::size_t>(y) * (Chunk::SIZE_X * Chunk::SIZE_Z);
+            uint8_t layerOr = 0u;
+            BlockID layerBlockOr = 0u;
+            for (std::size_t offset = 0; offset < Chunk::SIZE_X * Chunk::SIZE_Z; ++offset) {
+                const BlockID blockId = blocks[layerBase + offset];
+                layerBlockOr |= blockId;
+                const uint8_t opacity = BlockRegistry::getOpacityFast(blockId);
+                opacities[layerBase + offset] = opacity;
+                layerOr |= opacity;
+            }
+            if (layerOr != 0u) {
+                highestNonZeroY = y;
+            }
+            if (layerBlockOr != 0u) {
+                highestNonAirY = y;
+            }
         }
+        context.opacitySnapshot = opacities;
+        context.highestNonZeroOpacityY = highestNonZeroY;
+        context.highestNonAirY = highestNonAirY;
     }
     return context;
 }
@@ -224,44 +271,67 @@ void applyBoundarySeeds(SolverContext& context, const std::vector<BorderUpdateBa
 }
 
 void buildCurrentBasePacked(SolverContext& context, std::vector<uint8_t>& packed) {
-    packed.assign(Chunk::BLOCK_COUNT, 0);
+    packed.assign(Chunk::BLOCK_COUNT, 0u);
+    uint8_t* const dst = packed.data();
+    constexpr std::size_t kLayerSize = Chunk::SIZE_X * Chunk::SIZE_Z;
 
-    for (int z = 0; z < Chunk::SIZE_Z; ++z) {
-        for (int x = 0; x < Chunk::SIZE_X; ++x) {
-            uint8_t skyLevel = 15;
-            for (int y = Chunk::SIZE_Y - 1; y >= 0; --y) {
-                const BlockID blockId = getBlockId(context, x, y, z);
-                const uint8_t opacity = BlockRegistry::getOpacityFast(blockId);
-                if (opacity >= 15) {
-                    skyLevel = 0;
+    if (context.hasBlockSnapshot) {
+        const uint8_t* const opacities = context.opacitySnapshot;
+        // Layers strictly above highestNonZeroOpacityY are completely unobstructed air with sky=15.
+        const int firstOpaqueOrTranslucentY = context.highestNonZeroOpacityY;
+        if (firstOpaqueOrTranslucentY + 1 < Chunk::SIZE_Y) {
+            const std::size_t clearStart = static_cast<std::size_t>(firstOpaqueOrTranslucentY + 1) * kLayerSize;
+            std::memset(dst + clearStart, 0xF0, Chunk::BLOCK_COUNT - clearStart);
+        }
+
+        std::array<uint8_t, kLayerSize> columnSky;
+        columnSky.fill(15u);
+        int activeSkyColumns = static_cast<int>(kLayerSize);
+        for (int y = firstOpaqueOrTranslucentY; y >= 0 && activeSkyColumns > 0; --y) {
+            const std::size_t layerBase = static_cast<std::size_t>(y) * kLayerSize;
+            const uint8_t* const layerOpacity = opacities + layerBase;
+            uint8_t* const layerDst = dst + layerBase;
+            for (std::size_t col = 0; col < kLayerSize; ++col) {
+                uint8_t sky = columnSky[col];
+                if (sky == 0u) {
                     continue;
                 }
-
-                if (skyLevel > 0) {
-                    skyLevel = (skyLevel > opacity) ? static_cast<uint8_t>(skyLevel - opacity) : 0;
+                const uint8_t opacity = layerOpacity[col];
+                if (opacity >= 15u) {
+                    columnSky[col] = 0u;
+                    --activeSkyColumns;
+                    continue;
                 }
+                if (opacity > 0u) {
+                    sky = (sky > opacity) ? static_cast<uint8_t>(sky - opacity) : 0u;
+                    columnSky[col] = sky;
+                    if (sky == 0u) {
+                        --activeSkyColumns;
+                        continue;
+                    }
+                }
+                layerDst[col] = static_cast<uint8_t>(sky << 4u);
+            }
+        }
 
-                if (skyLevel > 0) {
-                    setSky(packed, x, y, z, skyLevel);
+        const BlockID* const blocks = context.job.blockSnapshot.data();
+        const std::size_t scanLimit =
+            context.highestNonAirY >= 0 ? static_cast<std::size_t>(context.highestNonAirY + 1) * kLayerSize : 0u;
+        for (std::size_t idx = 0; idx < scanLimit; ++idx) {
+            const BlockID blockId = blocks[idx];
+            if (blockId == RUNTIME_ID_NULL || !BlockRegistry::isLightSourceFast(blockId)) {
+                continue;
+            }
+            const uint8_t lightLevel = BlockRegistry::getLightLevelFast(blockId);
+            if (lightLevel > 0u) {
+                const uint8_t currentBlock = static_cast<uint8_t>(dst[idx] & 0x0Fu);
+                if (lightLevel > currentBlock) {
+                    dst[idx] = static_cast<uint8_t>((dst[idx] & 0xF0u) | (lightLevel & 0x0Fu));
                 }
             }
         }
-    }
-
-    for (int y = 0; y < Chunk::SIZE_Y; ++y) {
-        for (int z = 0; z < Chunk::SIZE_Z; ++z) {
-            for (int x = 0; x < Chunk::SIZE_X; ++x) {
-                const BlockID blockId = getBlockId(context, x, y, z);
-                if (!BlockRegistry::isLightSourceFast(blockId)) {
-                    continue;
-                }
-
-                const uint8_t lightLevel = BlockRegistry::getLightLevelFast(blockId);
-                if (lightLevel > 0 && lightLevel > getBlock(packed, x, y, z)) {
-                    setBlock(packed, x, y, z, lightLevel);
-                }
-            }
-        }
+    } else {
+        std::memset(dst, 0xF0, Chunk::BLOCK_COUNT);
     }
 
     applyBoundarySeeds(context, context.job.inbox, packed, context.job.suppressedBoundaryMask);
@@ -387,11 +457,11 @@ void seedCellDiff(const std::vector<uint8_t>& basePacked, std::vector<uint8_t>& 
         setLight(workingPacked, kind, x, y, z, source);
         removeQueue.push({x, y, z, current});
         if (source > 0) {
-            addQueue.push({x, y, z});
+            addQueue.push(makeLightNode(x, y, z));
         }
     } else if (source > current) {
         setLight(workingPacked, kind, x, y, z, source);
-        addQueue.push({x, y, z});
+        addQueue.push(makeLightNode(x, y, z));
     }
 }
 
@@ -413,10 +483,10 @@ void seedNeighborReadds(const std::vector<uint8_t>& workingPacked, const int x, 
         }
 
         if (getSky(workingPacked, nx, ny, nz) > 0) {
-            skyAddQueue.push({nx, ny, nz});
+            skyAddQueue.push(makeLightNode(nx, ny, nz));
         }
         if (getBlock(workingPacked, nx, ny, nz) > 0) {
-            blockAddQueue.push({nx, ny, nz});
+            blockAddQueue.push(makeLightNode(nx, ny, nz));
         }
     }
 }
@@ -437,7 +507,7 @@ void raiseCellFromBoundarySeed(const std::vector<uint8_t>& basePacked, std::vect
         return;
     }
     setLight(workingPacked, kind, x, y, z, source);
-    addQueue.push({x, y, z});
+    addQueue.push(makeLightNode(x, y, z));
 }
 
 void seedBoundaryDiffs(const std::vector<uint8_t>& basePacked, std::vector<uint8_t>& workingPacked,
@@ -554,10 +624,10 @@ void runRemovePassTyped(SolverContext& context, const std::vector<uint8_t>& base
                     }
                     removeQueue.push({nx, ny, nz, neighborLevel});
                     if (sourceLevel > 0) {
-                        addQueue.push({nx, ny, nz});
+                        addQueue.push(makeLightNode(nx, ny, nz));
                     }
                 } else {
-                    addQueue.push({nx, ny, nz});
+                    addQueue.push(makeLightNode(nx, ny, nz));
                 }
             }
             continue;
@@ -594,10 +664,10 @@ void runRemovePassTyped(SolverContext& context, const std::vector<uint8_t>& base
                 }
                 removeQueue.push({nx, ny, nz, neighborLevel});
                 if (sourceLevel > 0) {
-                    addQueue.push({nx, ny, nz});
+                    addQueue.push(makeLightNode(nx, ny, nz));
                 }
             } else {
-                addQueue.push({nx, ny, nz});
+                addQueue.push(makeLightNode(nx, ny, nz));
             }
         }
     }
@@ -616,65 +686,76 @@ void runRemovePass(SolverContext& context, const std::vector<uint8_t>& basePacke
 template <LightKind Kind>
 void runAddPassTyped(SolverContext& context, std::vector<uint8_t>& packedLight, WorkQueue<LightNode>& addQueue,
                      uint32_t& nodesVisited) {
+    uint8_t* const packed = packedLight.data();
+    const uint8_t* const opacities = context.opacitySnapshot;
+    const bool hasOpacities = context.hasBlockSnapshot;
+
     while (!addQueue.empty()) {
-        const LightNode cur = addQueue.pop();
+        const uint32_t curIdx = addQueue.pop().idx;
         ++nodesVisited;
 
-        const std::size_t curIdx = packedIndex(cur.x, cur.y, cur.z);
-        const uint8_t curLight =
-            (Kind == LightKind::Sky) ? getSkyAtIndex(packedLight, curIdx) : getBlockAtIndex(packedLight, curIdx);
-        if (curLight == 0) {
-            continue;
+        const uint8_t curLight = (Kind == LightKind::Sky) ? static_cast<uint8_t>((packed[curIdx] >> 4u) & 0x0Fu)
+                                                          : static_cast<uint8_t>(packed[curIdx] & 0x0Fu);
+        if (curLight <= 1u) {
+            if constexpr (Kind == LightKind::Block) {
+                continue;
+            } else if (curLight == 0u) {
+                continue;
+            }
         }
 
-        if (isInteriorCell(cur.x, cur.y, cur.z)) {
+        const int x = static_cast<int>(curIdx & 15u);
+        const int z = static_cast<int>((curIdx >> 4u) & 15u);
+        const int y = static_cast<int>(curIdx >> 8u);
+
+        if (isInteriorCell(x, y, z)) {
             for (int d = 0; d < 6; ++d) {
-                const int nx = cur.x + DX[d];
-                const int ny = cur.y + DY[d];
-                const int nz = cur.z + DZ[d];
-                const std::size_t neighborIdx =
-                    static_cast<std::size_t>(static_cast<std::ptrdiff_t>(curIdx) + INDEX_DELTAS[d]);
-                const uint8_t opacity = getOpacityAtIndex(context, neighborIdx);
+                const uint32_t neighborIdx =
+                    static_cast<uint32_t>(static_cast<std::ptrdiff_t>(curIdx) + INDEX_DELTAS[d]);
+                const uint8_t opacity = hasOpacities ? opacities[neighborIdx] : 0u;
                 const uint8_t propagated = propagateLevelFromOpacity<Kind>(curLight, d, opacity);
-                const uint8_t neighborLight = (Kind == LightKind::Sky) ? getSkyAtIndex(packedLight, neighborIdx)
-                                                                       : getBlockAtIndex(packedLight, neighborIdx);
+                const uint8_t neighborLight =
+                    (Kind == LightKind::Sky) ? static_cast<uint8_t>((packed[neighborIdx] >> 4u) & 0x0Fu)
+                                             : static_cast<uint8_t>(packed[neighborIdx] & 0x0Fu);
                 if (propagated <= neighborLight) {
                     continue;
                 }
 
                 if constexpr (Kind == LightKind::Sky) {
-                    setSkyAtIndex(packedLight, neighborIdx, propagated);
+                    packed[neighborIdx] = static_cast<uint8_t>((packed[neighborIdx] & 0x0Fu) | (propagated << 4u));
                 } else {
-                    setBlockAtIndex(packedLight, neighborIdx, propagated);
+                    packed[neighborIdx] = static_cast<uint8_t>((packed[neighborIdx] & 0xF0u) | propagated);
                 }
-                addQueue.push({nx, ny, nz});
+                addQueue.push(LightNode{neighborIdx});
             }
             continue;
         }
 
         for (int d = 0; d < 6; ++d) {
-            const int nx = cur.x + DX[d];
-            const int ny = cur.y + DY[d];
-            const int nz = cur.z + DZ[d];
+            const int nx = x + DX[d];
+            const int ny = y + DY[d];
+            const int nz = z + DZ[d];
             if (!isInside(nx, ny, nz)) {
                 continue;
             }
 
-            const std::size_t neighborIdx = packedIndex(nx, ny, nz);
-            const uint8_t opacity = getOpacityAtIndex(context, neighborIdx);
+            const uint32_t neighborIdx =
+                static_cast<uint32_t>(static_cast<std::ptrdiff_t>(curIdx) + INDEX_DELTAS[d]);
+            const uint8_t opacity = hasOpacities ? opacities[neighborIdx] : 0u;
             const uint8_t propagated = propagateLevelFromOpacity<Kind>(curLight, d, opacity);
-            const uint8_t neighborLight = (Kind == LightKind::Sky) ? getSkyAtIndex(packedLight, neighborIdx)
-                                                                   : getBlockAtIndex(packedLight, neighborIdx);
+            const uint8_t neighborLight =
+                (Kind == LightKind::Sky) ? static_cast<uint8_t>((packed[neighborIdx] >> 4u) & 0x0Fu)
+                                         : static_cast<uint8_t>(packed[neighborIdx] & 0x0Fu);
             if (propagated <= neighborLight) {
                 continue;
             }
 
             if constexpr (Kind == LightKind::Sky) {
-                setSkyAtIndex(packedLight, neighborIdx, propagated);
+                packed[neighborIdx] = static_cast<uint8_t>((packed[neighborIdx] & 0x0Fu) | (propagated << 4u));
             } else {
-                setBlockAtIndex(packedLight, neighborIdx, propagated);
+                packed[neighborIdx] = static_cast<uint8_t>((packed[neighborIdx] & 0xF0u) | propagated);
             }
-            addQueue.push({nx, ny, nz});
+            addQueue.push(LightNode{neighborIdx});
         }
     }
 }
@@ -690,24 +771,11 @@ void runAddPass(SolverContext& context, std::vector<uint8_t>& packedLight, const
 
 uint32_t computeDirtyMask(const std::vector<uint8_t>& before, const std::vector<uint8_t>& after) {
     uint32_t dirtyMask = 0;
+    constexpr std::size_t kSubChunkBytes =
+        static_cast<std::size_t>(Chunk::SUB_CHUNK_SIZE) * Chunk::SIZE_X * Chunk::SIZE_Z;
     for (int scy = 0; scy < Chunk::NUM_SUB_CHUNKS; ++scy) {
-        const int yBegin = scy * Chunk::SUB_CHUNK_SIZE;
-        const int yEnd = yBegin + Chunk::SUB_CHUNK_SIZE;
-        bool subChunkChanged = false;
-
-        for (int y = yBegin; y < yEnd && !subChunkChanged; ++y) {
-            for (int z = 0; z < Chunk::SIZE_Z && !subChunkChanged; ++z) {
-                for (int x = 0; x < Chunk::SIZE_X; ++x) {
-                    const std::size_t idx = packedIndex(x, y, z);
-                    if (before[idx] != after[idx]) {
-                        subChunkChanged = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (subChunkChanged) {
+        const std::size_t offset = static_cast<std::size_t>(scy) * kSubChunkBytes;
+        if (std::memcmp(before.data() + offset, after.data() + offset, kSubChunkBytes) != 0) {
             dirtyMask |= (1u << scy);
         }
     }
@@ -742,26 +810,6 @@ bool hasChangedBoundary(const std::array<bool, 4>& changedDirections) {
     return std::any_of(changedDirections.begin(), changedDirections.end(), [](const bool changed) { return changed; });
 }
 
-// Per-worker buffers reused across solve() calls to avoid ~3.5 MB of
-// heap allocations per job.
-struct SolverBuffers {
-    WorkQueue<RemovalNode> skyRemove;
-    WorkQueue<RemovalNode> blockRemove;
-    WorkQueue<LightNode> skyAdd;
-    WorkQueue<LightNode> blockAdd;
-};
-
-thread_local SolverBuffers t_buf;
-
-void ensureBuffersReserved() {
-    if (t_buf.skyRemove.capacity() == 0) {
-        t_buf.skyRemove.reserve(Chunk::BLOCK_COUNT);
-        t_buf.blockRemove.reserve(Chunk::BLOCK_COUNT);
-        t_buf.skyAdd.reserve(Chunk::BLOCK_COUNT);
-        t_buf.blockAdd.reserve(Chunk::BLOCK_COUNT);
-    }
-}
-
 LightResult solveByRebuild(SolverContext& context, const std::vector<uint8_t>& originalPacked,
                            const std::chrono::steady_clock::time_point startTime) {
     LightResult result;
@@ -783,18 +831,60 @@ LightResult solveByRebuild(SolverContext& context, const std::vector<uint8_t>& o
     ensureBuffersReserved();
     skyAddQueue.reclaim();
     blockAddQueue.reclaim();
-    for (int y = 0; y < Chunk::SIZE_Y; ++y) {
+
+    const uint8_t* const packed = result.selfDelta.packedLight.data();
+    const uint8_t* const opacities = context.opacitySnapshot;
+    const bool hasOpacities = context.hasBlockSnapshot;
+    constexpr std::size_t kLayerSize = Chunk::SIZE_X * Chunk::SIZE_Z;
+
+    // Cells strictly above highestNonZeroOpacityY + 1 are unobstructed sky=15 surrounded
+    // exclusively by sky=15 neighbors, so they can never raise any neighbor's sky light.
+    const int skySeedMaxY = hasOpacities ? std::min(Chunk::SIZE_Y - 1, context.highestNonZeroOpacityY + 1)
+                                         : (Chunk::SIZE_Y - 1);
+    for (int y = 0; y <= skySeedMaxY; ++y) {
+        const std::size_t layerBase = static_cast<std::size_t>(y) * kLayerSize;
         for (int z = 0; z < Chunk::SIZE_Z; ++z) {
             for (int x = 0; x < Chunk::SIZE_X; ++x) {
-                if (getSky(result.selfDelta.packedLight, x, y, z) > 0) {
-                    skyAddQueue.push({x, y, z});
+                const uint32_t idx = static_cast<uint32_t>(layerBase + static_cast<std::size_t>(z) * Chunk::SIZE_X +
+                                                           static_cast<std::size_t>(x));
+                const uint8_t val = packed[idx];
+                const uint8_t sky = static_cast<uint8_t>((val >> 4u) & 0x0Fu);
+                if (sky > 0u) {
+                    // Skip sky seeds whose in-chunk neighbors are already saturated at >= sky.
+                    bool canPropagate = false;
+                    if (x > 0 && static_cast<uint8_t>(packed[idx - 1u] >> 4u) + 1u < sky) {
+                        canPropagate = true;
+                    } else if (x + 1 < Chunk::SIZE_X && static_cast<uint8_t>(packed[idx + 1u] >> 4u) + 1u < sky) {
+                        canPropagate = true;
+                    } else if (z > 0 && static_cast<uint8_t>(packed[idx - Chunk::SIZE_X] >> 4u) + 1u < sky) {
+                        canPropagate = true;
+                    } else if (z + 1 < Chunk::SIZE_Z &&
+                               static_cast<uint8_t>(packed[idx + Chunk::SIZE_X] >> 4u) + 1u < sky) {
+                        canPropagate = true;
+                    } else if (y > 0 && static_cast<uint8_t>(packed[idx - kLayerSize] >> 4u) < sky) {
+                        canPropagate = true;
+                    } else if (y + 1 < Chunk::SIZE_Y &&
+                               static_cast<uint8_t>(packed[idx + kLayerSize] >> 4u) + 1u < sky) {
+                        canPropagate = true;
+                    }
+                    if (canPropagate) {
+                        skyAddQueue.push(LightNode{idx});
+                    }
                 }
-                if (getBlock(result.selfDelta.packedLight, x, y, z) > 0) {
-                    blockAddQueue.push({x, y, z});
+                if ((val & 0x0Fu) > 1u) {
+                    blockAddQueue.push(LightNode{idx});
                 }
             }
         }
     }
+
+    // Check remaining upper layers only for any block light seeds (rare, e.g. high torches or boundary seeds).
+    for (std::size_t idx = static_cast<std::size_t>(skySeedMaxY + 1) * kLayerSize; idx < Chunk::BLOCK_COUNT; ++idx) {
+        if ((packed[idx] & 0x0Fu) > 1u) {
+            blockAddQueue.push(LightNode{static_cast<uint32_t>(idx)});
+        }
+    }
+    (void)opacities;
 
     runAddPass(context, result.selfDelta.packedLight, LightKind::Sky, skyAddQueue, result.nodesVisited);
     runAddPass(context, result.selfDelta.packedLight, LightKind::Block, blockAddQueue, result.nodesVisited);

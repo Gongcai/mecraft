@@ -117,19 +117,12 @@ std::mutex g_modelGeometryCacheMutex;
 std::unordered_map<ModelGeometryCacheKey, std::shared_ptr<const CachedModelGeometry>, ModelGeometryCacheKeyHash>
     g_modelGeometryCache;
 
+/// Losslessly packed 32-byte key identifying merge-compatible faces without hashing.
 struct FaceMergeKey {
-    BlockStateId stateId = NULL_BLOCK_STATE;
-    int tileIndex = 0;
-    bool flipDiagonal = false;
-    uint8_t tintKind = BlockTintKinds::NONE;
-    uint8_t tintU = 0;
-    uint8_t tintV = 0;
-    uint8_t derivativeMaterialId = DerivativeMaterialIds::DEFAULT;
-    uint8_t uvQuarterTurns = 0;
-    std::array<uint8_t, 4> ao{};
-    std::array<uint16_t, 4> sun{};
-    std::array<uint16_t, 4> block{};
-    uint64_t hash = 0;
+    uint64_t w0 = 0;
+    uint64_t w1 = 0;
+    uint64_t w2 = 0;
+    uint64_t w3 = 0;
 };
 
 struct FaceCell {
@@ -473,44 +466,61 @@ std::array<VertexLightData, 4> computeFaceVertexData(const SubChunkMeshingSnapsh
     const uint8_t baseSun = static_cast<uint8_t>((basePacked >> 4) & 0x0F);
     const uint8_t baseBlock = static_cast<uint8_t>(basePacked & 0x0F);
 
+    // Pre-sample the 4 shared edge neighbors once instead of twice across the 4 corners.
+    bool edge0Solid[2];
+    uint8_t edge0Packed[2];
+    bool edge1Solid[2];
+    uint8_t edge1Packed[2];
+    for (int s = 0; s < 2; ++s) {
+        const int delta = (s == 0) ? -1 : 1;
+        int e0[3] = {bx, by, bz};
+        e0[a0] += delta;
+        edge0Solid[s] = isSolidForAO(snapshot, e0[0], e0[1], e0[2]);
+        edge0Packed[s] = getSafePackedLightForAO(snapshot, e0[0], e0[1], e0[2], edge0Solid[s], basePacked);
+
+        int e1[3] = {bx, by, bz};
+        e1[a1] += delta;
+        edge1Solid[s] = isSolidForAO(snapshot, e1[0], e1[1], e1[2]);
+        edge1Packed[s] = getSafePackedLightForAO(snapshot, e1[0], e1[1], e1[2], edge1Solid[s], basePacked);
+    }
+
     for (int i = 0; i < 4; ++i) {
         const glm::vec3 corner = kFaceCorners[face][i];
-        const int d0 = (corner[static_cast<size_t>(a0)] > 0.5f) ? 1 : -1;
-        const int d1 = (corner[static_cast<size_t>(a1)] > 0.5f) ? 1 : -1;
+        const int idx0 = (corner[static_cast<size_t>(a0)] > 0.5f) ? 1 : 0;
+        const int idx1 = (corner[static_cast<size_t>(a1)] > 0.5f) ? 1 : 0;
 
-        int s1[3] = {bx, by, bz};
-        int s2[3] = {bx, by, bz};
-        int cn[3] = {bx, by, bz};
-        s1[a0] += d0;
-        s2[a1] += d1;
-        cn[a0] += d0;
-        cn[a1] += d1;
-
-        const bool side1 = isSolidForAO(snapshot, s1[0], s1[1], s1[2]);
-        const bool side2 = isSolidForAO(snapshot, s2[0], s2[1], s2[2]);
-        const bool cornerSolid = isSolidForAO(snapshot, cn[0], cn[1], cn[2]);
-
-        data[i].ao = computeVertexAO(side1, side2, cornerSolid);
-
-        const uint8_t s1Packed = getSafePackedLightForAO(snapshot, s1[0], s1[1], s1[2], side1, basePacked);
-        const uint8_t s2Packed = getSafePackedLightForAO(snapshot, s2[0], s2[1], s2[2], side2, basePacked);
-        const uint8_t cnPacked = getSafePackedLightForAO(snapshot, cn[0], cn[1], cn[2], cornerSolid, basePacked);
+        const bool side1 = edge0Solid[idx0];
+        const bool side2 = edge1Solid[idx1];
+        const uint8_t s1Packed = edge0Packed[idx0];
+        const uint8_t s2Packed = edge1Packed[idx1];
 
         const uint8_t s1Sun = static_cast<uint8_t>((s1Packed >> 4) & 0x0F);
         const uint8_t s2Sun = static_cast<uint8_t>((s2Packed >> 4) & 0x0F);
-        const uint8_t cnSun = static_cast<uint8_t>((cnPacked >> 4) & 0x0F);
         const uint8_t s1Block = static_cast<uint8_t>(s1Packed & 0x0F);
         const uint8_t s2Block = static_cast<uint8_t>(s2Packed & 0x0F);
-        const uint8_t cnBlock = static_cast<uint8_t>(cnPacked & 0x0F);
 
         if (side1 && side2) {
+            data[i].ao = 0;
             data[i].sunLight = static_cast<uint8_t>((baseSun + s1Sun + s2Sun) / 3);
             data[i].blockLight = static_cast<uint8_t>((baseBlock + s1Block + s2Block) / 3);
-        } else {
-            data[i].sunLight = static_cast<uint8_t>((baseSun + s1Sun + s2Sun + cnSun) / 4);
-            data[i].blockLight = static_cast<uint8_t>((baseBlock + s1Block + s2Block + cnBlock) / 4);
+            data[i].sunNormalized = computeVertexNormalized(baseSun, s1Sun, s2Sun, 0, true, true);
+            data[i].blockNormalized = computeVertexNormalized(baseBlock, s1Block, s2Block, 0, true, true);
+            data[i].sunKey = computeVertexLightKey(baseSun, s1Sun, s2Sun, 0, true, true);
+            data[i].blockKey = computeVertexLightKey(baseBlock, s1Block, s2Block, 0, true, true);
+            continue;
         }
 
+        int cn[3] = {bx, by, bz};
+        cn[a0] += (idx0 == 1) ? 1 : -1;
+        cn[a1] += (idx1 == 1) ? 1 : -1;
+        const bool cornerSolid = isSolidForAO(snapshot, cn[0], cn[1], cn[2]);
+        const uint8_t cnPacked = getSafePackedLightForAO(snapshot, cn[0], cn[1], cn[2], cornerSolid, basePacked);
+        const uint8_t cnSun = static_cast<uint8_t>((cnPacked >> 4) & 0x0F);
+        const uint8_t cnBlock = static_cast<uint8_t>(cnPacked & 0x0F);
+
+        data[i].ao = computeVertexAO(side1, side2, cornerSolid);
+        data[i].sunLight = static_cast<uint8_t>((baseSun + s1Sun + s2Sun + cnSun) / 4);
+        data[i].blockLight = static_cast<uint8_t>((baseBlock + s1Block + s2Block + cnBlock) / 4);
         data[i].sunNormalized = computeVertexNormalized(baseSun, s1Sun, s2Sun, cnSun, side1, side2);
         data[i].blockNormalized = computeVertexNormalized(baseBlock, s1Block, s2Block, cnBlock, side1, side2);
         data[i].sunKey = computeVertexLightKey(baseSun, s1Sun, s2Sun, cnSun, side1, side2);
@@ -619,64 +629,36 @@ FaceRenderData buildFaceRenderData(const SubChunkMeshingSnapshot& snapshot, cons
     return buildFaceRenderData(snapshot, def, getMeshBlockInfo(stateId), x, y, z, face);
 }
 
-uint64_t computeMergeKeyHash(const FaceMergeKey& key) {
-    uint64_t h = 14695981039346656037ULL;
-    auto mix = [&](uint64_t v) {
-        h ^= v;
-        h *= 1099511628211ULL;
-    };
-    mix(static_cast<uint64_t>(key.stateId.registryIndex()));
-    mix(static_cast<uint64_t>(key.tileIndex));
-    mix(static_cast<uint64_t>(key.flipDiagonal));
-    mix(static_cast<uint64_t>(key.tintKind));
-    mix(static_cast<uint64_t>(key.tintU));
-    mix(static_cast<uint64_t>(key.tintV));
-    mix(static_cast<uint64_t>(key.derivativeMaterialId));
-    mix(static_cast<uint64_t>(key.uvQuarterTurns));
-    for (size_t i = 0; i < 4; ++i) {
-        mix(static_cast<uint64_t>(key.ao[i]));
-    }
-    for (size_t i = 0; i < 4; ++i) {
-        mix(static_cast<uint64_t>(key.sun[i]));
-    }
-    for (size_t i = 0; i < 4; ++i) {
-        mix(static_cast<uint64_t>(key.block[i]));
-    }
-    return h;
-}
-
-FaceMergeKey buildFaceMergeKey(const BlockStateId stateId, const FaceRenderData& renderData) {
+MECRAFT_FORCEINLINE FaceMergeKey buildFaceMergeKey(const BlockStateId stateId, const FaceRenderData& renderData) {
     FaceMergeKey key;
-    key.stateId = stateId;
-    key.tileIndex = renderData.tileIndex;
-    key.flipDiagonal = renderData.flipDiagonal;
-    key.tintKind = renderData.tintKind;
-    key.tintU = renderData.tintU;
-    key.tintV = renderData.tintV;
-    key.derivativeMaterialId = renderData.derivativeMaterialId;
-    key.uvQuarterTurns = renderData.uvQuarterTurns;
-    for (size_t i = 0; i < renderData.vertices.size(); ++i) {
-        key.ao[i] = renderData.vertices[i].ao;
-        key.sun[i] = renderData.vertices[i].sunKey;
-        key.block[i] = renderData.vertices[i].blockKey;
-    }
-    key.hash = computeMergeKeyHash(key);
+    key.w0 = (static_cast<uint64_t>(stateId.registryIndex()) << 32u) |
+             static_cast<uint64_t>(static_cast<uint32_t>(renderData.tileIndex));
+    const uint64_t aoPacked = static_cast<uint64_t>(renderData.vertices[0].ao & 0x03u) |
+                              (static_cast<uint64_t>(renderData.vertices[1].ao & 0x03u) << 2u) |
+                              (static_cast<uint64_t>(renderData.vertices[2].ao & 0x03u) << 4u) |
+                              (static_cast<uint64_t>(renderData.vertices[3].ao & 0x03u) << 6u);
+    key.w1 = static_cast<uint64_t>(renderData.tintKind) | (static_cast<uint64_t>(renderData.tintU) << 8u) |
+             (static_cast<uint64_t>(renderData.tintV) << 16u) |
+             (static_cast<uint64_t>(renderData.derivativeMaterialId) << 24u) |
+             (static_cast<uint64_t>(renderData.uvQuarterTurns) << 32u) |
+             (static_cast<uint64_t>(renderData.flipDiagonal ? 1u : 0u) << 40u) | (aoPacked << 48u);
+    key.w2 = static_cast<uint64_t>(renderData.vertices[0].sunKey) |
+             (static_cast<uint64_t>(renderData.vertices[1].sunKey) << 16u) |
+             (static_cast<uint64_t>(renderData.vertices[2].sunKey) << 32u) |
+             (static_cast<uint64_t>(renderData.vertices[3].sunKey) << 48u);
+    key.w3 = static_cast<uint64_t>(renderData.vertices[0].blockKey) |
+             (static_cast<uint64_t>(renderData.vertices[1].blockKey) << 16u) |
+             (static_cast<uint64_t>(renderData.vertices[2].blockKey) << 32u) |
+             (static_cast<uint64_t>(renderData.vertices[3].blockKey) << 48u);
     return key;
 }
 
-MECRAFT_FORCEINLINE bool sameMergeKeyPayload(const FaceMergeKey& lhs, const FaceMergeKey& rhs) {
-    return lhs.stateId == rhs.stateId && lhs.tileIndex == rhs.tileIndex && lhs.flipDiagonal == rhs.flipDiagonal &&
-           lhs.tintKind == rhs.tintKind && lhs.tintU == rhs.tintU && lhs.tintV == rhs.tintV &&
-           lhs.derivativeMaterialId == rhs.derivativeMaterialId && lhs.uvQuarterTurns == rhs.uvQuarterTurns &&
-           lhs.ao == rhs.ao && lhs.sun == rhs.sun && lhs.block == rhs.block;
-}
-
 MECRAFT_FORCEINLINE bool sameMergeKey(const FaceMergeKey& lhs, const FaceMergeKey& rhs) {
-    return lhs.hash == rhs.hash && sameMergeKeyPayload(lhs, rhs);
+    return lhs.w0 == rhs.w0 && lhs.w1 == rhs.w1 && lhs.w2 == rhs.w2 && lhs.w3 == rhs.w3;
 }
 
 MECRAFT_FORCEINLINE bool samePlaneFaceCell(const FaceCell& lhs, const FaceCell& rhs) {
-    return rhs.valid && lhs.key.hash == rhs.key.hash && sameMergeKeyPayload(lhs.key, rhs.key);
+    return rhs.valid && sameMergeKey(lhs.key, rhs.key);
 }
 
 std::vector<MeshBlockInfo> g_meshBlockInfoCache;
@@ -1051,21 +1033,35 @@ void expandBounds(ChunkMeshData& meshData, const glm::vec3& blockMin, const glm:
 
 void appendFaceVertices(std::vector<BlockVertex>& vertices, const std::array<glm::vec3, 4>& corners,
                         const std::array<glm::vec2, 4>& faceUV, const int face, const FaceRenderData& renderData) {
-    const std::array<int, 6> indices =
-        renderData.flipDiagonal ? std::array<int, 6>{{1, 2, 3, 1, 3, 0}} : std::array<int, 6>{{0, 1, 2, 0, 2, 3}};
+    const float faceFloat = static_cast<float>(face);
+    BlockVertex quad[4];
+    for (size_t i = 0; i < 4; ++i) {
+        quad[i] = makeBlockVertex(corners[i].x, corners[i].y, corners[i].z, faceUV[i].x, faceUV[i].y, faceFloat,
+                                  renderData.vertices[i].sunNormalized, renderData.vertices[i].blockNormalized,
+                                  static_cast<float>(renderData.vertices[i].ao), renderData.layer,
+                                  renderData.animationFrameCount, renderData.animationFps, renderData.animated,
+                                  renderData.tintKind, renderData.tintU, renderData.tintV,
+                                  renderData.derivativeMaterialId);
+        setBlockVertexAnalyticLightOwnsEmission(quad[i], renderData.analyticLightOwnsEmission);
+    }
 
-    for (const int index : indices) {
-        BlockVertex vertex = makeBlockVertex(
-            corners[static_cast<size_t>(index)].x, corners[static_cast<size_t>(index)].y,
-            corners[static_cast<size_t>(index)].z, faceUV[static_cast<size_t>(index)].x,
-            faceUV[static_cast<size_t>(index)].y, static_cast<float>(face),
-            renderData.vertices[static_cast<size_t>(index)].sunNormalized,
-            renderData.vertices[static_cast<size_t>(index)].blockNormalized,
-            static_cast<float>(renderData.vertices[static_cast<size_t>(index)].ao), renderData.layer,
-            renderData.animationFrameCount, renderData.animationFps, renderData.animated, renderData.tintKind,
-            renderData.tintU, renderData.tintV, renderData.derivativeMaterialId);
-        setBlockVertexAnalyticLightOwnsEmission(vertex, renderData.analyticLightOwnsEmission);
-        vertices.push_back(vertex);
+    const size_t base = vertices.size();
+    vertices.resize(base + 6u);
+    BlockVertex* const dst = vertices.data() + base;
+    if (renderData.flipDiagonal) {
+        dst[0] = quad[1];
+        dst[1] = quad[2];
+        dst[2] = quad[3];
+        dst[3] = quad[1];
+        dst[4] = quad[3];
+        dst[5] = quad[0];
+    } else {
+        dst[0] = quad[0];
+        dst[1] = quad[1];
+        dst[2] = quad[2];
+        dst[3] = quad[0];
+        dst[4] = quad[2];
+        dst[5] = quad[3];
     }
 }
 
@@ -1999,12 +1995,17 @@ void buildCubeGreedyFaces(const SubChunkMeshingSnapshot& snapshot, ChunkMeshData
     auto buildPlane = [&](const int face, const int width, const int height, const int slices, auto&& mapper) {
         const size_t planeSize = static_cast<size_t>(width) * static_cast<size_t>(height);
 
+        bool planeDirty = true;
         for (int slice = 0; slice < slices; ++slice) {
-            for (size_t i = 0; i < planeSize; ++i) {
-                plane[i].valid = false;
-                consumed[i] = 0;
+            if (planeDirty) {
+                for (size_t i = 0; i < planeSize; ++i) {
+                    plane[i].valid = false;
+                    consumed[i] = 0;
+                }
+                planeDirty = false;
             }
 
+            uint32_t sliceFaceCount = 0;
             for (int v = 0; v < height; ++v) {
                 for (int u = 0; u < width; ++u) {
                     int x = 0;
@@ -2015,11 +2016,16 @@ void buildCubeGreedyFaces(const SubChunkMeshingSnapshot& snapshot, ChunkMeshData
                         plane[static_cast<size_t>(u) + static_cast<size_t>(v) * static_cast<size_t>(width)];
                     if (populateCell(snapshot, face, x, y, z, cell)) {
                         ++faceCountBeforeGreedy;
+                        ++sliceFaceCount;
                     }
                 }
             }
 
-            emitGreedyPlaneRuns(meshData, targetVertices, face, width, height, plane, consumed, faceCountAfterGreedy);
+            if (sliceFaceCount > 0) {
+                emitGreedyPlaneRuns(meshData, targetVertices, face, width, height, plane, consumed,
+                                    faceCountAfterGreedy);
+                planeDirty = true;
+            }
         }
     };
 
@@ -2064,12 +2070,17 @@ void buildOpaqueGreedyPlane(const SubChunkMeshingSnapshot& snapshot, ChunkMeshDa
     constexpr int S = SubChunk::SIZE;
     constexpr size_t planeSize = static_cast<size_t>(S) * S;
 
+    bool planeDirty = true;
     for (int slice = 0; slice < S; ++slice) {
-        for (size_t i = 0; i < planeSize; ++i) {
-            plane[i].valid = false;
-            consumed[i] = 0;
+        if (planeDirty) {
+            for (size_t i = 0; i < planeSize; ++i) {
+                plane[i].valid = false;
+                consumed[i] = 0;
+            }
+            planeDirty = false;
         }
 
+        uint32_t sliceFaceCount = 0;
         for (int v = 0; v < S; ++v) {
             for (int u = 0; u < S; ++u) {
                 int x = 0;
@@ -2111,14 +2122,18 @@ void buildOpaqueGreedyPlane(const SubChunkMeshingSnapshot& snapshot, ChunkMeshDa
                 cell.renderData = buildFaceRenderData(snapshot, *info.def, info, x, y, z, Face);
                 cell.key = buildFaceMergeKey(stateId, cell.renderData);
                 ++meshData.opaqueFaceCountBeforeGreedy;
+                ++sliceFaceCount;
                 if (meshData.rayTracingGeometryBuilt) {
                     emitRayTracingUnitFace(meshData.rayTracingOpaqueVertices, snapshot, cell, Face);
                 }
             }
         }
 
-        emitGreedyPlaneRuns(meshData, meshData.opaqueVertices, Face, S, S, plane, consumed,
-                            meshData.opaqueFaceCountAfterGreedy);
+        if (sliceFaceCount > 0) {
+            emitGreedyPlaneRuns(meshData, meshData.opaqueVertices, Face, S, S, plane, consumed,
+                                meshData.opaqueFaceCountAfterGreedy);
+            planeDirty = true;
+        }
     }
 }
 
@@ -2261,11 +2276,10 @@ void buildStillWaterTopGreedyFaces(const SubChunkMeshingSnapshot& snapshot, Chun
                     continue;
                 }
 
-                const uint64_t startHash = plane[startIndex].key.hash;
                 int runWidth = 1;
                 while (x + runWidth < S) {
                     const size_t nextIndex = static_cast<size_t>(x + runWidth) + static_cast<size_t>(z) * S;
-                    if (consumed[nextIndex] || !plane[nextIndex].valid || plane[nextIndex].key.hash != startHash ||
+                    if (consumed[nextIndex] || !plane[nextIndex].valid ||
                         plane[nextIndex].heightKey != plane[startIndex].heightKey ||
                         !sameMergeKey(plane[startIndex].key, plane[nextIndex].key)) {
                         break;
@@ -2280,7 +2294,6 @@ void buildStillWaterTopGreedyFaces(const SubChunkMeshingSnapshot& snapshot, Chun
                         const size_t candidateIndex =
                             static_cast<size_t>(x + dx) + static_cast<size_t>(z + runHeight) * S;
                         if (consumed[candidateIndex] || !plane[candidateIndex].valid ||
-                            plane[candidateIndex].key.hash != startHash ||
                             plane[candidateIndex].heightKey != plane[startIndex].heightKey ||
                             !sameMergeKey(plane[startIndex].key, plane[candidateIndex].key)) {
                             canGrow = false;

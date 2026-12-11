@@ -26,6 +26,9 @@
 
 IdRegistry BlockRegistry::s_idRegistry{};
 std::vector<BlockDef> BlockRegistry::s_blocks{};
+std::vector<uint8_t> BlockRegistry::s_opacities{0u};
+std::vector<uint8_t> BlockRegistry::s_lightLevels{0u};
+std::vector<uint8_t> BlockRegistry::s_isLightSources{0u};
 std::vector<NamespacedId> BlockRegistry::s_blockDropIds{};
 std::unordered_map<NamespacedId, BlockID> BlockRegistry::s_idLookup{};
 bool BlockRegistry::s_initialized = false;
@@ -1306,6 +1309,15 @@ void BlockRegistry::init(const BlockTextureLibrary* blockTextures) {
         BlockStateRegistry::registerBlockModelVariants(blockId, variantsJson);
     }
 
+    s_opacities.resize(s_blocks.size(), 0u);
+    s_lightLevels.resize(s_blocks.size(), 0u);
+    s_isLightSources.resize(s_blocks.size(), 0u);
+    for (size_t i = 0; i < s_blocks.size(); ++i) {
+        s_opacities[i] = s_blocks[i].opacity;
+        s_lightLevels[i] = s_blocks[i].lightLevel;
+        s_isLightSources[i] = s_blocks[i].isLightSource ? 1u : 0u;
+    }
+
     s_initialized = true;
     if (!FluidRegistry::init()) {
         MECRAFT_LOG_FPRINTF(stderr, "[BlockRegistry] Failed to initialize fluid registry\n");
@@ -1326,18 +1338,6 @@ const BlockDef& BlockRegistry::get(BlockID id) {
 const BlockDef& BlockRegistry::getFast(const BlockID id) {
     const BlockID resolvedId = resolveDefinitionBlockId(id);
     return resolvedId < s_blocks.size() ? s_blocks[resolvedId] : s_blocks[0];
-}
-
-uint8_t BlockRegistry::getOpacityFast(const BlockID id) {
-    return getFast(id).opacity;
-}
-
-uint8_t BlockRegistry::getLightLevelFast(const BlockID id) {
-    return getFast(id).lightLevel;
-}
-
-bool BlockRegistry::isLightSourceFast(const BlockID id) {
-    return getFast(id).isLightSource;
 }
 
 BlockID BlockRegistry::findByName(const std::string& name) {
@@ -1427,9 +1427,15 @@ BlockID BlockRegistry::registerBlock(const NamespacedId& id, BlockDef def) {
 
     if (runtimeId >= s_blocks.size()) {
         s_blocks.resize(runtimeId + 1);
+        s_opacities.resize(runtimeId + 1, 0u);
+        s_lightLevels.resize(runtimeId + 1, 0u);
+        s_isLightSources.resize(runtimeId + 1, 0u);
         s_blockDropIds.resize(runtimeId + 1, NamespacedId("minecraft", "air"));
     }
     s_blocks[runtimeId] = def;
+    s_opacities[runtimeId] = def.opacity;
+    s_lightLevels[runtimeId] = def.lightLevel;
+    s_isLightSources[runtimeId] = def.isLightSource ? 1u : 0u;
     s_idLookup[id] = runtimeId;
     return runtimeId;
 }

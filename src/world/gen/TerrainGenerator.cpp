@@ -91,6 +91,18 @@ constexpr uint32_t kRockSaltVariant = 0x3b9aca07U;
 constexpr uint32_t kRockSaltTuff = 0xf00dcafeU;
 constexpr uint32_t kRockSaltCalcite = 0x10293847U;
 
+constexpr uint32_t kRockCutoffTuff = static_cast<uint32_t>(0.12 * 4294967295.0);
+constexpr uint32_t kRockCutoffCalcite = static_cast<uint32_t>(0.035 * 4294967295.0);
+constexpr uint32_t kRockCutoffVariant = static_cast<uint32_t>(0.16 * 4294967295.0);
+
+/// Computes exact integer floor for finite coordinates in int32 range without libm calls.
+/// @param v Finite double-precision coordinate.
+/// @return Largest integer <= v.
+MECRAFT_FORCEINLINE int fastFloorInt(const double v) {
+    const int i = static_cast<int>(v);
+    return v < static_cast<double>(i) ? (i - 1) : i;
+}
+
 constexpr uint32_t kOreCutoffDiamond = static_cast<uint32_t>(0.0045 * 4294967295.0);
 constexpr uint32_t kOreCutoffGold = static_cast<uint32_t>(0.0080 * 4294967295.0);
 constexpr uint32_t kOreCutoffIron = static_cast<uint32_t>(0.0160 * 4294967295.0);
@@ -387,8 +399,8 @@ double valueNoise2D(double x, double z, double cellSize, uint32_t seed) {
     const double scaledX = x / cellSize;
     const double scaledZ = z / cellSize;
 
-    const int x0 = static_cast<int>(std::floor(scaledX));
-    const int z0 = static_cast<int>(std::floor(scaledZ));
+    const int x0 = fastFloorInt(scaledX);
+    const int z0 = fastFloorInt(scaledZ);
     const int x1 = x0 + 1;
     const int z1 = z0 + 1;
 
@@ -410,9 +422,9 @@ double valueNoise3D(double x, double y, double z, double cellSize, uint32_t seed
     const double sy = y / cellSize;
     const double sz = z / cellSize;
 
-    const int x0 = static_cast<int>(std::floor(sx));
-    const int y0 = static_cast<int>(std::floor(sy));
-    const int z0 = static_cast<int>(std::floor(sz));
+    const int x0 = fastFloorInt(sx);
+    const int y0 = fastFloorInt(sy);
+    const int z0 = fastFloorInt(sz);
 
     const int x1 = x0 + 1;
     const int y1 = y0 + 1;
@@ -573,31 +585,45 @@ __m128d valueNoise2D2(double x0, double x1, double z, double cellSize, uint32_t 
 
     double sx[2];
     _mm_storeu_pd(sx, scaledX);
-    int xBase[2];
-    double fracX[2];
-    for (int i = 0; i < 2; ++i) {
-        const double fx = std::floor(sx[i]);
-        xBase[i] = static_cast<int>(fx);
-        fracX[i] = sx[i] - fx;
-    }
+    const int xb0 = fastFloorInt(sx[0]);
+    const int xb1 = fastFloorInt(sx[1]);
+    const double fracX0 = sx[0] - static_cast<double>(xb0);
+    const double fracX1 = sx[1] - static_cast<double>(xb1);
 
     const double scaledZ = z / cellSize;
-    const double fz = std::floor(scaledZ);
-    const int z0 = static_cast<int>(fz);
+    const int z0 = fastFloorInt(scaledZ);
     const int z1 = z0 + 1;
 
-    const __m128d tx = smoothStep2(_mm_set_pd(fracX[1], fracX[0]));
-    const __m128d tz = _mm_set1_pd(smoothStep(scaledZ - fz));
+    const __m128d tx = smoothStep2(_mm_set_pd(fracX1, fracX0));
+    const __m128d tz = _mm_set1_pd(smoothStep(scaledZ - static_cast<double>(z0)));
 
-    const double n00a = lattice2D(xBase[0], z0, seed);
-    const double n10a = lattice2D(xBase[0] + 1, z0, seed);
-    const double n01a = lattice2D(xBase[0], z1, seed);
-    const double n11a = lattice2D(xBase[0] + 1, z1, seed);
+    const double n00a = lattice2D(xb0, z0, seed);
+    const double n10a = lattice2D(xb0 + 1, z0, seed);
+    const double n01a = lattice2D(xb0, z1, seed);
+    const double n11a = lattice2D(xb0 + 1, z1, seed);
 
-    const double n00b = lattice2D(xBase[1], z0, seed);
-    const double n10b = lattice2D(xBase[1] + 1, z0, seed);
-    const double n01b = lattice2D(xBase[1], z1, seed);
-    const double n11b = lattice2D(xBase[1] + 1, z1, seed);
+    double n00b;
+    double n10b;
+    double n01b;
+    double n11b;
+    if (xb1 == xb0) {
+        // Adjacent columns usually fall inside the same noise cell; reuse all 4 corners.
+        n00b = n00a;
+        n10b = n10a;
+        n01b = n01a;
+        n11b = n11a;
+    } else if (xb1 == xb0 + 1) {
+        // Cell boundary crossed between x0 and x1; reuse the 2 shared right-edge corners.
+        n00b = n10a;
+        n01b = n11a;
+        n10b = lattice2D(xb1 + 1, z0, seed);
+        n11b = lattice2D(xb1 + 1, z1, seed);
+    } else {
+        n00b = lattice2D(xb1, z0, seed);
+        n10b = lattice2D(xb1 + 1, z0, seed);
+        n01b = lattice2D(xb1, z1, seed);
+        n11b = lattice2D(xb1 + 1, z1, seed);
+    }
 
     const __m128d n00 = _mm_set_pd(n00b, n00a);
     const __m128d n10 = _mm_set_pd(n10b, n10a);
@@ -990,18 +1016,18 @@ BlockID sampleRockBlock(const int worldX, const int y, const int worldZ, const u
     const uint32_t cellHash = hashRockCell(worldX, y, worldZ, seed);
 
     if (layerBlock == blocks.deepslate) {
-        if (y <= 64 && hash32(cellHash ^ kRockSaltTuff) < probabilityToCutoff(0.12)) {
+        if (y <= 64 && hash32(cellHash ^ kRockSaltTuff) < kRockCutoffTuff) {
             return blocks.tuff;
         }
         return blocks.deepslate;
     }
 
-    if (y < 80 && hash32(cellHash ^ kRockSaltCalcite) < probabilityToCutoff(0.035)) {
+    if (y < 80 && hash32(cellHash ^ kRockSaltCalcite) < kRockCutoffCalcite) {
         return (hash32(cellHash ^ 0x51ed270bU) & 1U) == 0U ? blocks.calcite : blocks.dripstoneBlock;
     }
 
     const uint32_t variantRoll = hash32(cellHash ^ kRockSaltVariant);
-    if (variantRoll < probabilityToCutoff(0.16)) {
+    if (variantRoll < kRockCutoffVariant) {
         switch (hash32(cellHash ^ 0x94d049bbU) % 3U) {
         case 0U: return blocks.granite;
         case 1U: return blocks.diorite;
@@ -1016,17 +1042,17 @@ BlockID sampleTerrainSolidBlock(const int worldX, const int y, const int worldZ,
     if (y == 0) {
         return blocks.bedrock;
     }
-
-    BlockID id = sampleRockBlock(worldX, y, worldZ, seed, blocks);
     if (y == column.surfaceY) {
-        id = column.surface.topBlock;
-    } else if (y >= column.surfaceY - column.surface.coverDepth) {
-        id = column.surface.fillBlock;
-    } else if (column.surface.foundationDepth > 0 &&
-               y >= column.surfaceY - column.surface.coverDepth - column.surface.foundationDepth) {
-        id = column.surface.foundationBlock;
+        return column.surface.topBlock;
     }
-    return id;
+    if (y >= column.surfaceY - column.surface.coverDepth) {
+        return column.surface.fillBlock;
+    }
+    if (column.surface.foundationDepth > 0 &&
+        y >= column.surfaceY - column.surface.coverDepth - column.surface.foundationDepth) {
+        return column.surface.foundationBlock;
+    }
+    return sampleRockBlock(worldX, y, worldZ, seed, blocks);
 }
 
 bool isCaveCarvableBlock(const BlockID id, const WorldGenBlocks& blocks) {
