@@ -90,7 +90,6 @@ void VolumetricPass::shutdown() {
     m_graphFramePrepared = false;
     m_graphWritesHistory = false;
     m_pendingRenderedFog = false;
-    m_pendingCameraPos = glm::vec3(0.0f);
     m_pendingWeatherSignal = 0.0f;
 }
 
@@ -113,12 +112,15 @@ bool VolumetricPass::shouldRenderFog(const FrameContext& ctx, const RenderSettin
         return true;
     }
 
-    const glm::vec3 cameraDelta = ctx.camera.position - m_lastCameraPos;
-    const bool movedFar = glm::dot(cameraDelta, cameraDelta) > 4.0f;
+    // HistoryReuse copies pixels without reprojection. Only an unchanged, unjittered
+    // camera transform can reuse the last image at the same screen coordinates.
+    if (ctx.camera.viewProj != m_lastViewProj) {
+        return true;
+    }
     const float weatherSignal =
         ctx.weather.wetness + ctx.weather.storm + ctx.weather.fogWetness + ctx.weather.lightningFlash * 4.0f;
     const bool weatherChanged = std::abs(weatherSignal - m_lastWeatherSignal) > 0.02f;
-    if (movedFar || weatherChanged) {
+    if (weatherChanged) {
         return true;
     }
 
@@ -208,7 +210,7 @@ RgPassHandle VolumetricPass::addGraphPreparationPasses(RenderGraph& graph, const
     m_graphFramePrepared = true;
     m_graphWritesHistory = !renderCurrentFog || useTemporalVolumetric;
     m_pendingRenderedFog = renderCurrentFog;
-    m_pendingCameraPos = ctx.camera.position;
+    m_pendingViewProj = ctx.camera.viewProj;
     m_pendingWeatherSignal =
         ctx.weather.wetness + ctx.weather.storm + ctx.weather.fogWetness + ctx.weather.lightningFlash * 4.0f;
     return tail;
@@ -245,14 +247,13 @@ RgPassHandle VolumetricPass::addGraphCompositePass(RenderGraph& graph, const Fra
 
 void VolumetricPass::finishGraphExecution(const bool succeeded) {
     if (m_graphFramePrepared && succeeded && m_pendingRenderedFog) {
-        m_lastCameraPos = m_pendingCameraPos;
+        m_lastViewProj = m_pendingViewProj;
         m_lastWeatherSignal = m_pendingWeatherSignal;
         m_hasRenderedFog = true;
     }
     m_graphFramePrepared = false;
     m_graphWritesHistory = false;
     m_pendingRenderedFog = false;
-    m_pendingCameraPos = glm::vec3(0.0f);
     m_pendingWeatherSignal = 0.0f;
 }
 
@@ -279,13 +280,12 @@ bool VolumetricPass::recordFogPass(RhiCommandList& commandList, const FrameConte
                                                         targets.csmShadowDepthAllArrayTextureViewHandle(),
                                                         targets.csmShadowColor0ArrayTextureViewHandle(),
                                                         targets.csmShadowColor1ArrayTextureViewHandle()};
-    if (!ensureFogRhiPipeline(rhiDevice) || !ensureFogBindGroup(rhiDevice, views)) {
+    const int view = settings.debug.viewMode;
+    const int volumetricDebugMode = view >= 46 && view <= 77 ? view - 45 : 0;
+    const int tier = std::clamp(ctx.volumetric.qualityTier, 0, 3);
+    const FogVariant variant = volumetricDebugMode != 0 ? FogVariant::Debug : static_cast<FogVariant>(tier);
+    if (!ensureFogRhiPipeline(rhiDevice, variant) || !ensureFogBindGroup(rhiDevice, views)) {
         return false;
-    }
-
-    int volumetricDebugMode = 0;
-    if (settings.debug.viewMode >= 46 && settings.debug.viewMode <= 77) {
-        volumetricDebugMode = settings.debug.viewMode - 45;
     }
 
     VolumetricFogParams params{};
@@ -335,8 +335,8 @@ bool VolumetricPass::recordFogPass(RhiCommandList& commandList, const FrameConte
     params.flags1 =
         glm::ivec4(ctx.moonShadowActive ? 1 : 0, 0, volumetricDebugMode, settings.volumetric.skyRayEnabled ? 1 : 0);
     params.flags2 =
-        glm::ivec4(settings.volumetric.timeFadeEnabled ? 1 : 0, settings.volumetric.qualityTier,
-                   ctx.volumetric.fogSamples, (volumetricDebugMode > 0 || settings.volumetric.freezeR1) ? 1 : 0);
+        glm::ivec4(settings.volumetric.timeFadeEnabled ? 1 : 0, tier, std::clamp(ctx.volumetric.fogSamples, 2, 50),
+                   (volumetricDebugMode > 0 || settings.volumetric.freezeR1) ? 1 : 0);
     params.flags3 = glm::ivec4(static_cast<int>(ctx.frameIndex & 0x7fffffffULL), ctx.eyeInWater ? 1 : 0,
                                settings.volumetric.uwLightEnabled ? 1 : 0, ctx.cloud.shadowsEnabled ? 1 : 0);
 
@@ -363,7 +363,7 @@ bool VolumetricPass::recordFogPass(RhiCommandList& commandList, const FrameConte
     commandList.updateBuffer(m_fogUniformBuffer, 0u, &params, sizeof(params));
     commandList.bufferBarrier({m_fogUniformBuffer, RhiResourceState::TransferDst, RhiResourceState::UniformBuffer});
     commandList.beginRendering(renderingInfo);
-    commandList.setGraphicsPipeline(m_fogPipeline);
+    commandList.setGraphicsPipeline(m_fogPipelines[static_cast<size_t>(variant)].pipeline);
     commandList.setBindGroup(0u, m_fogBindGroup);
     commandList.draw(3u, 1u, 0u, 0u);
     commandList.endRendering();
@@ -409,20 +409,18 @@ void VolumetricPass::destroyFogNoiseTextureView() {
     m_fogNoiseViewDevice = nullptr;
 }
 
-bool VolumetricPass::ensureFogRhiPipeline(RhiDevice& rhiDevice) {
+bool VolumetricPass::ensureFogResources(RhiDevice& rhiDevice) {
     if (m_fogRhiDevice != nullptr && m_fogRhiDevice != &rhiDevice) {
         destroyFogRhiResources();
     }
-    if (m_fogPipeline.isValid()) {
+    if (m_fogPipelineLayout.isValid()) {
         return true;
     }
     m_fogRhiDevice = &rhiDevice;
 
     const std::optional<std::string> vertexSource =
         renderer::rhi::loadShaderSource("assets/shaders/fullscreen_triangle_rhi.vert");
-    const std::optional<std::string> fragmentSource =
-        renderer::rhi::loadShaderSource("assets/shaders/volumetric_fog.frag");
-    if (!vertexSource.has_value() || !fragmentSource.has_value()) {
+    if (!vertexSource.has_value()) {
         return false;
     }
 
@@ -433,13 +431,7 @@ bool VolumetricPass::ensureFogRhiPipeline(RhiDevice& rhiDevice) {
     vertexDesc.sourceSize = vertexSource->size();
     m_fogVertexShader = rhiDevice.createShader(vertexDesc);
 
-    RhiShaderDesc fragmentDesc;
-    fragmentDesc.debugName = "VolumetricFog.Fragment";
-    fragmentDesc.stage = RhiShaderStage::Fragment;
-    fragmentDesc.source = fragmentSource->c_str();
-    fragmentDesc.sourceSize = fragmentSource->size();
-    m_fogFragmentShader = rhiDevice.createShader(fragmentDesc);
-    if (!m_fogVertexShader.isValid() || !m_fogFragmentShader.isValid()) {
+    if (!m_fogVertexShader.isValid()) {
         destroyFogRhiResources();
         return false;
     }
@@ -511,10 +503,43 @@ bool VolumetricPass::ensureFogRhiPipeline(RhiDevice& rhiDevice) {
         return false;
     }
 
+    return true;
+}
+
+// Compile each requested tier once so unused noise loops and diagnostics do not consume registers.
+bool VolumetricPass::ensureFogRhiPipeline(RhiDevice& rhiDevice, const FogVariant variant) {
+    if (!ensureFogResources(rhiDevice)) {
+        return false;
+    }
+    const auto index = static_cast<size_t>(variant);
+    FogPipeline& entry = m_fogPipelines[index];
+    if (entry.pipeline.isValid()) {
+        return true;
+    }
+
+    constexpr std::array<const char*, static_cast<size_t>(FogVariant::Count)> definitions{
+        "MECRAFT_VOLUMETRIC_LOW", "MECRAFT_VOLUMETRIC_MEDIUM", "MECRAFT_VOLUMETRIC_HIGH",
+        "MECRAFT_VOLUMETRIC_ULTRA", "MECRAFT_VOLUMETRIC_DEBUG"};
+    renderer::rhi::RhiShaderSourceOptions options;
+    options.preprocessorDefinitions.emplace_back(definitions[index]);
+    const auto source = renderer::rhi::loadShaderSource("assets/shaders/volumetric_fog.frag", options);
+    if (!source.has_value()) {
+        return false;
+    }
+    RhiShaderDesc fragmentDesc;
+    fragmentDesc.debugName = definitions[index];
+    fragmentDesc.stage = RhiShaderStage::Fragment;
+    fragmentDesc.source = source->c_str();
+    fragmentDesc.sourceSize = source->size();
+    entry.fragment = rhiDevice.createShader(fragmentDesc);
+    if (!entry.fragment.isValid()) {
+        return false;
+    }
+
     RhiGraphicsPipelineDesc pipelineDesc;
-    pipelineDesc.debugName = "VolumetricFog.Pipeline";
+    pipelineDesc.debugName = definitions[index];
     pipelineDesc.vertexShader = m_fogVertexShader;
-    pipelineDesc.fragmentShader = m_fogFragmentShader;
+    pipelineDesc.fragmentShader = entry.fragment;
     pipelineDesc.layout = m_fogPipelineLayout;
     pipelineDesc.topology = RhiPrimitiveTopology::TriangleList;
     pipelineDesc.raster.cullMode = RhiCullMode::None;
@@ -522,9 +547,10 @@ bool VolumetricPass::ensureFogRhiPipeline(RhiDevice& rhiDevice) {
     pipelineDesc.depthStencil.depthWriteEnabled = false;
     pipelineDesc.colorFormats.push_back(RhiTextureFormat::Rgba16Float);
     pipelineDesc.blend.attachments.push_back({});
-    m_fogPipeline = rhiDevice.createGraphicsPipeline(pipelineDesc);
-    if (!m_fogPipeline.isValid()) {
-        destroyFogRhiResources();
+    entry.pipeline = rhiDevice.createGraphicsPipeline(pipelineDesc);
+    if (!entry.pipeline.isValid()) {
+        rhiDevice.destroyShader(entry.fragment);
+        entry.fragment = {};
         return false;
     }
 
@@ -532,7 +558,7 @@ bool VolumetricPass::ensureFogRhiPipeline(RhiDevice& rhiDevice) {
 }
 
 bool VolumetricPass::ensureFogBindGroup(RhiDevice& rhiDevice, const std::array<RhiTextureViewHandle, 10>& views) {
-    if (!ensureFogRhiPipeline(rhiDevice)) {
+    if (!ensureFogResources(rhiDevice)) {
         return false;
     }
     for (const RhiTextureViewHandle view : views) {
@@ -589,14 +615,16 @@ void VolumetricPass::destroyFogBindGroup() {
 void VolumetricPass::destroyFogRhiResources() {
     destroyFogBindGroup();
     if (m_fogRhiDevice != nullptr) {
-        if (m_fogPipeline.isValid()) {
-            m_fogRhiDevice->destroyPipeline(m_fogPipeline);
+        for (FogPipeline& entry : m_fogPipelines) {
+            if (entry.pipeline.isValid()) {
+                m_fogRhiDevice->destroyPipeline(entry.pipeline);
+            }
+            if (entry.fragment.isValid()) {
+                m_fogRhiDevice->destroyShader(entry.fragment);
+            }
         }
         if (m_fogVertexShader.isValid()) {
             m_fogRhiDevice->destroyShader(m_fogVertexShader);
-        }
-        if (m_fogFragmentShader.isValid()) {
-            m_fogRhiDevice->destroyShader(m_fogFragmentShader);
         }
         if (m_fogPipelineLayout.isValid()) {
             m_fogRhiDevice->destroyPipelineLayout(m_fogPipelineLayout);
@@ -617,9 +645,8 @@ void VolumetricPass::destroyFogRhiResources() {
         }
     }
 
-    m_fogPipeline = {};
+    m_fogPipelines = {};
     m_fogVertexShader = {};
-    m_fogFragmentShader = {};
     m_fogPipelineLayout = {};
     m_fogBindGroupLayout = {};
     m_fogUniformBuffer = {};

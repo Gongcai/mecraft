@@ -105,7 +105,14 @@ private:
     bool ensureTemporalBindGroup(RhiDevice& rhiDevice, const std::array<RhiTextureViewHandle, 5>& views);
     void destroyTemporalBindGroup();
     void destroyTemporalRhiResources();
-    bool ensureFogRhiPipeline(RhiDevice& rhiDevice);
+    // The four runtime tiers share descriptors with the diagnostic shader, which selects its tier dynamically.
+    enum class FogVariant : uint8_t { Low, Medium, High, Ultra, Debug, Count };
+    struct FogPipeline {
+        RhiShaderHandle fragment;
+        RhiPipelineHandle pipeline;
+    };
+    bool ensureFogResources(RhiDevice& rhiDevice);
+    bool ensureFogRhiPipeline(RhiDevice& rhiDevice, FogVariant variant);
     bool ensureFogBindGroup(RhiDevice& rhiDevice, const std::array<RhiTextureViewHandle, 10>& views);
     bool ensureFogNoiseTextureView(RhiDevice& rhiDevice);
     void destroyFogBindGroup();
@@ -128,8 +135,7 @@ private:
     RhiBindGroupLayoutHandle m_fogBindGroupLayout;
     RhiPipelineLayoutHandle m_fogPipelineLayout;
     RhiShaderHandle m_fogVertexShader;
-    RhiShaderHandle m_fogFragmentShader;
-    RhiPipelineHandle m_fogPipeline;
+    std::array<FogPipeline, static_cast<size_t>(FogVariant::Count)> m_fogPipelines{};
     RhiBindGroupHandle m_fogBindGroup;
     std::array<RhiTextureViewHandle, 10> m_fogBoundViews = {};
 
@@ -155,12 +161,12 @@ private:
     RhiBindGroupHandle m_temporalBindGroup;
     std::array<RhiTextureViewHandle, 5> m_temporalBoundViews = {};
     bool m_hasRenderedFog = false;
-    glm::vec3 m_lastCameraPos = glm::vec3(0.0f);
+    glm::mat4 m_lastViewProj{1.0f};
     float m_lastWeatherSignal = 0.0f;
     bool m_graphFramePrepared = false;
     bool m_graphWritesHistory = false;
     bool m_pendingRenderedFog = false;
-    glm::vec3 m_pendingCameraPos = glm::vec3(0.0f);
+    glm::mat4 m_pendingViewProj{1.0f};
     float m_pendingWeatherSignal = 0.0f;
 };
 

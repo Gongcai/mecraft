@@ -122,10 +122,27 @@ layout(std140, binding = 10) uniform VolumetricFogParams {
 #define uVolumetricLightEnabled pFlags0.z
 #define uVolumetricFogEnabled pFlags0.w
 #define uShadowLightMode pFlags1.x
+#ifdef MECRAFT_VOLUMETRIC_DEBUG
 #define uVolumetricDebugMode pFlags1.z
+#else
+// Let the compiler remove diagnostic texture reads and live accumulators from the normal march.
+#define uVolumetricDebugMode 0
+#endif
 #define uVolumetricSkyRayEnabled pFlags1.w
 #define uVolumetricTimeFadeEnabled pFlags2.x
+#if defined(MECRAFT_VOLUMETRIC_LOW)
+#define uVolumetricQualityTier 0
+#elif defined(MECRAFT_VOLUMETRIC_MEDIUM)
+#define uVolumetricQualityTier 1
+#elif defined(MECRAFT_VOLUMETRIC_HIGH)
+#define uVolumetricQualityTier 2
+#elif defined(MECRAFT_VOLUMETRIC_ULTRA)
+#define uVolumetricQualityTier 3
+#elif defined(MECRAFT_VOLUMETRIC_DEBUG)
 #define uVolumetricQualityTier pFlags2.y
+#else
+#error "Select a volumetric quality tier or the debug variant"
+#endif
 #define uVolumetricFogSamples pFlags2.z
 #define uVolumetricStaticJitter pFlags2.w
 #define uFrameIndex pFlags3.x
@@ -149,7 +166,8 @@ const float noiseTexturePixelSize = 1.0 / float(noiseTextureResolution);
 // FOG_TYPE controls density shape; VOLUMETRIC_FOG_SAMPLES controls march quality.
 int getFogSteps(float rayLength) {
     float maxSamples = float(uVolumetricFogSamples); // DerivativeMain VOLUMETRIC_FOG_SAMPLES.
-    return int(min(maxSamples, maxSamples * 0.4 + rayLength * 0.1));
+    // Even a sub-block ray must have a finite step length at the two-sample setting.
+    return max(1, int(min(maxSamples, maxSamples * 0.4 + rayLength * 0.1)));
 }
 
 // DerivativeMain-aligned volumetric fog constants
@@ -172,14 +190,14 @@ float cornetteShanksPhase(float cosTheta, float g) {
 }
 
 
-// Multi-lobe HG phase for High/Ultra (DerivativeMain FOG_TYPE > 1)
-// 4 angular scales with forward (g=0.6) + backward (g=-0.3) lobes
-float multiLobePhase(float LdotV) {
-    float p1 = (atmHenyeyGreensteinPhase(LdotV, 0.6)        + atmHenyeyGreensteinPhase(LdotV, -0.3))        * 0.5;
-    float p2 = (atmHenyeyGreensteinPhase(LdotV * 0.5, 0.6)  + atmHenyeyGreensteinPhase(LdotV * 0.5, -0.3))  * 0.25;
-    float p3 = (atmHenyeyGreensteinPhase(LdotV * 0.25, 0.6) + atmHenyeyGreensteinPhase(LdotV * 0.25, -0.3)) * 0.125;
-    float p4 = (atmHenyeyGreensteinPhase(LdotV * 0.125, 0.6)+ atmHenyeyGreensteinPhase(LdotV * 0.125, -0.3))* 0.0625;
-    return p1 + p2 + p3 + p4;
+// Compute the four angular weights once per view ray. Only optical depth changes along the ray.
+vec4 fogPhaseWeights(float cosine) {
+    vec4 angles = cosine * vec4(1.0, 0.5, 0.25, 0.125);
+    vec4 forward = 1.0 + 0.6 * 0.6 - 1.2 * angles;
+    vec4 backward = 1.0 + 0.3 * 0.3 + 0.6 * angles;
+    vec4 lobes = (1.0 - 0.6 * 0.6) / (4.0 * atmPi * forward * sqrt(forward))
+               + (1.0 - 0.3 * 0.3) / (4.0 * atmPi * backward * sqrt(backward));
+    return lobes * vec4(0.5, 0.25, 0.125, 0.0625);
 }
 
 vec3 srgbToLinear(vec3 color) {
@@ -216,7 +234,7 @@ float get3DNoiseSmooth(vec3 position) {
     vec3 p = floor(position);
     vec3 b = vfogCurve3(position - p);
     vec2 uv = p.xy + b.xy + 97.0 * p.z;
-    vec2 rg = texture(uNoiseTex, (uv + 0.5) * noiseTexturePixelSize).xy;
+    vec2 rg = textureLod(uNoiseTex, (uv + 0.5) * noiseTexturePixelSize, 0.0).xy;
     return mix(rg.x, rg.y, b.z);
 }
 
@@ -349,15 +367,22 @@ float sampleVolumetricShadowFiltered(VFogShadowData data) {
         return clamp(mix(1.0, lit, data.projectionFade * data.distanceFade), 0.0, 1.0);
     }
 
-    float lit = 0.0;
-    // 3x3 PCF kernel (fixed, no dither — stable for volumetric fog)
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            vec2 offset = vec2(float(x), float(y)) * data.texel;
-            lit += sampleCsmDepthCompare(data.proj.xy + offset, data.cascadeIndex, refZ);
-        }
-    }
-    lit *= (1.0 / 9.0);
+    // Three overlapping linear comparisons give four texel weights per axis:
+    // (1 - f, 1, 1, f). Fold each pair into one bilinear lookup in native texture
+    // coordinates. The projection fade excludes the outer two cascade texels.
+    vec2 size = vec2(textureSize(uCsmShadowMap, 0).xy);
+    vec2 uv = csmTextureUv(data.proj.xy, data.cascadeIndex);
+    vec2 f = fract(uv * size - 0.5);
+    vec2 left = 2.0 - f;
+    vec2 right = 1.0 + f;
+    vec2 low = uv + (-1.0 - f + 1.0 / left) / size;
+    vec2 high = uv + (1.0 - f + f / right) / size;
+    float layer = float(data.cascadeIndex);
+    float lit = left.y * (left.x * texture(uCsmShadowMap, vec4(low, layer, refZ))
+                        + right.x * texture(uCsmShadowMap, vec4(high.x, low.y, layer, refZ)))
+              + right.y * (left.x * texture(uCsmShadowMap, vec4(low.x, high.y, layer, refZ))
+                         + right.x * texture(uCsmShadowMap, vec4(high, layer, refZ)));
+    lit *= 1.0 / 9.0;
 
     float visibility = mix(1.0, lit, data.projectionFade * data.distanceFade);
     return clamp(visibility, 0.0, 1.0);
@@ -720,6 +745,7 @@ void main() {
         const float PHI1 = 1.61803398874;
         jitter = fract(seed + float(uFrameIndex) / PHI1);
     }
+    vec4 phaseWeights = uVolumetricQualityTier >= 2 ? fogPhaseWeights(LdotV) : vec4(0.0);
     int fogSteps = getFogSteps(marchDistance);
     float stepLength = marchDistance / float(fogSteps);
     // DerivativeMain integration form: accumulate dimensionless samples, apply radiance after.
@@ -752,13 +778,16 @@ void main() {
         // DerivativeMain: fogDensity = CalculateFogDensity(rayPosition) * mistDensity + airDensity.
         // CalculateVFogDensity includes height falloff + noise structure internally.
         // airDensity provides smooth continuous haze; fogDensity provides cloud blobs.
-        float vfogDensity = CalculateVFogDensity(samplePos);
         float nearFade = smoothstep(5.0, 32.0, t * marchDistance);
-        float density = mistDensity * vfogDensity * nearFade;
+        float localMist = (mistDensity > 0.0 && nearFade > 0.0)
+            ? mistDensity * CalculateVFogDensity(samplePos) : 0.0;
+        float density = localMist * nearFade;
         blobTransmittanceDebug *= exp(-density * stepLength);
         float sampleDensity = density + airDensity;
         maxDensitySeen = max(maxDensitySeen, sampleDensity);
         float fogDensity = sampleDensity * stepLength;
+        // Empty intervals transmit all light and contribute no scattering.
+        if (fogDensity == 0.0 && uVolumetricDebugMode == 0) continue;
         float stepTransmittance = exp(-fogDensity);
         float stepOpacity = 1.0 - stepTransmittance;
         // DerivativeMain powder effect: oneMinus(exp(-fogDensity * 3.0)) blended by LdotV01.
@@ -812,10 +841,12 @@ void main() {
         if (uVolumetricQualityTier >= 2 && density > 1e-5) {
             // High/Ultra (FOG_TYPE > 1): multi-lobe phase + optical depth + airDensity
             // DerivativeMain VolumetricFog.glsl:254-272
-            float odStepSize = 5.0;
-            float sunlightOD = 0.0;
-            vec3 checkPos = samplePos;
-            for (int j = 0; j < 4; ++j) {
+            // Reuse the first light sample before camera-distance fading, then
+            // integrate the remaining three intervals at the original positions.
+            float sunlightOD = localMist * 5.0;
+            vec3 checkPos = samplePos + shadowLightDir * 5.0;
+            float odStepSize = 7.5;
+            for (int j = 1; j < 4; ++j) {
                 float d = mistDensity * CalculateVFogDensity(checkPos);
                 if (d > 1e-5) {
                     sunlightOD += d * odStepSize;
@@ -826,11 +857,7 @@ void main() {
             // Powder effect (DerivativeMain line 266)
             float powderSun = (1.0 - exp(-sunlightOD * 2.0)) * (1.0 - LdotV01) + LdotV01;
             // 4-lobe scattering (DerivativeMain lines 267-270)
-            float scatteringSun =
-                exp(-sunlightOD * 2.4) * (atmHenyeyGreensteinPhase(LdotV, 0.6) + atmHenyeyGreensteinPhase(LdotV, -0.3)) * 0.5 +
-                exp(-sunlightOD * 1.2) * (atmHenyeyGreensteinPhase(LdotV * 0.5, 0.6) + atmHenyeyGreensteinPhase(LdotV * 0.5, -0.3)) * 0.25 +
-                exp(-sunlightOD * 0.6) * (atmHenyeyGreensteinPhase(LdotV * 0.25, 0.6) + atmHenyeyGreensteinPhase(LdotV * 0.25, -0.3)) * 0.125 +
-                exp(-sunlightOD * 0.3) * (atmHenyeyGreensteinPhase(LdotV * 0.125, 0.6) + atmHenyeyGreensteinPhase(LdotV * 0.125, -0.3)) * 0.0625;
+            float scatteringSun = dot(exp(-sunlightOD * vec4(2.4, 1.2, 0.6, 0.3)), phaseWeights);
             scatteringSun *= powderSun;
             // DerivativeMain line 271: shadow *= (scatteringSun + airDensity) * FOG_TYPE^2
             float tierScale = float(uVolumetricQualityTier) * float(uVolumetricQualityTier);

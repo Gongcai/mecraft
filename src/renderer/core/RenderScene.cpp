@@ -1451,17 +1451,7 @@ RenderScene::buildFrameContext(const IWorldView& worldView, const Camera& camera
     ctx.fog.endDistance = std::max(ctx.fog.endDistance, ctx.fog.startDistance + 0.1f);
 
     // Volumetric settings
-    ctx.volumetric.lightEnabled = m_settings.volumetric.lightEnabled;
-    ctx.volumetric.uwLightEnabled = m_settings.volumetric.uwLightEnabled;
-    ctx.volumetric.fogEnabled = m_settings.volumetric.fogEnabled;
-    ctx.volumetric.fogStrength = m_settings.volumetric.fogStrength;
-    ctx.volumetric.underwaterLightStrength = m_settings.volumetric.underwaterLightStrength;
-    ctx.volumetric.fogCenterHeight = m_settings.volumetric.fogCenterHeight;
-    ctx.volumetric.fogHeightSpread = m_settings.volumetric.fogHeightSpread;
-    ctx.volumetric.fogNoiseScale = m_settings.volumetric.fogNoiseScale;
-    ctx.volumetric.fogLightStrength = m_settings.volumetric.fogLightStrength;
-    ctx.volumetric.fogDensityScale = m_settings.volumetric.fogDensityScale;
-    ctx.volumetric.fogSamples = std::clamp(m_settings.volumetric.fogSamples, 2, 50);
+    ctx.volumetric = m_settings.volumetric;
 
     // Cloud settings
     ctx.cloud.shadowsEnabled = m_settings.cloud.shadowsEnabled;

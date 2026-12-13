@@ -375,7 +375,7 @@ void main() {
 } // namespace
 
 int main() {
-    constexpr std::array<ShaderCase, 113> kShaderCases{
+    constexpr std::array<ShaderCase, 117> kShaderCases{
         {{"tests/shaders/rhi_screen_coordinates_test.frag", RhiShaderStage::Fragment},
          {"tests/shaders/material_brdf_shared_test.frag", RhiShaderStage::Fragment},
          {"tests/shaders/reflection_probe_contract_test.frag", RhiShaderStage::Fragment},
@@ -468,7 +468,11 @@ int main() {
          {"assets/shaders/cluster_finalize.comp", RhiShaderStage::Compute},
          {"assets/shaders/cluster_fill.comp", RhiShaderStage::Compute},
          {"assets/shaders/cluster_validate.comp", RhiShaderStage::Compute},
-         {"assets/shaders/volumetric_fog.frag", RhiShaderStage::Fragment},
+         {"assets/shaders/volumetric_fog.frag", RhiShaderStage::Fragment, "MECRAFT_VOLUMETRIC_LOW"},
+         {"assets/shaders/volumetric_fog.frag", RhiShaderStage::Fragment, "MECRAFT_VOLUMETRIC_MEDIUM"},
+         {"assets/shaders/volumetric_fog.frag", RhiShaderStage::Fragment, "MECRAFT_VOLUMETRIC_HIGH"},
+         {"assets/shaders/volumetric_fog.frag", RhiShaderStage::Fragment, "MECRAFT_VOLUMETRIC_ULTRA"},
+         {"assets/shaders/volumetric_fog.frag", RhiShaderStage::Fragment, "MECRAFT_VOLUMETRIC_DEBUG"},
          {"assets/shaders/volumetric_composite.frag", RhiShaderStage::Fragment},
          {"assets/shaders/volumetric_temporal.frag", RhiShaderStage::Fragment},
          {"assets/shaders/scene_composite.frag", RhiShaderStage::Fragment},

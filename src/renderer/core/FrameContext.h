@@ -2,6 +2,7 @@
 #define MECRAFT_FRAME_CONTEXT_H
 
 #include "renderer/contracts/TemporalFrameContract.h"
+#include "renderer/core/RenderSettings.h"
 #include "renderer/rhi/RhiHandles.h"
 #include "renderer/rhi/RhiTypes.h"
 
@@ -104,23 +105,6 @@ struct FogData {
     float density = 0.01f;
 };
 
-/// Volumetric settings for current frame
-struct VolumetricData {
-    bool lightEnabled = true;
-    bool uwLightEnabled = true;
-    bool fogEnabled = true;
-    float fogStrength = 1.0f;
-    float underwaterLightStrength = 0.1f;
-    float fogCenterHeight = 63.0f;
-    float fogHeightSpread = 100.0f;
-    float fogNoiseScale = 0.04f;
-    float fogLightStrength = 0.2f;
-    float fogDensityScale = 1.0f;
-    float baseDensity = 1.0f;
-    float maxDistance = 260.0f;
-    int fogSamples = 8;
-};
-
 /// Cloud settings for current frame
 struct CloudData {
     bool shadowsEnabled = true;
@@ -211,7 +195,7 @@ struct FrameContext {
     FogData fog;
 
     // Volumetric
-    VolumetricData volumetric;
+    VolumetricSettings volumetric;
 
     // Cloud
     CloudData cloud;
