@@ -60,11 +60,26 @@ int main() {
         destroyProcessing.find("m_exposureStateHandle") == std::string_view::npos &&
         destroyProcessing.find("destroyExposureReadbackBuffers();") == std::string_view::npos;
 
+    const std::string shaderPath = std::string(MECRAFT_TEST_SOURCE_DIR) + "/assets/shaders/postprocess.frag";
+    std::ifstream shaderFile(shaderPath, std::ios::binary);
+    if (!requireTrue(shaderFile.is_open(), "Postprocess shader must be readable")) {
+        return 1;
+    }
+    const std::string shader{std::istreambuf_iterator<char>(shaderFile), std::istreambuf_iterator<char>()};
+    const bool transmittanceContract =
+        source.find("resources.sceneTransmittance") != std::string::npos &&
+        source.find("m_sceneColorHandle, m_sceneColorView") != std::string::npos &&
+        shader.find("layout(binding = 12) uniform sampler2D uSceneTransmittanceTex") != std::string::npos &&
+        shader.find("layout(std140, binding = 13) uniform PostProcessParams") != std::string::npos &&
+        shader.find("uPostFlags1.w != 0 ? texture(uSceneTransmittanceTex") != std::string::npos;
+
     return requireTrue(inputContract, "HDR input changes must preserve size-independent exposure history") &&
                    requireTrue(allocationContract,
                                "exposure state allocation must remain separate from sized processing targets") &&
                    requireTrue(destructionContract,
-                               "sized target destruction must not destroy exposure history or readback state")
+                               "sized target destruction must not destroy exposure history or readback state") &&
+                   requireTrue(transmittanceContract,
+                               "Bloomy Fog must read transmittance from the pre-upscale scene when upscaling is active")
                ? 0
                : 1;
 }

@@ -89,6 +89,7 @@ layout(location = 0) out vec4 FragColor;
 layout(location = 1) out float FragReactiveMask;
 layout(location = 2) out float FragTransparencyMask;
 
+#include "volumetric_sampling.glsl"
 #include "lighting_environment.glsl"
 #include "underwater_fog.glsl"
 #ifdef RHI_TERRAIN_WATER_MDI
@@ -121,46 +122,12 @@ vec3 reconstructWorldPosition(vec2 clipUv, float depth) {
 }
 
 float linearDepthFromDepth(float depth) {
-    if (depth >= 0.9999) {
-        return 1e6;
-    }
-    return (uNearPlane * uFarPlane) / (depth * (uNearPlane - uFarPlane) + uFarPlane);
-}
-
-float viewDistanceFromDepthTexel(ivec2 texel) {
-    ivec2 size = textureSize(uOpaqueDepthTex, 0);
-    ivec2 clampedTexel = clamp(texel, ivec2(0), size - ivec2(1));
-    return linearDepthFromDepth(texelFetch(uOpaqueDepthTex, clampedTexel, 0).r);
+    return volumetricLinearViewDistance(depth, uNearPlane, uFarPlane);
 }
 
 vec4 sampleDepthAwareVolumetric(vec2 uv) {
-    float centerLinearDepth = linearDepthFromDepth(texture(uOpaqueDepthTex, uv).r);
-    ivec2 halfSize = textureSize(uVolumetricTex, 0);
-    // DerivativeMain: bias rotates with frameCounter for temporal variation.
-    ivec2 bias = (uFreezeBias != 0)
-        ? ivec2(floor(gl_FragCoord.xy)) & ivec2(1)
-        : ivec2(gl_FragCoord.xy + float(uFrameIndex)) & ivec2(1);
-    ivec2 baseTexel = ivec2(floor(gl_FragCoord.xy * 0.5)) + bias * 2;
-    ivec2 offsets[4] = ivec2[](
-        ivec2(-2, -2),
-        ivec2(-2,  0),
-        ivec2( 0,  0),
-        ivec2( 0, -2)
-    );
-
-    float sigmaZ = 64.0 / max(centerLinearDepth, 1.0);
-    vec4 sum = vec4(0.0);
-    float weightSum = 0.0;
-
-    for (int i = 0; i < 4; ++i) {
-        ivec2 sampleTexel = clamp(baseTexel + offsets[i], ivec2(0), halfSize - ivec2(1));
-        float sampleLinearDepth = viewDistanceFromDepthTexel(sampleTexel * 2);
-        float weight = max(exp2(-abs(sampleLinearDepth - centerLinearDepth) * sigmaZ), 1e-6);
-        sum += texelFetch(uVolumetricTex, sampleTexel, 0) * weight;
-        weightSum += weight;
-    }
-
-    return sum / max(weightSum, 0.0001);
+    return volumetricDepthAwareUpscale(uVolumetricTex, uOpaqueDepthTex, uv, uNearPlane, uFarPlane,
+                                       uVolumetricMaxDistance);
 }
 
 // Reprojects volumetric scattering from the opaque endpoint to the current

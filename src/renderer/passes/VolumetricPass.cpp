@@ -314,16 +314,17 @@ bool VolumetricPass::recordFogPass(RhiCommandList& commandList, const FrameConte
                            ctx.weather.lightningFlash);
     params.shadow0 = glm::vec4(std::max(64.0f, m_shadowRenderer->shadowDistance()), m_shadowRenderer->shadowExtent(),
                                m_shadowRenderer->texelWorldSize(), settings.shadow.constantBias);
-    params.shadow1 = glm::vec4(settings.shadow.slopeBias, settings.volumetric.shadowBiasScale, 0.0f, 0.0f);
+    params.shadow1 = glm::vec4(settings.shadow.slopeBias, settings.volumetric.shadowBiasScale,
+                               static_cast<float>(std::max(1, targets.halfWidth())),
+                               static_cast<float>(std::max(1, targets.halfHeight())));
     params.cloud0 = glm::vec4(ctx.cloud.coverage, ctx.cloud.density, ctx.cloud.height, ctx.cloud.thickness);
     params.cloud1 = glm::vec4(ctx.weather.cloudWetness, ctx.cloud.planarCoverage, ctx.cloud.planarDensity,
                               ctx.cloud.planarAltitude);
     params.cloudDynamicWeather = glm::vec4(ctx.skyIlluminance.cloudDynamicWeather, ctx.cloud.timeScale);
     params.water = glm::vec4(settings.transparent.waterAbsorption, ctx.volumetric.underwaterLightStrength);
-    params.waterOptical = glm::vec4(settings.transparent.underwaterScatterStrength,
-                                    settings.transparent.underwaterScatterAnisotropy,
-                                    settings.transparent.underwaterScatterAnisotropySecondary,
-                                    settings.transparent.underwaterFogDensity);
+    params.waterOptical =
+        glm::vec4(settings.transparent.underwaterScatterStrength, settings.transparent.underwaterScatterAnisotropy,
+                  settings.transparent.underwaterScatterAnisotropySecondary, settings.transparent.underwaterFogDensity);
     params.waterRefraction = glm::vec4(settings.transparent.waterIOR, 0.0f, 0.0f, 0.0f);
     params.preExposure = glm::vec4(ctx.preExposure, 0.0f, 0.0f, 0.0f);
     params.vfog0 = glm::vec4(ctx.volumetric.fogCenterHeight, ctx.volumetric.fogHeightSpread,
@@ -518,8 +519,8 @@ bool VolumetricPass::ensureFogRhiPipeline(RhiDevice& rhiDevice, const FogVariant
     }
 
     constexpr std::array<const char*, static_cast<size_t>(FogVariant::Count)> definitions{
-        "MECRAFT_VOLUMETRIC_LOW", "MECRAFT_VOLUMETRIC_MEDIUM", "MECRAFT_VOLUMETRIC_HIGH",
-        "MECRAFT_VOLUMETRIC_ULTRA", "MECRAFT_VOLUMETRIC_DEBUG"};
+        "MECRAFT_VOLUMETRIC_LOW", "MECRAFT_VOLUMETRIC_MEDIUM", "MECRAFT_VOLUMETRIC_HIGH", "MECRAFT_VOLUMETRIC_ULTRA",
+        "MECRAFT_VOLUMETRIC_DEBUG"};
     renderer::rhi::RhiShaderSourceOptions options;
     options.preprocessorDefinitions.emplace_back(definitions[index]);
     const auto source = renderer::rhi::loadShaderSource("assets/shaders/volumetric_fog.frag", options);
@@ -698,7 +699,7 @@ bool VolumetricPass::recordTemporalPass(RhiCommandList& commandList, const Frame
     const glm::vec4 pushConstants[2] = {glm::vec4(static_cast<float>(std::max(1, targets.halfWidth())),
                                                   static_cast<float>(std::max(1, targets.halfHeight())),
                                                   settings.volumetric.temporalWeight, ctx.camera.nearPlane),
-                                        glm::vec4(ctx.camera.farPlane, 0.0f, 0.0f, 0.0f)};
+                                        glm::vec4(ctx.camera.farPlane, ctx.volumetric.maxDistance, 0.0f, 0.0f)};
     commandList.setGraphicsPipeline(m_temporalPipeline);
     commandList.setBindGroup(0u, m_temporalBindGroup);
     commandList.pushConstants(pushConstants, sizeof(pushConstants), rhiFlag(RhiShaderStage::Fragment));
@@ -758,10 +759,10 @@ bool VolumetricPass::recordCompositePass(RhiCommandList& commandList, const Fram
         glm::vec4 depthParams;
         glm::ivec4 flags;
     };
-    const CompositePushConstants pushConstants{glm::vec4(ctx.camera.nearPlane, ctx.camera.farPlane, 0.0f, 0.0f),
-                                               glm::ivec4(static_cast<int>(ctx.frameIndex & 0x7fffffffULL),
-                                                          settings.volumetric.freezeBias ? 1 : 0,
-                                                          ctx.eyeInWater ? 1 : 0, volFogCompositeActive ? 1 : 0)};
+    const CompositePushConstants pushConstants{
+        glm::vec4(ctx.camera.nearPlane, ctx.camera.farPlane, ctx.volumetric.maxDistance, 0.0f),
+        glm::ivec4(static_cast<int>(ctx.frameIndex & 0x7fffffffULL), settings.volumetric.freezeBias ? 1 : 0,
+                   ctx.eyeInWater ? 1 : 0, volFogCompositeActive ? 1 : 0)};
     commandList.setGraphicsPipeline(m_compositePipeline);
     commandList.setBindGroup(0u, m_compositeBindGroup);
     commandList.pushConstants(&pushConstants, sizeof(pushConstants), rhiFlag(RhiShaderStage::Fragment));

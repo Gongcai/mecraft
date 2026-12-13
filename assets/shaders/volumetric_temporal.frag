@@ -6,7 +6,7 @@
 //   rgb = volumetric scattering
 //   a   = transmittance
 
-#include "rhi_screen_coordinates.glsl"
+#include "volumetric_sampling.glsl"
 
 layout(location = 0) in vec2 vScreenUv;
 layout(location = 0) out vec4 FragColor;
@@ -22,23 +22,18 @@ layout(push_constant) uniform RhiPushConstants {
     vec4 uTemporalParams1;
 };
 
-float viewDistanceFromDepth(float depth) {
-    if (depth >= 0.9999) {
-        return 1e6;
-    }
-    return (uTemporalParams0.w * uTemporalParams1.x) /
-           (depth * (uTemporalParams0.w - uTemporalParams1.x) + uTemporalParams1.x);
-}
-
 void main() {
     ivec2 texel = ivec2(gl_FragCoord.xy);
+    ivec2 currentSize = textureSize(uCurrentTex, 0);
+    ivec2 depthSize = textureSize(uDepthTex, 0);
+    ivec2 fullResolutionTexel = volumetricMapTexelToDepth(texel, currentSize, depthSize);
     vec2 texelSize = 1.0 / max(uTemporalParams0.xy, vec2(1.0));
-    vec2 textureUv = rhiScreenUvToTextureUv(vScreenUv);
+    vec2 textureUv = (vec2(fullResolutionTexel) + 0.5) / vec2(depthSize);
 
     vec4 current = texelFetch(uCurrentTex, texel, 0);
 
-    // Reproject using full-resolution velocity texture
-    vec2 velocity = texture(uVelocityTex, textureUv).rg;
+    // Reproject using the full-resolution velocity texel aligned with this fog sample.
+    vec2 velocity = texelFetch(uVelocityTex, fullResolutionTexel, 0).rg;
     vec2 prevCoord = textureUv - velocity;
 
     // Out-of-bounds history: use current frame
@@ -49,10 +44,13 @@ void main() {
     }
 
     // Depth disocclusion: compare linearized current depth with linearized depth at prev frame's reprojected position
-    float currentDepth = texture(uDepthTex, textureUv).r;
+    float currentDepth = texelFetch(uDepthTex, fullResolutionTexel, 0).r;
     float historyDepth = texture(uHistoryDepthTex, prevCoord).r;
-    float linCurrent = viewDistanceFromDepth(currentDepth);
-    float linHistory = viewDistanceFromDepth(historyDepth);
+    float maxFogDistance = max(uTemporalParams1.y, 1.0);
+    float linCurrent = min(volumetricLinearViewDistance(currentDepth, uTemporalParams0.w,
+                                                        uTemporalParams1.x), maxFogDistance);
+    float linHistory = min(volumetricLinearViewDistance(historyDepth, uTemporalParams0.w,
+                                                        uTemporalParams1.x), maxFogDistance);
     float relDepthDiff = abs(linCurrent - linHistory) / max(linCurrent, 0.1);
     float disocclusion = smoothstep(0.05, 0.5, relDepthDiff);
 

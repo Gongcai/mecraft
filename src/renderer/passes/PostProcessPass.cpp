@@ -22,6 +22,7 @@
 namespace {
 // One 1x1 RGBA16F exposure-state texel: four 16-bit float channels.
 constexpr uint32_t kExposureReadbackSlotBytes = 8u;
+constexpr uint32_t kCompositeSamplerCount = 13u;
 // Limit night adaptation to two stops so local lights remain visibly brighter than sky fill.
 constexpr float kNightAutoExposureMaximum = 4.0f;
 
@@ -290,6 +291,7 @@ bool PostProcessPass::executeCompositeGraph(RhiDevice& rhiDevice, const Composit
 
     struct GraphResources {
         RgTextureHandle hdrInput;
+        RgTextureHandle sceneTransmittance;
         RgTextureHandle sceneDepth;
         RgTextureHandle noise;
         RgTextureHandle gbufferDepth;
@@ -333,7 +335,11 @@ bool PostProcessPass::executeCompositeGraph(RhiDevice& rhiDevice, const Composit
         return graphBuffer.isValid();
     };
 
+    const bool needsSceneTransmittance = m_effects.bloomyFogEnabled || m_effects.postprocessDebugMode == 2;
     if (!importTexture(m_hdrInputHandle, m_hdrInputView, RhiResourceState::ShaderRead, resources.hdrInput) ||
+        (needsSceneTransmittance && !sameTextureHandle(m_sceneColorHandle, m_hdrInputHandle) &&
+         !importTexture(m_sceneColorHandle, m_sceneColorView, RhiResourceState::ShaderRead,
+                        resources.sceneTransmittance)) ||
         !importTexture(m_sceneDepthHandle, m_sceneDepthView, RhiResourceState::DepthRead, resources.sceneDepth) ||
         !importTexture(m_noiseTexture, m_noiseTextureView, RhiResourceState::ShaderRead, resources.noise) ||
         !importTexture(m_gbufferDepthViewTexture, m_gbufferDepthTextureView, RhiResourceState::DepthRead,
@@ -577,6 +583,9 @@ bool PostProcessPass::executeCompositeGraph(RhiDevice& rhiDevice, const Composit
         .readTexture(resources.exposureState[finalExposureReadIndex], RhiResourceState::ShaderRead)
         .readBuffer(resources.compositeParams, RhiResourceState::UniformBuffer)
         .writeTexture(resources.output, RhiResourceState::RenderTarget);
+    if (resources.sceneTransmittance.isValid()) {
+        composite.readTexture(resources.sceneTransmittance, RhiResourceState::ShaderRead);
+    }
     for (int mip = 0; mip < kBloomMipCount; ++mip) {
         composite.readTexture(resources.bloom[mip][0], RhiResourceState::ShaderRead);
     }
@@ -636,8 +645,8 @@ bool PostProcessPass::executeCompositeGraph(RhiDevice& rhiDevice, const Composit
 }
 
 bool PostProcessPass::executeBlitGraph(RhiDevice& rhiDevice, const RhiTextureHandle sourceTexture,
-                                       const RhiTextureViewHandle swapchainColorView,
-                                       RenderDebugService& debugService, const bool terminalFrameGpuSpan) {
+                                       const RhiTextureViewHandle swapchainColorView, RenderDebugService& debugService,
+                                       const bool terminalFrameGpuSpan) {
     if (m_commandListPool == nullptr || m_rhiDevice != &rhiDevice || !sourceTexture.isValid() ||
         !swapchainColorView.isValid()) {
         debugService.cancelGpuFrameSpan();
@@ -802,7 +811,8 @@ PostProcessPass::PostProcessCompositeParams PostProcessPass::buildCompositeParam
             glm::ivec4(std::clamp(m_effects.bloomMipCount, 1, kBloomMipCount), m_effects.tonemapMode,
                        m_effects.postprocessDebugMode, 0),
             glm::ivec4(m_effects.underwaterEnabled ? 1 : 0, m_effects.purkinjeShiftEnabled ? 1 : 0,
-                       m_effects.bloomyFogEnabled ? 1 : 0, 0),
+                       m_effects.bloomyFogEnabled ? 1 : 0,
+                       sameTextureHandle(m_sceneColorHandle, m_hdrInputHandle) ? 0 : 1),
             glm::vec4(m_effects.bloomStrength, m_adaptedExposure, m_effects.gamma, m_effects.screenRollRadians),
             glm::vec4(m_effects.sunScreenPos, m_effects.sunVisibility, m_effects.sunRayStrength),
             glm::vec4(m_effects.colorTemperature, m_effects.vibrance, m_effects.splitToneStrength,
@@ -1095,11 +1105,12 @@ bool PostProcessPass::ensureRhiPipelines(RhiDevice& rhiDevice) {
 
     RhiBindGroupLayoutDesc compositeLayoutDesc;
     compositeLayoutDesc.debugName = "PostProcess.Composite.BindGroupLayout";
-    for (uint32_t binding = 0u; binding < 12u; ++binding) {
+    for (uint32_t binding = 0u; binding < kCompositeSamplerCount; ++binding) {
         compositeLayoutDesc.entries.push_back(
             {binding, RhiBindingType::CombinedTextureSampler, rhiFlag(RhiShaderStage::Fragment), 1u});
     }
-    compositeLayoutDesc.entries.push_back({12u, RhiBindingType::UniformBuffer, rhiFlag(RhiShaderStage::Fragment), 1u});
+    compositeLayoutDesc.entries.push_back(
+        {kCompositeSamplerCount, RhiBindingType::UniformBuffer, rhiFlag(RhiShaderStage::Fragment), 1u});
     m_compositeBindGroupLayout = rhiDevice.createBindGroupLayout(compositeLayoutDesc);
     if (!m_singleTextureBindGroupLayout.isValid() || !m_twoTextureBindGroupLayout.isValid() ||
         !m_compositeBindGroupLayout.isValid()) {
@@ -1399,31 +1410,34 @@ bool PostProcessPass::rebuildCompositeBindGroups() {
         return true;
     }
     if (m_rhiDevice == nullptr || !m_compositeBindGroupLayout.isValid() || !m_hdrInputView.isValid() ||
-        !m_noiseTextureView.isValid() || !m_gbufferDepthTextureView.isValid() || !m_sceneDepthView.isValid()) {
+        !m_sceneColorView.isValid() || !m_noiseTextureView.isValid() || !m_gbufferDepthTextureView.isValid() ||
+        !m_sceneDepthView.isValid()) {
         return false;
     }
     destroyCompositeBindGroups();
 
-    const RhiTextureViewHandle commonViews[12] = {m_hdrInputView,
-                                                  m_bloomView[0][0],
-                                                  m_bloomView[1][0],
-                                                  m_bloomView[2][0],
-                                                  m_bloomView[3][0],
-                                                  m_bloomView[4][0],
-                                                  m_bloomView[5][0],
-                                                  m_bloomView[6][0],
-                                                  m_noiseTextureView,
-                                                  m_gbufferDepthTextureView,
-                                                  {},
-                                                  m_sceneDepthView};
-    const RhiSamplerHandle samplers[12] = {m_linearClampSampler,  m_linearClampSampler,  m_linearClampSampler,
-                                           m_linearClampSampler,  m_linearClampSampler,  m_linearClampSampler,
-                                           m_linearClampSampler,  m_linearClampSampler,  m_nearestRepeatSampler,
-                                           m_nearestClampSampler, m_nearestClampSampler, m_nearestClampSampler};
+    const RhiTextureViewHandle commonViews[kCompositeSamplerCount] = {m_hdrInputView,
+                                                                      m_bloomView[0][0],
+                                                                      m_bloomView[1][0],
+                                                                      m_bloomView[2][0],
+                                                                      m_bloomView[3][0],
+                                                                      m_bloomView[4][0],
+                                                                      m_bloomView[5][0],
+                                                                      m_bloomView[6][0],
+                                                                      m_noiseTextureView,
+                                                                      m_gbufferDepthTextureView,
+                                                                      {},
+                                                                      m_sceneDepthView,
+                                                                      m_sceneColorView};
+    const RhiSamplerHandle samplers[kCompositeSamplerCount] = {
+        m_linearClampSampler,   m_linearClampSampler,  m_linearClampSampler,  m_linearClampSampler,
+        m_linearClampSampler,   m_linearClampSampler,  m_linearClampSampler,  m_linearClampSampler,
+        m_nearestRepeatSampler, m_nearestClampSampler, m_nearestClampSampler, m_nearestClampSampler,
+        m_linearClampSampler};
     for (int exposureIndex = 0; exposureIndex < 2; ++exposureIndex) {
         RhiBindGroupDesc desc;
         desc.layout = m_compositeBindGroupLayout;
-        for (uint32_t binding = 0u; binding < 12u; ++binding) {
+        for (uint32_t binding = 0u; binding < kCompositeSamplerCount; ++binding) {
             RhiBindGroupEntry entry;
             entry.binding = binding;
             entry.resource.combinedTextureSampler.textureView =
@@ -1432,7 +1446,7 @@ bool PostProcessPass::rebuildCompositeBindGroups() {
             desc.entries.push_back(entry);
         }
         RhiBindGroupEntry uniformEntry;
-        uniformEntry.binding = 12u;
+        uniformEntry.binding = kCompositeSamplerCount;
         uniformEntry.resource.buffer.buffer = m_compositeParamsBuffer;
         uniformEntry.resource.buffer.offset = 0u;
         uniformEntry.resource.buffer.range = sizeof(PostProcessCompositeParams);

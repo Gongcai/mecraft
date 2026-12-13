@@ -262,14 +262,13 @@ bool DebugPass::recordGraphPass(const FrameContext& ctx, const RenderSettings& s
         glm::vec4(ctx.skyColors.skyAmbientColor, std::max(64.0f, settings.shadow.distance));
     params.horizonColorConstantBias = glm::vec4(ctx.skyColors.horizonScatterColor, settings.shadow.constantBias);
     params.fogColorSlopeBias = glm::vec4(ctx.fog.color, settings.shadow.slopeBias);
-    params.shadowParams = glm::vec4(settings.shadow.normalOffset, 0.0f, 0.0f, 0.0f);
+    params.shadowParams = glm::vec4(settings.shadow.normalOffset, ctx.volumetric.maxDistance, 0.0f, 0.0f);
     params.flags0 = glm::ivec4(ctx.moonShadowActive ? 1 : 0, shadow::ShadowRenderer::CASCADE_COUNT, debugViewMode,
                                static_cast<int>(ctx.frameIndex & 0x7fffffffULL));
     params.flags1 = glm::ivec4(settings.volumetric.freezeBias ? 1 : 0, 0, 0, 0);
     const bool nrdDiffuseAvailable = settings.rtgi.enabled && settings.nrd.enabled;
-    const float nrdEncoding = nrdDiffuseAvailable
-                                  ? (settings.nrd.method == NrdDiffuseMethod::Reblur ? 2.0f : 1.0f)
-                                  : 0.0f;
+    const float nrdEncoding =
+        nrdDiffuseAvailable ? (settings.nrd.method == NrdDiffuseMethod::Reblur ? 2.0f : 1.0f) : 0.0f;
     params.rtgiParams = glm::vec4(nrdEncoding, ctx.preExposure, nrdDiffuseAvailable ? 1.0f : 0.0f, 0.0f);
 
     RhiColorAttachment colorAttachment;

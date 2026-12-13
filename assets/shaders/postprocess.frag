@@ -18,9 +18,10 @@ layout(binding = 8) uniform sampler2D uNoiseTex;
 
 layout(binding = 10) uniform sampler2D uExposureStateTex;
 layout(binding = 9) uniform sampler2D uDepthTex;        // GBuffer depth for sky pixel detection
-layout(binding = 11) uniform sampler2D uSceneDepthTex;  // Final scene depth, including forward first-person items
+layout(binding = 11) uniform sampler2D uSceneDepthTex; // Final scene depth, including forward first-person items
+layout(binding = 12) uniform sampler2D uSceneTransmittanceTex; // Pre-upscale volumetric transmittance
 
-layout(std140, binding = 12) uniform PostProcessParams {
+layout(std140, binding = 13) uniform PostProcessParams {
     ivec4 uPostFlags0;
     ivec4 uPostModes0;
     ivec4 uPostFlags1;
@@ -1113,7 +1114,11 @@ float rainMaskAt(vec2 sampleUv) {
 vec3 resolveHdrColor(vec2 sampleUv, vec2 screenUv) {
     vec4 sceneSample = texture(uSceneTex, sampleUv);
     vec3 color = sceneSample.rgb;
-    float fogTransmittance = clamp(sceneSample.a, 0.0, 1.0); // from volumetric_composite.fs
+    float fogTransmittance = uBloomyFogEnabled
+                                 ? clamp(uPostFlags1.w != 0 ? texture(uSceneTransmittanceTex, sampleUv).a
+                                                            : sceneSample.a,
+                                         0.0, 1.0)
+                                 : 1.0;
 
     if (uBloomEnabled) {
         vec3 bloomData;
@@ -1271,7 +1276,8 @@ void main() {
     }
     if (uPostprocessDebugMode == 2) {
         // FogTransmittance: alpha channel heatmap (white=clear, dark=dense fog)
-        float ft = texture(uSceneTex, textureUv).a;
+        float ft = uPostFlags1.w != 0 ? texture(uSceneTransmittanceTex, textureUv).a
+                                      : texture(uSceneTex, textureUv).a;
         FragColor = vec4(vec3(ft), 1.0);
         return;
     }

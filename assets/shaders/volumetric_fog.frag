@@ -1,6 +1,7 @@
 #version 450 core
 
 #include "rhi_screen_coordinates.glsl"
+#include "volumetric_sampling.glsl"
 
 layout(location = 0) in vec2 vScreenUv;
 layout(location = 1) in vec2 vClipUv;
@@ -90,6 +91,7 @@ layout(std140, binding = 10) uniform VolumetricFogParams {
 #define uShadowTexelWorldSize pShadow0.z
 #define uShadowConstantBias pShadow0.w
 #define uShadowSlopeBias pShadow1.x
+#define uFogTargetExtent pShadow1.zw
 #define uVolumetricShadowBiasScale pShadow1.y
 #define uCloudCoverage pCloud0.x
 #define uCloudDensity pCloud0.y
@@ -535,9 +537,15 @@ vec4 UnderwaterVolumetricLight(vec3 worldPos, vec3 worldDir, float dither) {
     return vec4(fogColor, 1.0);
 }
 
+ivec2 volumetricFogDepthTexel(ivec2 fogTexel) {
+    ivec2 depthSize = textureSize(uDepthTex, 0);
+    return volumetricMapTexelToDepth(fogTexel, ivec2(uFogTargetExtent), depthSize);
+}
+
 void main() {
     vec2 textureUv = rhiScreenUvToTextureUv(vScreenUv);
-    float depth = texture(uDepthTex, textureUv).r;
+    ivec2 depthTexel = volumetricFogDepthTexel(ivec2(gl_FragCoord.xy));
+    float depth = texelFetch(uDepthTex, depthTexel, 0).r;
 
     vec3 viewDir;
     float marchDistance;
@@ -565,7 +573,7 @@ void main() {
     // Shadow contract debug views (debug view 75-77, shader mode 30-32).
     // Keep this before the underwater branch so UW VL does not hide the contract diagnostics.
     if (uVolumetricDebugMode >= 30 && uVolumetricDebugMode <= 32) {
-        float sceneDepth = texture(uDepthTex, textureUv).r;
+        float sceneDepth = texelFetch(uDepthTex, depthTexel, 0).r;
         if (sceneDepth < 1.0) {
             vec3 worldPos = reconstructWorldPosition(vClipUv, sceneDepth);
             VFogShadowData sd = computeVolumetricShadowSetup(worldPos, normalize(uShadowLightDirection));
