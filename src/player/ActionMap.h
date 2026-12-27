@@ -96,10 +96,16 @@ struct InputBinding {
 
 struct AxisBinding {
     InputContextType context = InputContextType::Gameplay;
-    int positiveKey = 0; // 例: GLFW_KEY_W (加1)
-    int negativeKey = 0; // 例: GLFW_KEY_S (减1)
+    int positiveKey = 0; // Keyboard positive key (adds +1.0).
+    int negativeKey = 0; // Keyboard negative key (adds -1.0).
     NativeAxis nativeAxis = NativeAxis::None;
     bool invert = false;
+};
+
+/// Sampled axis value paired with the physical input device that produced it.
+struct AxisSample {
+    float value = 0.0f;
+    InputDevice device = InputDevice::Keyboard;
 };
 
 class ActionMap {
@@ -135,7 +141,9 @@ public:
     // Check if the action is currently triggered in a specific context
     // This is the low-level check
     [[nodiscard]] bool isActionTriggered(Action action, InputContextType context, const InputSnapshot& input) const;
+    [[nodiscard]] bool isActionHeld(Action action, InputContextType context, const InputSnapshot& input) const;
     [[nodiscard]] bool isActionDoubleTapped(Action action, InputContextType context, const InputSnapshot& input) const;
+    [[nodiscard]] AxisSample getAxisSample(Axis axis, InputContextType context, const InputSnapshot& input) const;
     [[nodiscard]] float getAxisValue(Axis axis, InputContextType context, const InputSnapshot& input) const;
 
 private:
@@ -146,6 +154,7 @@ private:
 
     // Helper to evaluate a single binding
     bool evaluateBinding(const InputBinding& binding, const InputSnapshot& input) const;
+    bool evaluateBindingHeld(const InputBinding& binding, const InputSnapshot& input) const;
 };
 
 #endif //MECRAFT_ACTIONMAP_H

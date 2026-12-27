@@ -7,7 +7,7 @@
 #include <string>
 
 #include "GameStateMachine.h"
-#include "engine/input/InputContextManager.h"
+#include "player/InputContextManager.h"
 #include "CommandState.h"
 #include "GameplayStateEcsBridge.h"
 #include "SleepingState.h"

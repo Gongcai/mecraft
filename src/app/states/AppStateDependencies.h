@@ -6,7 +6,7 @@
 #include "engine/platform/Window.h"
 #include "engine/input/InputManager.h"
 #include "../../player/ActionMap.h"
-#include "engine/input/InputContextManager.h"
+#include "player/InputContextManager.h"
 #include "../../resource/GameResources.h"
 #include "../../audio/AudioEngine.h"
 #include "../../audio/BgmSystem.h"

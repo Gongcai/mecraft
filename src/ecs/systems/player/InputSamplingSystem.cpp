@@ -2,7 +2,7 @@
 
 #include "../../util/InputFrameState.h"
 #include "../../components/Components.h"
-#include "engine/input/InputContextManager.h"
+#include "player/InputContextManager.h"
 
 namespace ecs {
 
@@ -17,8 +17,12 @@ void InputSamplingSystem::update(SystemContext& ctx) {
     // Axes
     frame.verticalAxis = inputCtx.getAxisValue(Axis::Vertical);
     frame.horizontalAxis = inputCtx.getAxisValue(Axis::Horizontal);
-    frame.lookX = inputCtx.getAxisValue(Axis::LookX);
-    frame.lookY = inputCtx.getAxisValue(Axis::LookY);
+    const AxisSample lookXSample = inputCtx.getAxisSample(Axis::LookX);
+    const AxisSample lookYSample = inputCtx.getAxisSample(Axis::LookY);
+    frame.lookX = lookXSample.value;
+    frame.lookXSource = lookXSample.device;
+    frame.lookY = lookYSample.value;
+    frame.lookYSource = lookYSample.device;
 
     // Actions
     frame.jump = inputCtx.isActionTriggered(Action::Jump);

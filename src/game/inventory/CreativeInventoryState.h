@@ -2,7 +2,7 @@
 
 #include "../states/IGameState.h"
 #include "../states/GameStateMachine.h"
-#include "engine//input/InputContextManager.h"
+#include "player/InputContextManager.h"
 #include "InventoryDragController.h"
 #include "InventoryStateContext.h"
 #include "../../item/Item.h"

@@ -78,6 +78,28 @@ int main() {
         return fail("block actions should propagate into block intent");
     }
 
+    // Small mouse deltas (<= 1.5px) must remain unscaled and never be misclassified as gamepad input.
+    frame.lookX = 0.5f;
+    frame.lookY = -1.0f;
+    frame.lookXSource = InputDevice::Mouse;
+    frame.lookYSource = InputDevice::Mouse;
+    system.update(ctx);
+    const auto& smallMouseLook = registry.get<ecs::LookIntentComponent>(entity);
+    if (!nearlyEqual(smallMouseLook.deltaX, 0.5f) || !nearlyEqual(smallMouseLook.deltaY, -1.0f)) {
+        return fail("small mouse look deltas must not receive gamepad scaling");
+    }
+
+    // Explicit gamepad look samples must receive the gamepad multiplier.
+    frame.lookX = 0.5f;
+    frame.lookY = -0.25f;
+    frame.lookXSource = InputDevice::Gamepad;
+    frame.lookYSource = InputDevice::Gamepad;
+    system.update(ctx);
+    const auto& gamepadLook = registry.get<ecs::LookIntentComponent>(entity);
+    if (!nearlyEqual(gamepadLook.deltaX, 25.0f) || !nearlyEqual(gamepadLook.deltaY, -12.5f)) {
+        return fail("gamepad look deltas must be scaled by the gamepad multiplier");
+    }
+
     frame = {};
     frame.gameplayContextActive = false;
     system.update(ctx);

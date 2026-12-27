@@ -11,7 +11,7 @@
 #include "IGameState.h"
 #include "GameStateMachine.h"
 #include "CommandStateContext.h"
-#include "engine/input/InputContextManager.h"
+#include "player/InputContextManager.h"
 #include "../../ui/widgets/KeyboardInputBox.h"
 #include "../../ui/core/UIRenderer.h"
 #include "../../client/GameClient.h"

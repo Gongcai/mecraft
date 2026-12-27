@@ -130,6 +130,24 @@ bool ActionMap::evaluateBinding(const InputBinding& binding, const InputSnapshot
     return active;
 }
 
+bool ActionMap::evaluateBindingHeld(const InputBinding& binding, const InputSnapshot& input) const {
+    const int currentMods = getActiveModifiers(input);
+    if ((currentMods & binding.modifiers) != binding.modifiers) {
+        return false;
+    }
+
+    if (binding.device == InputDevice::Keyboard) {
+        return input.isKeyHeld(binding.control);
+    }
+    if (binding.device == InputDevice::Mouse) {
+        return input.isMouseButtonHeld(binding.control);
+    }
+    if (binding.device == InputDevice::Gamepad) {
+        return input.isGamepadConnected() && input.isGamepadButtonHeld(binding.control);
+    }
+    return false;
+}
+
 bool ActionMap::isActionTriggered(Action action, InputContextType context, const InputSnapshot& input) const {
     auto it = m_bindings.find(action);
     if (it == m_bindings.end())
@@ -140,6 +158,20 @@ bool ActionMap::isActionTriggered(Action action, InputContextType context, const
             if (evaluateBinding(binding, input)) {
                 return true;
             }
+        }
+    }
+    return false;
+}
+
+bool ActionMap::isActionHeld(Action action, InputContextType context, const InputSnapshot& input) const {
+    const auto it = m_bindings.find(action);
+    if (it == m_bindings.end()) {
+        return false;
+    }
+
+    for (const auto& binding : it->second) {
+        if (binding.context == context && evaluateBindingHeld(binding, input)) {
+            return true;
         }
     }
     return false;
@@ -160,56 +192,73 @@ bool ActionMap::isActionDoubleTapped(Action action, InputContextType context, co
     return false;
 }
 
-float ActionMap::getAxisValue(Axis axis, InputContextType context, const InputSnapshot& input) const {
-    auto it = m_axisBindings.find(axis);
+AxisSample ActionMap::getAxisSample(Axis axis, InputContextType context, const InputSnapshot& input) const {
+    const auto it = m_axisBindings.find(axis);
     if (it != m_axisBindings.end()) {
         for (const auto& binding : it->second) {
-            if (binding.context == context) {
-                float value = 0.0f;
+            if (binding.context != context) {
+                continue;
+            }
 
-                if (binding.nativeAxis == NativeAxis::MouseX) {
-                    value = static_cast<float>(input.mouseDelta.x);
-                } else if (binding.nativeAxis == NativeAxis::MouseY) {
-                    value = static_cast<float>(input.mouseDelta.y);
-                } else if (binding.nativeAxis == NativeAxis::GamepadLeftStickX) {
-                    if (input.isGamepadConnected()) {
-                        value = input.getGamepadAxis(GLFW_GAMEPAD_AXIS_LEFT_X);
-                    }
-                } else if (binding.nativeAxis == NativeAxis::GamepadLeftStickY) {
-                    if (input.isGamepadConnected()) {
-                        value = input.getGamepadAxis(GLFW_GAMEPAD_AXIS_LEFT_Y);
-                    }
-                } else if (binding.nativeAxis == NativeAxis::GamepadRightStickX) {
-                    if (input.isGamepadConnected()) {
-                        value = input.getGamepadAxis(GLFW_GAMEPAD_AXIS_RIGHT_X);
-                    }
-                } else if (binding.nativeAxis == NativeAxis::GamepadRightStickY) {
-                    if (input.isGamepadConnected()) {
-                        value = input.getGamepadAxis(GLFW_GAMEPAD_AXIS_RIGHT_Y);
-                    }
-                } else if (binding.nativeAxis == NativeAxis::GamepadLeftTrigger) {
-                    if (input.isGamepadConnected()) {
-                        value = input.getGamepadAxis(GLFW_GAMEPAD_AXIS_LEFT_TRIGGER);
-                    }
-                } else if (binding.nativeAxis == NativeAxis::GamepadRightTrigger) {
-                    if (input.isGamepadConnected()) {
-                        value = input.getGamepadAxis(GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER);
-                    }
-                } else if (binding.nativeAxis == NativeAxis::None) {
-                    // Only check keyboard keys when nativeAxis is None (keyboard binding)
-                    if (input.isKeyHeld(binding.positiveKey))
-                        value += 1.0f;
-                    if (input.isKeyHeld(binding.negativeKey))
-                        value -= 1.0f;
-                }
+            float value = 0.0f;
+            InputDevice device = InputDevice::Keyboard;
 
-                if (value != 0.0f) {
-                    return binding.invert ? -value : value;
+            if (binding.nativeAxis == NativeAxis::MouseX) {
+                value = input.mouseDelta.x;
+                device = InputDevice::Mouse;
+            } else if (binding.nativeAxis == NativeAxis::MouseY) {
+                value = input.mouseDelta.y;
+                device = InputDevice::Mouse;
+            } else if (binding.nativeAxis == NativeAxis::GamepadLeftStickX) {
+                device = InputDevice::Gamepad;
+                if (input.isGamepadConnected()) {
+                    value = input.getGamepadAxis(GLFW_GAMEPAD_AXIS_LEFT_X);
                 }
+            } else if (binding.nativeAxis == NativeAxis::GamepadLeftStickY) {
+                device = InputDevice::Gamepad;
+                if (input.isGamepadConnected()) {
+                    value = input.getGamepadAxis(GLFW_GAMEPAD_AXIS_LEFT_Y);
+                }
+            } else if (binding.nativeAxis == NativeAxis::GamepadRightStickX) {
+                device = InputDevice::Gamepad;
+                if (input.isGamepadConnected()) {
+                    value = input.getGamepadAxis(GLFW_GAMEPAD_AXIS_RIGHT_X);
+                }
+            } else if (binding.nativeAxis == NativeAxis::GamepadRightStickY) {
+                device = InputDevice::Gamepad;
+                if (input.isGamepadConnected()) {
+                    value = input.getGamepadAxis(GLFW_GAMEPAD_AXIS_RIGHT_Y);
+                }
+            } else if (binding.nativeAxis == NativeAxis::GamepadLeftTrigger) {
+                device = InputDevice::Gamepad;
+                if (input.isGamepadConnected()) {
+                    value = input.getGamepadAxis(GLFW_GAMEPAD_AXIS_LEFT_TRIGGER);
+                }
+            } else if (binding.nativeAxis == NativeAxis::GamepadRightTrigger) {
+                device = InputDevice::Gamepad;
+                if (input.isGamepadConnected()) {
+                    value = input.getGamepadAxis(GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER);
+                }
+            } else if (binding.nativeAxis == NativeAxis::None) {
+                device = InputDevice::Keyboard;
+                if (input.isKeyHeld(binding.positiveKey)) {
+                    value += 1.0f;
+                }
+                if (input.isKeyHeld(binding.negativeKey)) {
+                    value -= 1.0f;
+                }
+            }
+
+            if (value != 0.0f) {
+                return {binding.invert ? -value : value, device};
             }
         }
     }
-    return 0.0f;
+    return {};
+}
+
+float ActionMap::getAxisValue(Axis axis, InputContextType context, const InputSnapshot& input) const {
+    return getAxisSample(axis, context, input).value;
 }
 
 // Helper to map string to Action

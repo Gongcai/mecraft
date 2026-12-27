@@ -1071,6 +1071,6 @@ void GameManager::shutdown() {
 #endif
     net::ENetTransport::deinitialize();
     m_threadPool.shutdown();
-    m_input.shutdownInputReplay();
+    m_input.shutdown();
     m_window.destroy();
 }

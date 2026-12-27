@@ -2,7 +2,7 @@
 #include <iostream>
 #include <memory>
 
-#include "../src/engine/input/InputContextManager.h"
+#include "../src/player/InputContextManager.h"
 #include "../src/game/states/GameStateMachine.h"
 #include "../src/game/states/SleepingState.h"
 #include "../src/player/ActionMap.h"

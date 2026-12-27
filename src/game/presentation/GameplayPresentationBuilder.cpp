@@ -355,7 +355,7 @@ GameplayPresentationSnapshot GameplayPresentationBuilder::build(ecs::GameplayReg
             glm::vec3 renderRight = cameraRightFromFront(renderFront);
 
             renderCamera.setYawPitch(renderYaw, renderPitch);
-            renderCamera.setFOV(renderFov);
+            (void)renderCamera.setFOV(renderFov);
 
             // Eye position with view bob offsets
             eyePosition = renderPosition + glm::vec3(0.0f, renderEyeHeight + viewBob.verticalOffset, 0.0f);

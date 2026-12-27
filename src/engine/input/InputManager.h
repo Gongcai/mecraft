@@ -1,41 +1,43 @@
-//
-// Created by seawon on 2026/3/18.
-//
-
-#ifndef MECRAFT_INPUTMANAGER_H
-#define MECRAFT_INPUTMANAGER_H
+#pragma once
 
 #ifndef GLFW_INCLUDE_NONE
 #define GLFW_INCLUDE_NONE
 #endif
 #include <GLFW/glfw3.h>
-#include <glm/vec2.hpp>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <vector>
+#include <glm/vec2.hpp>
 
+#include "InputReplay.h"
+
+/// Immutable per-frame snapshot of keyboard, mouse, gamepad, text input, and shared UI drag state.
 struct InputSnapshot {
-    static constexpr size_t kMaxTypedCharsPerFrame = 64;
-    static constexpr double kDefaultDoubleTapTimeout = 0.3; // 双击最大间隔（秒）
+    static constexpr size_t kKeyCount = static_cast<size_t>(GLFW_KEY_LAST) + 1u;
+    static constexpr size_t kMouseButtonCount = static_cast<size_t>(GLFW_MOUSE_BUTTON_LAST) + 1u;
+    static constexpr size_t kGamepadButtonCount = static_cast<size_t>(GLFW_GAMEPAD_BUTTON_LAST) + 1u;
+    static constexpr size_t kGamepadAxisCount = static_cast<size_t>(GLFW_GAMEPAD_AXIS_LAST) + 1u;
+    static constexpr size_t kMaxTypedCharsPerFrame = 64u;
+    static constexpr double kDefaultDoubleTapTimeout = 0.3;
 
-    bool keys[GLFW_KEY_LAST + 1] = {};
-    bool keysJustPressed[GLFW_KEY_LAST + 1] = {};
-    bool keysJustReleased[GLFW_KEY_LAST + 1] = {};
-    bool keysDoubleTapped[GLFW_KEY_LAST + 1] = {}; // 本帧检测到键盘双击
+    std::array<bool, kKeyCount> keys{};
+    std::array<bool, kKeyCount> keysJustPressed{};
+    std::array<bool, kKeyCount> keysJustReleased{};
+    std::array<bool, kKeyCount> keysDoubleTapped{};
 
-    bool mouseButtons[GLFW_MOUSE_BUTTON_LAST + 1] = {};
-    bool mouseButtonsJustPressed[GLFW_MOUSE_BUTTON_LAST + 1] = {};
-    bool mouseButtonsJustReleased[GLFW_MOUSE_BUTTON_LAST + 1] = {};
-    bool mouseButtonsDoubleTapped[GLFW_MOUSE_BUTTON_LAST + 1] = {}; // 本帧检测到鼠标双击
+    std::array<bool, kMouseButtonCount> mouseButtons{};
+    std::array<bool, kMouseButtonCount> mouseButtonsJustPressed{};
+    std::array<bool, kMouseButtonCount> mouseButtonsJustReleased{};
+    std::array<bool, kMouseButtonCount> mouseButtonsDoubleTapped{};
 
     glm::vec2 mousePosition{0.0f, 0.0f};
     glm::vec2 mouseDelta{0.0f, 0.0f};
-    double scrollDelta = 0.0; // >0 = scroll up, <0 = scroll down
+    double scrollDelta = 0.0; // Positive scrolls up, negative scrolls down.
     std::array<uint32_t, kMaxTypedCharsPerFrame> typedChars{};
-    size_t typedCharCount = 0;
+    size_t typedCharCount = 0u;
 
+    /// Shared UI drag payload propagated across input snapshots and replay frames.
     struct UIDragPayload {
         bool active = false;
         int itemId = 0;
@@ -45,54 +47,67 @@ struct InputSnapshot {
     };
     UIDragPayload draggedItem{};
 
-    // Gamepad state (using GLFW gamepad mapping)
+    /// Standard GLFW gamepad button and analog axis states for the active frame.
     struct GamepadState {
         bool connected = false;
 
-        // Button states (15 buttons in GLFW_GAMEPAD standard)
-        bool buttons[GLFW_GAMEPAD_BUTTON_LAST + 1] = {};
-        bool buttonsJustPressed[GLFW_GAMEPAD_BUTTON_LAST + 1] = {};
-        bool buttonsJustReleased[GLFW_GAMEPAD_BUTTON_LAST + 1] = {};
-        bool buttonsDoubleTapped[GLFW_GAMEPAD_BUTTON_LAST + 1] = {};
+        std::array<bool, kGamepadButtonCount> buttons{};
+        std::array<bool, kGamepadButtonCount> buttonsJustPressed{};
+        std::array<bool, kGamepadButtonCount> buttonsJustReleased{};
+        std::array<bool, kGamepadButtonCount> buttonsDoubleTapped{};
 
-        // Analog axes (6 axes: LStickX/Y, RStickX/Y, LT, RT)
-        float axes[GLFW_GAMEPAD_AXIS_LAST + 1] = {};
+        std::array<float, kGamepadAxisCount> axes{};
 
-        // Dead zone configuration
         static constexpr float kStickDeadZone = 0.15f;
         static constexpr float kTriggerThreshold = 0.1f;
     };
     GamepadState gamepad{};
 
+    /// Reports whether the specified GLFW key is held in this snapshot.
     [[nodiscard]] bool isKeyHeld(int key) const;
+    /// Reports whether the specified GLFW key transitioned to pressed during this frame.
     [[nodiscard]] bool isKeyJustPressed(int key) const;
+    /// Reports whether the specified GLFW key transitioned to released during this frame.
     [[nodiscard]] bool isKeyJustReleased(int key) const;
+    /// Reports whether the specified GLFW key triggered a double-tap during this frame.
     [[nodiscard]] bool isKeyDoubleTapped(int key) const;
+
+    /// Reports whether the specified GLFW mouse button is held in this snapshot.
     [[nodiscard]] bool isMouseButtonHeld(int button) const;
+    /// Reports whether the specified GLFW mouse button transitioned to pressed during this frame.
     [[nodiscard]] bool isMouseButtonJustPressed(int button) const;
+    /// Reports whether the specified GLFW mouse button transitioned to released during this frame.
     [[nodiscard]] bool isMouseButtonJustReleased(int button) const;
+    /// Reports whether the specified GLFW mouse button triggered a double-tap during this frame.
     [[nodiscard]] bool isMouseButtonDoubleTapped(int button) const;
 
-    // Gamepad query methods
+    /// Reports whether the primary gamepad is currently connected.
     [[nodiscard]] bool isGamepadConnected() const;
+    /// Reports whether the specified GLFW gamepad button is held in this snapshot.
     [[nodiscard]] bool isGamepadButtonHeld(int button) const;
+    /// Reports whether the specified GLFW gamepad button transitioned to pressed during this frame.
     [[nodiscard]] bool isGamepadButtonJustPressed(int button) const;
+    /// Reports whether the specified GLFW gamepad button transitioned to released during this frame.
     [[nodiscard]] bool isGamepadButtonJustReleased(int button) const;
+    /// Reports whether the specified GLFW gamepad button triggered a double-tap during this frame.
     [[nodiscard]] bool isGamepadButtonDoubleTapped(int button) const;
+    /// Returns the processed analog value for the specified GLFW gamepad axis, or 0.0f if out of range.
     [[nodiscard]] float getGamepadAxis(int axis) const;
 };
 
+/// Collects GLFW input callbacks and gamepad polls, producing a consistent InputSnapshot each frame.
 class InputManager {
 public:
-    enum class ReplayMode { None, Recording, Playback };
+    using ReplayMode = InputReplayController::Mode;
 
 #ifdef MECRAFT_DEBUG
+    /// Per-frame callback counts and execution time diagnostics compiled in debug builds.
     struct DebugEventStats {
-        uint32_t keyEvents = 0;
-        uint32_t mouseButtonEvents = 0;
-        uint32_t cursorPosEvents = 0;
-        uint32_t scrollEvents = 0;
-        uint32_t charEvents = 0;
+        uint32_t keyEvents = 0u;
+        uint32_t mouseButtonEvents = 0u;
+        uint32_t cursorPosEvents = 0u;
+        uint32_t scrollEvents = 0u;
+        uint32_t charEvents = 0u;
         double keyCallbackMs = 0.0;
         double mouseButtonCallbackMs = 0.0;
         double cursorPosCallbackMs = 0.0;
@@ -109,58 +124,107 @@ public:
     };
 #endif
 
-    // 传入 Window 句柄以注册 GLFW 回调
+    InputManager() = default;
+    ~InputManager();
+
+    InputManager(const InputManager&) = delete;
+    InputManager& operator=(const InputManager&) = delete;
+    InputManager(InputManager&&) = delete;
+    InputManager& operator=(InputManager&&) = delete;
+
+    /// Registers GLFW input callbacks for windowHandle without occupying GLFW's window user pointer.
+    /// @param windowHandle Native GLFW window handle, or nullptr to detach.
     void init(GLFWwindow* windowHandle);
 
-    // 每帧调用：刷新状态并生成只读快照
+    /// Detaches GLFW callbacks registered by this instance and flushes any active input recording.
+    void shutdown();
+
+    /// Advances input state for the current frame using glfwGetTime() and updates snapshot().
     void update();
+
+    /// Advances input state using an explicit monotonic timestamp in seconds (primarily for deterministic testing).
+    /// @param nowSeconds Monotonic timestamp in seconds.
+    void updateWithTimestamp(double nowSeconds);
+
+    /// Returns the read-only input snapshot captured by the most recent update.
     [[nodiscard]] const InputSnapshot& snapshot() const;
 
+    /// Configures recording of captured snapshots to path.
     [[nodiscard]] bool configureInputRecording(const std::filesystem::path& path);
+
+    /// Configures deterministic playback from a recorded JSON file at path.
     [[nodiscard]] bool configureInputPlayback(const std::filesystem::path& path);
+
+    /// Activates or deactivates configured recording/playback.
     void setInputReplayActive(bool active);
+
+    /// Flushes active recordings and clears replay state.
     void shutdownInputReplay();
-    [[nodiscard]] bool isInputReplayConfigured() const { return m_replayMode != ReplayMode::None; }
-    [[nodiscard]] bool isInputReplayActive() const { return m_replayActive; }
-    [[nodiscard]] bool isInputPlaybackFinished() const { return m_playbackFinished; }
+
+    [[nodiscard]] bool isInputReplayConfigured() const { return m_replay.isConfigured(); }
+    [[nodiscard]] bool isInputReplayActive() const { return m_replay.isActive(); }
+    [[nodiscard]] bool isInputPlaybackFinished() const { return m_replay.isPlaybackFinished(); }
     [[nodiscard]] double inputReplayActiveSeconds() const;
 
-    // ── 鼠标模式 ──
-    void captureMouse(bool capture); // true → GLFW_CURSOR_DISABLED
-    void resetMouseDelta(); // 重置鼠标位移
+    /// Enables or disables FPS cursor capture (GLFW_CURSOR_DISABLED and raw mouse motion when supported).
+    /// @param capture True to lock and hide the cursor; false to restore normal cursor mode.
+    void captureMouse(bool capture);
 
-    // Shared UI drag payload channel for inventory/other UI systems.
+    /// Resets accumulated mouse/scroll deltas and baselines the cursor position to prevent mode-switch spikes.
+    void resetMouseDelta();
+
+    /// Publishes an active UI drag payload shared with UI renderers and input replay.
     void beginUIDragItem(int itemId, int count, int sourceSlot);
+
+    /// Clears the active UI drag payload.
     void clearUIDragItem();
+
+    /// Returns the current UI drag payload.
     [[nodiscard]] const InputSnapshot::UIDragPayload& getUIDragItem() const;
+
+    /// Injects a synthetic keyboard press/release event through the same edge-latching path as GLFW callbacks.
+    void injectKeyEvent(int key, int action);
+
+    /// Injects a synthetic mouse button press/release event through the same edge-latching path as GLFW callbacks.
+    void injectMouseButtonEvent(int button, int action);
+
+    /// Injects a synthetic cursor position sample in screen coordinates.
+    void injectCursorPosition(double xpos, double ypos);
+
+    /// Injects a synthetic vertical scroll offset sample.
+    void injectScrollOffset(double yoffset);
+
+    /// Injects a synthetic Unicode codepoint typed by the user.
+    void injectCharCodepoint(uint32_t codepoint);
 
 #ifdef MECRAFT_DEBUG
     void resetDebugEventStats() { m_debugEventStats = {}; }
     [[nodiscard]] const DebugEventStats& debugEventStats() const { return m_debugEventStats; }
 #endif
+
 private:
     GLFWwindow* m_handle = nullptr;
 
-    // 键盘状态双缓冲
-    bool m_keys[GLFW_KEY_LAST + 1] = {};
-    bool m_keysPrev[GLFW_KEY_LAST + 1] = {};
-    bool m_keysJustPressed[GLFW_KEY_LAST + 1] = {};
-    bool m_keysJustReleased[GLFW_KEY_LAST + 1] = {};
-
-    // 键盘双击追踪
-    double m_keyLastPressTime[GLFW_KEY_LAST + 1] = {}; // 上次按下时的时间戳
+    // Keyboard state, previous-frame state, and per-frame edge latches so intra-frame press+release pulses are never lost.
+    std::array<bool, InputSnapshot::kKeyCount> m_keys{};
+    std::array<bool, InputSnapshot::kKeyCount> m_keysPrev{};
+    std::array<bool, InputSnapshot::kKeyCount> m_keysPressedSinceUpdate{};
+    std::array<bool, InputSnapshot::kKeyCount> m_keysReleasedSinceUpdate{};
+    std::array<bool, InputSnapshot::kKeyCount> m_keysJustPressed{};
+    std::array<bool, InputSnapshot::kKeyCount> m_keysJustReleased{};
+    std::array<double, InputSnapshot::kKeyCount> m_keyLastPressTime{};
     double m_doubleTapTimeout = InputSnapshot::kDefaultDoubleTapTimeout;
 
-    // 鼠标按键双缓冲
-    bool m_mouseButtons[GLFW_MOUSE_BUTTON_LAST + 1] = {};
-    bool m_mouseButtonsPrev[GLFW_MOUSE_BUTTON_LAST + 1] = {};
-    bool m_mouseButtonsJustPressed[GLFW_MOUSE_BUTTON_LAST + 1] = {};
-    bool m_mouseButtonsJustReleased[GLFW_MOUSE_BUTTON_LAST + 1] = {};
+    // Mouse button state, previous-frame state, and per-frame edge latches.
+    std::array<bool, InputSnapshot::kMouseButtonCount> m_mouseButtons{};
+    std::array<bool, InputSnapshot::kMouseButtonCount> m_mouseButtonsPrev{};
+    std::array<bool, InputSnapshot::kMouseButtonCount> m_mouseButtonsPressedSinceUpdate{};
+    std::array<bool, InputSnapshot::kMouseButtonCount> m_mouseButtonsReleasedSinceUpdate{};
+    std::array<bool, InputSnapshot::kMouseButtonCount> m_mouseButtonsJustPressed{};
+    std::array<bool, InputSnapshot::kMouseButtonCount> m_mouseButtonsJustReleased{};
+    std::array<double, InputSnapshot::kMouseButtonCount> m_mouseButtonLastPressTime{};
 
-    // 鼠标双击追踪
-    double m_mouseButtonLastPressTime[GLFW_MOUSE_BUTTON_LAST + 1] = {};
-
-    // 鼠标位置
+    // Cursor tracking and per-frame accumulated deltas.
     double m_mouseX = 0.0;
     double m_mouseY = 0.0;
     double m_lastMouseX = 0.0;
@@ -172,46 +236,38 @@ private:
     double m_accumScrollY = 0.0;
     bool m_firstMouse = true;
     std::array<uint32_t, InputSnapshot::kMaxTypedCharsPerFrame> m_typedChars{};
-    size_t m_typedCharCount = 0;
+    size_t m_typedCharCount = 0u;
 
     InputSnapshot m_snapshot{};
     InputSnapshot::UIDragPayload m_draggedItem{};
+    InputReplayController m_replay{};
 
-    ReplayMode m_replayMode = ReplayMode::None;
-    bool m_replayActive = false;
-    bool m_playbackFinished = false;
-    bool m_recordingDirty = false;
-    double m_replayActiveStartTime = 0.0;
-    std::filesystem::path m_replayPath;
-    std::vector<InputSnapshot> m_recordedFrames;
-    std::vector<InputSnapshot> m_playbackFrames;
-    size_t m_playbackFrameIndex = 0;
-
-    // Gamepad state tracking (joystick 0 = first gamepad)
-    static constexpr int kGamepadJoystickId = 0; // GLFW_JOYSTICK_1 is actually 0
-    bool m_gamepadButtons[GLFW_GAMEPAD_BUTTON_LAST + 1] = {};
-    bool m_gamepadButtonsPrev[GLFW_GAMEPAD_BUTTON_LAST + 1] = {};
-    bool m_gamepadButtonsJustPressed[GLFW_GAMEPAD_BUTTON_LAST + 1] = {};
-    bool m_gamepadButtonsJustReleased[GLFW_GAMEPAD_BUTTON_LAST + 1] = {};
-    double m_gamepadButtonLastPressTime[GLFW_GAMEPAD_BUTTON_LAST + 1] = {};
-    float m_gamepadAxes[GLFW_GAMEPAD_AXIS_LAST + 1] = {};
+    // Gamepad state tracking for the first joystick slot (GLFW_JOYSTICK_1 == 0).
+    static constexpr int kGamepadJoystickId = GLFW_JOYSTICK_1;
+    std::array<bool, InputSnapshot::kGamepadButtonCount> m_gamepadButtons{};
+    std::array<bool, InputSnapshot::kGamepadButtonCount> m_gamepadButtonsPrev{};
+    std::array<bool, InputSnapshot::kGamepadButtonCount> m_gamepadButtonsJustPressed{};
+    std::array<bool, InputSnapshot::kGamepadButtonCount> m_gamepadButtonsJustReleased{};
+    std::array<double, InputSnapshot::kGamepadButtonCount> m_gamepadButtonLastPressTime{};
+    std::array<float, InputSnapshot::kGamepadAxisCount> m_gamepadAxes{};
     bool m_gamepadConnected = false;
 
 #ifdef MECRAFT_DEBUG
     DebugEventStats m_debugEventStats{};
 #endif
 
+    /// Looks up the registered InputManager bound to a GLFW window handle.
     static InputManager* fromWindow(GLFWwindow* w);
 
-    // Helper for applying dead zone to stick axes
+    /// Rescales an analog stick axis value outside [-deadZone, deadZone] back into [-1, 1].
     static float applyDeadZone(float value, float deadZone);
 
-    // GLFW 回调 (static → 通过 userPointer 转发到实例)
+    /// Updates gamepad button/axis state or clears all gamepad fields on disconnect.
+    void updateGamepadState(double nowSeconds);
+
     static void keyCallback(GLFWwindow* w, int key, int scancode, int action, int mods);
     static void mouseButtonCallback(GLFWwindow* w, int button, int action, int mods);
     static void cursorPosCallback(GLFWwindow* w, double xpos, double ypos);
     static void scrollCallback(GLFWwindow* w, double xoffset, double yoffset);
     static void charCallback(GLFWwindow* w, unsigned int codepoint);
 };
-
-#endif //MECRAFT_INPUTMANAGER_H

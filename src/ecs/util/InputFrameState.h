@@ -15,6 +15,8 @@ struct InputFrameState {
     float horizontalAxis = 0.0f;
     float lookX = 0.0f;
     float lookY = 0.0f;
+    InputDevice lookXSource = InputDevice::Mouse;
+    InputDevice lookYSource = InputDevice::Mouse;
 
     // Action states
     bool jump = false;

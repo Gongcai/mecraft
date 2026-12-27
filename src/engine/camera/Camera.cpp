@@ -1,47 +1,61 @@
-//
-// Created by seawon on 2026/3/18.
-//
-
 #include "Camera.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 
+namespace {
+
+/// Checks whether every component of a 3D vector is finite.
+bool isFiniteVector(const glm::vec3& value) {
+    return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+}
+
+} // namespace
+
 Camera::Camera(glm::vec3 position, float yaw, float pitch)
-    : m_position(position), m_front(0.0f, 0.0f, -1.0f), m_up(0.0f, 1.0f, 0.0f), m_right(1.0f, 0.0f, 0.0f), m_yaw(yaw),
-      m_pitch(pitch) {
+    : m_position(isFiniteVector(position) ? position : glm::vec3{0.0f, 0.0f, 0.0f}),
+      m_yaw(std::isfinite(yaw) ? yaw : -90.0f),
+      m_pitch(std::isfinite(pitch) ? std::clamp(pitch, kMinPitchDegrees, kMaxPitchDegrees) : 0.0f) {
     updateVectors();
 }
 
 void Camera::processMouseMovement(float xOffset, float yOffset) {
-    m_yaw += xOffset * sensitivity;
-    m_pitch += yOffset * sensitivity;
+    if (!std::isfinite(xOffset) || !std::isfinite(yOffset)) {
+        return;
+    }
 
-    // Clamp pitch to avoid gimbal-lock-like flips when looking straight up/down.
-    m_pitch = std::clamp(m_pitch, -89.0f, 89.0f);
+    m_yaw += xOffset * m_sensitivity;
+    m_pitch += yOffset * m_sensitivity;
+
+    // Clamp pitch to prevent the forward direction from becoming collinear with m_worldUp.
+    m_pitch = std::clamp(m_pitch, kMinPitchDegrees, kMaxPitchDegrees);
     updateVectors();
 }
 
 void Camera::setPosition(const glm::vec3& pos) {
+    if (!isFiniteVector(pos)) {
+        return;
+    }
     m_position = pos;
 }
 
 bool Camera::setViewPose(const glm::vec3& position, const glm::vec3& forward, const glm::vec3& up,
                          const float verticalFovDegrees) {
-    const auto finiteVector = [](const glm::vec3& value) {
-        return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
-    };
     constexpr float kMinimumLengthSquared = 1.0e-12f;
-    if (!finiteVector(position) || !finiteVector(forward) || !finiteVector(up) || !std::isfinite(verticalFovDegrees) ||
-        verticalFovDegrees <= 1.0f || verticalFovDegrees >= 179.0f) {
+    if (!isFiniteVector(position) || !isFiniteVector(forward) || !isFiniteVector(up) ||
+        !std::isfinite(verticalFovDegrees) || verticalFovDegrees <= kMinFovDegrees ||
+        verticalFovDegrees >= kMaxFovDegrees) {
         return false;
     }
+
     const float forwardLengthSquared = glm::dot(forward, forward);
     const float upLengthSquared = glm::dot(up, up);
     if (!std::isfinite(forwardLengthSquared) || !std::isfinite(upLengthSquared) ||
         forwardLengthSquared <= kMinimumLengthSquared || upLengthSquared <= kMinimumLengthSquared) {
         return false;
     }
+
     const glm::vec3 normalizedForward = forward / std::sqrt(forwardLengthSquared);
     const glm::vec3 normalizedUp = up / std::sqrt(upLengthSquared);
     glm::vec3 right = glm::cross(normalizedForward, normalizedUp);
@@ -49,9 +63,10 @@ bool Camera::setViewPose(const glm::vec3& position, const glm::vec3& forward, co
     if (!std::isfinite(rightLengthSquared) || rightLengthSquared <= kMinimumLengthSquared) {
         return false;
     }
+
     right /= std::sqrt(rightLengthSquared);
     const glm::vec3 correctedUp = glm::normalize(glm::cross(right, normalizedForward));
-    if (!finiteVector(correctedUp)) {
+    if (!isFiniteVector(correctedUp)) {
         return false;
     }
 
@@ -61,7 +76,7 @@ bool Camera::setViewPose(const glm::vec3& position, const glm::vec3& forward, co
     m_up = correctedUp;
     m_yaw = glm::degrees(std::atan2(m_front.z, m_front.x));
     m_pitch = glm::degrees(std::atan2(m_front.y, std::sqrt(m_front.x * m_front.x + m_front.z * m_front.z)));
-    fov = verticalFovDegrees;
+    m_fov = verticalFovDegrees;
     return true;
 }
 
@@ -69,8 +84,16 @@ glm::mat4 Camera::getViewMatrix() const {
     return glm::lookAt(m_position, m_position + m_front, m_up);
 }
 
-glm::mat4 Camera::getProjectionMatrix(float aspect) const {
-    return glm::perspective(glm::radians(fov), aspect, nearPlane, farPlane);
+std::optional<glm::mat4> Camera::tryGetProjectionMatrix(const float aspect) const {
+    if (!std::isfinite(aspect) || aspect <= 0.0f) {
+        return std::nullopt;
+    }
+    return glm::perspective(glm::radians(m_fov), aspect, m_nearPlane, m_farPlane);
+}
+
+glm::mat4 Camera::getProjectionMatrix(const float aspect) const {
+    assert(std::isfinite(aspect) && aspect > 0.0f && "Camera::getProjectionMatrix requires a finite positive aspect");
+    return glm::perspective(glm::radians(m_fov), aspect, m_nearPlane, m_farPlane);
 }
 
 glm::vec3 Camera::getPosition() const {
@@ -97,69 +120,72 @@ float Camera::getPitch() const {
     return m_pitch;
 }
 
-PhysicsInfo Camera::getPickRay() const {
-
+CameraRay Camera::getViewRay() const {
     return {m_position, m_front};
 }
 
 float Camera::getFOV() const {
-    return fov;
+    return m_fov;
 }
 
 float Camera::getNear() const {
-    return nearPlane;
+    return m_nearPlane;
 }
 
 float Camera::getFar() const {
-    return farPlane;
+    return m_farPlane;
 }
 
 float Camera::getSensitivity() const {
-    return sensitivity;
+    return m_sensitivity;
 }
 
-void Camera::setFOV(float newFov) {
-    // Keep FOV within a sensible range (1..179 degrees)
-    if (newFov < 1.0f)
-        newFov = 1.0f;
-    if (newFov > 179.0f)
-        newFov = 179.0f;
-    this->fov = newFov;
+bool Camera::setFOV(const float newFov) {
+    if (!std::isfinite(newFov) || newFov <= kMinFovDegrees || newFov >= kMaxFovDegrees) {
+        return false;
+    }
+    m_fov = newFov;
+    return true;
 }
 
-void Camera::setNear(float newNear) {
-    // near must be positive and less than farPlane
-    if (newNear <= 0.0f)
-        newNear = 0.001f;
-    if (newNear >= farPlane)
-        newNear = farPlane * 0.5f;
-    this->nearPlane = newNear;
+bool Camera::setNear(const float newNear) {
+    if (!std::isfinite(newNear) || newNear <= 0.0f || newNear >= m_farPlane) {
+        return false;
+    }
+    m_nearPlane = newNear;
+    return true;
 }
 
-void Camera::setFar(float newFar) {
-    // far must be greater than nearPlane
-    if (newFar <= nearPlane)
-        newFar = nearPlane + 1.0f;
-    this->farPlane = newFar;
+bool Camera::setFar(const float newFar) {
+    if (!std::isfinite(newFar) || newFar <= m_nearPlane) {
+        return false;
+    }
+    m_farPlane = newFar;
+    return true;
 }
 
-void Camera::setSensitivity(float newSensitivity) {
-    // sensitivity should be positive
-    if (newSensitivity <= 0.0f)
-        newSensitivity = 0.0001f;
-    this->sensitivity = newSensitivity;
+bool Camera::setSensitivity(const float newSensitivity) {
+    if (!std::isfinite(newSensitivity) || newSensitivity <= 0.0f) {
+        return false;
+    }
+    m_sensitivity = newSensitivity;
+    return true;
 }
 
-void Camera::setYawPitch(float yaw, float pitch) {
+void Camera::setYawPitch(const float yaw, const float pitch) {
+    if (!std::isfinite(yaw) || !std::isfinite(pitch)) {
+        return;
+    }
     m_yaw = yaw;
-    m_pitch = std::clamp(pitch, -89.0f, 89.0f);
+    m_pitch = std::clamp(pitch, kMinPitchDegrees, kMaxPitchDegrees);
     updateVectors();
 }
 
 void Camera::updateVectors() {
-
-    const glm::vec3 front = {cos(glm::radians(m_yaw)) * cos(glm::radians(m_pitch)), sin(glm::radians(m_pitch)),
-                             sin(glm::radians(m_yaw)) * cos(glm::radians(m_pitch))};
+    const float yawRadians = glm::radians(m_yaw);
+    const float pitchRadians = glm::radians(m_pitch);
+    const float cosPitch = std::cos(pitchRadians);
+    const glm::vec3 front{std::cos(yawRadians) * cosPitch, std::sin(pitchRadians), std::sin(yawRadians) * cosPitch};
 
     m_front = glm::normalize(front);
     m_right = glm::normalize(glm::cross(m_front, m_worldUp));

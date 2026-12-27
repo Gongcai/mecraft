@@ -3,10 +3,14 @@
 #include "../../Diagnostics.h"
 
 #include <GLFW/glfw3.h>
+#include <cstdint>
 #include <iostream>
 
 namespace {
 
+uint32_t g_glfwPlatformRefCount = 0u;
+
+/// Logs GLFW error diagnostics to stderr.
 void glfwErrorCallback(int error, const char* description) {
     MECRAFT_LOG_STREAM(std::cerr << "GLFW error " << error << ": " << (description != nullptr ? description : "unknown")
                                  << "\n");
@@ -14,19 +18,31 @@ void glfwErrorCallback(int error, const char* description) {
 
 } // namespace
 
+Window::~Window() {
+    destroy();
+}
+
 bool Window::initializePlatform() {
-    glfwSetErrorCallback(glfwErrorCallback);
-    if (!glfwInit()) {
-        const char* description = nullptr;
-        const int error = glfwGetError(&description);
-        MECRAFT_LOG_STREAM(std::cerr << "Failed to initialize GLFW");
-        if (error != GLFW_NO_ERROR) {
-            MECRAFT_LOG_STREAM(std::cerr << " (" << error << ": " << (description != nullptr ? description : "unknown")
-                                         << ")");
-        }
-        MECRAFT_LOG_STREAM(std::cerr << "\n");
-        return false;
+    if (m_platformInitialized) {
+        return true;
     }
+
+    if (g_glfwPlatformRefCount == 0u) {
+        glfwSetErrorCallback(glfwErrorCallback);
+        if (!glfwInit()) {
+            const char* description = nullptr;
+            const int error = glfwGetError(&description);
+            MECRAFT_LOG_STREAM(std::cerr << "Failed to initialize GLFW");
+            if (error != GLFW_NO_ERROR) {
+                MECRAFT_LOG_STREAM(std::cerr << " (" << error << ": "
+                                             << (description != nullptr ? description : "unknown") << ")");
+            }
+            MECRAFT_LOG_STREAM(std::cerr << "\n");
+            return false;
+        }
+    }
+
+    ++g_glfwPlatformRefCount;
     m_platformInitialized = true;
     return true;
 }
@@ -36,8 +52,13 @@ bool Window::create(const int width, const int height, const char* title) {
         MECRAFT_LOG_STREAM(std::cerr << "Window creation requires an initialized platform and no existing window\n");
         return false;
     }
-    m_window = glfwCreateWindow(width, height, title, NULL, NULL);
-    if (m_window == NULL) {
+    if (width <= 0 || height <= 0 || title == nullptr) {
+        MECRAFT_LOG_STREAM(std::cerr << "Window creation requires positive dimensions and a non-null title\n");
+        return false;
+    }
+
+    m_window = glfwCreateWindow(width, height, title, nullptr, nullptr);
+    if (m_window == nullptr) {
         const char* description = nullptr;
         const int error = glfwGetError(&description);
         MECRAFT_LOG_STREAM(std::cerr << "Failed to create GLFW window");
@@ -48,11 +69,7 @@ bool Window::create(const int width, const int height, const char* title) {
         MECRAFT_LOG_STREAM(std::cerr << "\n");
         return false;
     }
-    int framebufferWidth = width;
-    int framebufferHeight = height;
-    glfwGetFramebufferSize(m_window, &framebufferWidth, &framebufferHeight);
-    m_width = framebufferWidth > 0 ? framebufferWidth : width;
-    m_height = framebufferHeight > 0 ? framebufferHeight : height;
+
     glfwGetWindowPos(m_window, &m_windowedX, &m_windowedY);
     glfwGetWindowSize(m_window, &m_windowedWidth, &m_windowedHeight);
     m_fullscreen = false;
@@ -65,43 +82,53 @@ void Window::destroy() {
         m_window = nullptr;
     }
 
-    m_width = 0;
-    m_height = 0;
     m_windowedX = 0;
     m_windowedY = 0;
     m_windowedWidth = 0;
     m_windowedHeight = 0;
     m_fullscreen = false;
+
     if (m_platformInitialized) {
-        glfwTerminate();
         m_platformInitialized = false;
+        if (g_glfwPlatformRefCount > 0u) {
+            --g_glfwPlatformRefCount;
+            if (g_glfwPlatformRefCount == 0u) {
+                glfwTerminate();
+            }
+        }
     }
 }
 
 bool Window::shouldClose() const {
-    return glfwWindowShouldClose(m_window);
+    if (m_window == nullptr) {
+        return true;
+    }
+    return glfwWindowShouldClose(m_window) == GLFW_TRUE;
 }
 
 void Window::pollEvents() {
+    if (!m_platformInitialized) {
+        return;
+    }
     glfwPollEvents();
 }
 
 Window::WindowSize Window::getWindowSize() const {
     if (m_window == nullptr) {
-        return {m_windowedWidth, m_windowedHeight};
+        return {0, 0};
     }
-    int windowWidth = m_windowedWidth;
-    int windowHeight = m_windowedHeight;
+    int windowWidth = 0;
+    int windowHeight = 0;
     glfwGetWindowSize(m_window, &windowWidth, &windowHeight);
     return {windowWidth, windowHeight};
 }
 
 Window::FramebufferSize Window::getFramebufferSize() const {
     if (m_window == nullptr) {
-        return {m_width, m_height};
+        return {0, 0};
     }
-    int framebufferWidth = m_width;
-    int framebufferHeight = m_height;
+    int framebufferWidth = 0;
+    int framebufferHeight = 0;
     glfwGetFramebufferSize(m_window, &framebufferWidth, &framebufferHeight);
     return {framebufferWidth, framebufferHeight};
 }
@@ -116,10 +143,16 @@ int Window::getHeight() const {
 
 float Window::getAspectRatio() const {
     const FramebufferSize size = getFramebufferSize();
-    return static_cast<float>(size.width) / static_cast<float>(size.height > 0 ? size.height : 1);
+    if (size.width <= 0 || size.height <= 0) {
+        return 0.0f;
+    }
+    return static_cast<float>(size.width) / static_cast<float>(size.height);
 }
 
 void Window::setTitle(const std::string& title) const {
+    if (m_window == nullptr) {
+        return;
+    }
     glfwSetWindowTitle(m_window, title.c_str());
 }
 
@@ -151,6 +184,7 @@ bool Window::setFullscreen(const bool enabled) {
         glfwSetWindowMonitor(m_window, nullptr, m_windowedX, m_windowedY, m_windowedWidth, m_windowedHeight,
                              GLFW_DONT_CARE);
     }
+
     const int error = glfwGetError(nullptr);
     m_fullscreen = glfwGetWindowMonitor(m_window) != nullptr;
     return error == GLFW_NO_ERROR && m_fullscreen == enabled;

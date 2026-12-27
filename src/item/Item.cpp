@@ -1,4 +1,5 @@
 #include "Item.h"
+#include "Diagnostics.h"
 #include "Paths.h"
 #include "../world/fluid/FluidRegistry.h"
 
@@ -348,7 +349,8 @@ bool ItemRegistry::init() {
         }
     }
 
-    if (s_idRegistry.size() == 0 || s_idRegistry.getNamespacedId(RUNTIME_ID_NULL) != NamespacedId("minecraft", "air")) {
+    const NamespacedId* const airEntry = s_idRegistry.tryGetNamespacedId(RUNTIME_ID_NULL);
+    if (s_idRegistry.size() == 0 || airEntry == nullptr || *airEntry != NamespacedId("minecraft", "air")) {
         std::cerr << "items.json must register minecraft:air as RuntimeId 0.\n";
         s_initializing = false;
         return false;
@@ -360,7 +362,7 @@ bool ItemRegistry::init() {
 
     for (size_t i = 0; i < s_items.size(); ++i) {
         s_items[i] = ItemDef{};
-        s_items[i].namespacedId = s_idRegistry.getNamespacedId(static_cast<ItemID>(i));
+        s_items[i].namespacedId = getNamespacedId(static_cast<ItemID>(i));
         s_itemIconTextureNames[i] = "unknown";
         s_items[i].iconTextureName = s_itemIconTextureNames[i].c_str();
         s_items[i].maxStack = 0;
@@ -372,7 +374,7 @@ bool ItemRegistry::init() {
     // Build idLookup
     s_idLookup.clear();
     for (size_t i = 0; i < s_idRegistry.size(); ++i) {
-        s_idLookup[s_idRegistry.getNamespacedId(static_cast<ItemID>(i))] = static_cast<ItemID>(i);
+        s_idLookup[getNamespacedId(static_cast<ItemID>(i))] = static_cast<ItemID>(i);
     }
 
     auto ensureUnknownIconStorage = [&](const ItemID itemId) {
@@ -392,7 +394,7 @@ bool ItemRegistry::init() {
         }
 
         ItemDef& itemDef = s_items[itemId];
-        itemDef.namespacedId = s_idRegistry.getNamespacedId(itemId);
+        itemDef.namespacedId = getNamespacedId(itemId);
         itemDef.iconTextureName = s_itemIconTextureNames[itemId].c_str();
         itemDef.maxStack = 64;
         itemDef.iconItemId = itemId;
@@ -451,7 +453,7 @@ bool ItemRegistry::init() {
         }
 
         ItemDef def = s_items[id];
-        def.namespacedId = s_idRegistry.getNamespacedId(id);
+        def.namespacedId = getNamespacedId(id);
 
         if (itemJson.contains("iconTexture") && itemJson["iconTexture"].is_string()) {
             s_itemIconTextureNames[id] = itemJson["iconTexture"].get<std::string>();
@@ -664,7 +666,12 @@ bool ItemRegistry::tryGetId(const NamespacedId& namespacedId, ItemID& outId) {
 }
 
 const NamespacedId& ItemRegistry::getNamespacedId(ItemID runtimeId) {
-    return s_idRegistry.getNamespacedId(runtimeId);
+    if (const NamespacedId* const found = s_idRegistry.tryGetNamespacedId(runtimeId); found != nullptr) {
+        return *found;
+    }
+    MECRAFT_LOG_STREAM(std::cerr << "[ItemRegistry] Out-of-range item runtimeId: " << runtimeId << '\n');
+    static const NamespacedId kUnknownItem("minecraft", "unknown");
+    return kUnknownItem;
 }
 
 void ItemRegistry::registerBlockItem(BlockID blockId, ItemID itemId) {

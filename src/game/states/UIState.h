@@ -6,7 +6,7 @@
 #include "../../ui/core/UIInputAdapter.h"
 #include "../../ui/screens/PauseMenuScreen.h"
 #include "../../ui/screens/SettingsScreen.h"
-#include "engine/input/InputContextManager.h"
+#include "player/InputContextManager.h"
 #include "ui/core/UIRenderer.h"
 
 /// G6: UIState uses UIStateContext — only UI-relevant dependencies.

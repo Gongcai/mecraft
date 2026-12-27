@@ -12,7 +12,7 @@
 
 #include "../states/GameStateMachine.h"
 #include "../states/IGameState.h"
-#include "engine/input/InputContextManager.h"
+#include "player/InputContextManager.h"
 #include "BlockEntityInventoryStore.h"
 #include "ContainerBehaviorRegistry.h"
 #include "InventoryStateContext.h"

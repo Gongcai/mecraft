@@ -5,7 +5,7 @@
 #include <glm/vec3.hpp>
 
 #include "../src/ecs/GameplayRegistry.h"
-#include "../src/engine/input/InputContextManager.h"
+#include "../src/player/InputContextManager.h"
 #include "../src/game/inventory/ContainerBehaviorRegistry.h"
 #include "../src/game/inventory/ContainerStateFactory.h"
 #include "../src/game/inventory/DataDrivenContainerState.h"

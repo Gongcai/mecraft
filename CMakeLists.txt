@@ -271,7 +271,7 @@ set(SRC_SCENE
 set(SRC_ENGINE
         src/engine/camera/Camera.cpp
         src/engine/input/InputManager.cpp
-        src/engine/input/InputContextManager.cpp
+        src/engine/input/InputReplay.cpp
         src/engine/platform/Window.cpp
         src/engine/platform/Time.cpp
         src/engine/registry/IdRegistry.cpp
@@ -691,6 +691,7 @@ set(SRC_ECS
 # [其他子系统]
 set(SRC_PLAYER
         src/player/ActionMap.cpp
+        src/player/InputContextManager.cpp
         src/player/Inventory.cpp
 )
 set(SRC_PHYSICS src/physics/PhysicsSystem.cpp)
@@ -1262,6 +1263,7 @@ if(MECRAFT_BUILD_TESTS)
     add_mecraft_test(smelting_system_test tests/smelting_system_test.cpp)
     add_mecraft_test(inventory_panel_control_test tests/inventory_panel_control_test.cpp)
     add_mecraft_test(creative_inventory_panel_control_test tests/creative_inventory_panel_control_test.cpp)
+    add_mecraft_test(engine_core_test tests/engine_core_test.cpp)
     add_mecraft_test(inventory_drag_logic_test tests/inventory_drag_logic_test.cpp)
     add_mecraft_test(ui_renderer_scheduler_test tests/ui_renderer_scheduler_test.cpp)
     add_mecraft_test(ui_widget_scene_test tests/ui_widget_scene_test.cpp)

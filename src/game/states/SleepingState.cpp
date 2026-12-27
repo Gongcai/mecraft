@@ -1,7 +1,7 @@
 #include "SleepingState.h"
 
 #include "GameStateMachine.h"
-#include "engine/input/InputContextManager.h"
+#include "player/InputContextManager.h"
 #include "engine/input/InputManager.h"
 #include "../../world/World.h"
 

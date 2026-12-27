@@ -66,11 +66,13 @@ Gameplay ToggleViewMode Gamepad BACK Pressed -
 # UI Context - Menu navigation
 # ============================================================
 
-# Menu / Cancel - Escape / Gamepad B
+# Menu / Cancel / Inventory close - Escape / E / Gamepad B / Y
 UI Menu Keyboard ESCAPE Pressed -
 UI Menu Gamepad B Pressed -
 UI Cancel Keyboard ESCAPE Pressed -
 UI Cancel Gamepad B Pressed -
+UI Inventory Keyboard E Pressed -
+UI Inventory Gamepad Y Pressed -
 
 # UI Click - Mouse buttons / Gamepad A (confirm)
 UI UIPrimaryClick Mouse LEFT Pressed -

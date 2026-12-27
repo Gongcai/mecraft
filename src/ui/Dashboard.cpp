@@ -703,18 +703,27 @@ void Dashboard::showCameraStats(Camera& camera) {
         ImGui::Text("FOV: %.2f", camera.getFOV());
         ImGui::SameLine();
         static float fov = camera.getFOV();
-        if (ImGui::SliderFloat("##FOV", &fov, 30.0f, 120.0f))
-            camera.setFOV(fov);
+        if (ImGui::SliderFloat("##FOV", &fov, 30.0f, 120.0f)) {
+            if (!camera.setFOV(fov)) {
+                fov = camera.getFOV();
+            }
+        }
         ImGui::Text("Near: %.2f", camera.getNear());
         ImGui::SameLine();
         static float near = camera.getNear();
-        if (ImGui::SliderFloat("##Near", &near, 0.0f, 100.0f))
-            camera.setNear(near);
+        if (ImGui::SliderFloat("##Near", &near, 0.01f, 100.0f)) {
+            if (!camera.setNear(near)) {
+                near = camera.getNear();
+            }
+        }
         ImGui::Text("Far: %.2f", camera.getFar());
         ImGui::SameLine();
         static float far = camera.getFar();
-        if (ImGui::SliderFloat("##Far", &far, 0.0f, 100.0f))
-            camera.setFar(far);
+        if (ImGui::SliderFloat("##Far", &far, 1.0f, 1000.0f)) {
+            if (!camera.setFar(far)) {
+                far = camera.getFar();
+            }
+        }
     }
 }
 

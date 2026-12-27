@@ -617,7 +617,7 @@ void BlockRegistry::init(const BlockTextureLibrary* blockTextures) {
         }
 
         BlockDef def = s_blocks[id];
-        def.namespacedId = s_idRegistry.getNamespacedId(id);
+        def.namespacedId = getNamespacedId(id);
         def.renderShape = BlockRenderShape::Cube;
         def.renderLayer = BlockRenderLayer::Opaque;
         def.cutoutDistanceCull = true;
@@ -1390,7 +1390,13 @@ bool BlockRegistry::tryGetId(const NamespacedId& namespacedId, BlockID& outId) {
 }
 
 const NamespacedId& BlockRegistry::getNamespacedId(BlockID runtimeId) {
-    return s_idRegistry.getNamespacedId(resolveDefinitionBlockId(runtimeId));
+    const BlockID resolved = resolveDefinitionBlockId(runtimeId);
+    if (const NamespacedId* const found = s_idRegistry.tryGetNamespacedId(resolved); found != nullptr) {
+        return *found;
+    }
+    MECRAFT_LOG_STREAM(std::cerr << "[BlockRegistry] Out-of-range block runtimeId: " << runtimeId << '\n');
+    static const NamespacedId kUnknownBlock("minecraft", "unknown");
+    return kUnknownBlock;
 }
 
 void BlockRegistry::printAllBlocks() {

@@ -1279,7 +1279,7 @@ RenderScene::buildFrameContext(const IWorldView& worldView, const Camera& camera
 
     // Frame timing
     ctx.frameIndex = frameClock.has_value() ? frameClock->frameIndex : Time::getFrameIndex();
-    ctx.deltaTime = frameClock.has_value() ? frameClock->deltaTimeSeconds : static_cast<float>(Time::deltaTime);
+    ctx.deltaTime = frameClock.has_value() ? frameClock->deltaTimeSeconds : static_cast<float>(Time::getDeltaTime());
     const double gameTime = frameClock.has_value() ? frameClock->animationTimeSeconds : Time::getGameTime();
     const double visualTime = frameClock.has_value() ? frameClock->shaderTimeSeconds : Time::getRawTime();
     ctx.animationTime = static_cast<float>(std::fmod(gameTime, 16.0));
