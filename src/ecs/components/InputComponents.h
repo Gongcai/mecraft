@@ -13,6 +13,16 @@ struct MoveIntentComponent {
     bool toggleFlightMode = false;
 };
 
+/// Per-player toggle control mode configuration and transient latch/edge tracking state.
+struct PlayerControlSettingsComponent {
+    bool toggleSprint = false;
+    bool toggleCrouch = false;
+    bool sprintToggleLatched = false;
+    bool crouchToggleLatched = false;
+    bool prevSprintInput = false;
+    bool prevCrouchInput = false;
+};
+
 struct LookIntentComponent {
     float deltaX = 0.0f; // horizontal mouse delta
     float deltaY = 0.0f; // vertical mouse delta
@@ -20,8 +30,8 @@ struct LookIntentComponent {
 
 struct HotbarIntentComponent {
     bool slotSelected[9] = {}; // Hotbar1~9 triggered
-    bool scrollUp = false;
-    bool scrollDown = false;
+    float scrollDelta = 0.0f; // Exact wheel delta for this fixed tick.
+    float scrollAccumulator = 0.0f; // Persistent fractional wheel accumulator carried across ticks.
 };
 
 struct BlockActionIntentComponent {

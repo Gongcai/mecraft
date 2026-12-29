@@ -9,7 +9,16 @@
 #include "GameplayServices.h"
 #include "util/GameTickClock.h"
 
+namespace app {
+struct ControlSettings;
+}
+
 namespace ecs {
+
+/// Applies sanitized control settings to every local player entity in the registry.
+/// @param registry ECS registry containing local player components.
+/// @param settings Control settings to apply; numeric values are clamped before use.
+void applyControlSettingsToRegistry(entt::registry& registry, const app::ControlSettings& settings);
 
 class GameplayScene {
 public:
@@ -30,6 +39,9 @@ public:
 
     /// Create the local player entity and attach intent components.
     void initLocalPlayer(const glm::vec3& spawnPos);
+
+    /// Apply control settings to the local player's camera, view bob, and toggle input modes.
+    void applyControlSettings(const app::ControlSettings& settings);
 
     /// Drive the 60 Hz fixed-step systems.
     void runFixedUpdate(float dt);

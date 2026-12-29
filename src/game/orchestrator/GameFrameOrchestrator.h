@@ -10,6 +10,7 @@
 
 class GameSession;
 class InputManager;
+class InputContextManager;
 class GameplayRenderRuntime;
 class Window;
 class AudioListenerSyncSystem;
@@ -30,6 +31,12 @@ public:
     /// @return true if quit-to-menu was requested
     bool runFixedUpdate(GameSession& session, InputManager& input, GameplayRenderRuntime* renderRuntime,
                         double fixedStep, double& accumulator);
+
+    /// Advances render-rate input handling: UI/pause state updates and zero-lag local mouse look.
+    /// Clears latched fixed-tick edges while UI/pause contexts own input per render frame.
+    /// @param frameTime Render-frame elapsed seconds.
+    void updatePerFrameInput(GameSession& session, InputManager& input, InputContextManager& contextManager,
+                             float frameTime);
 
     /// Update audio listener position/orientation from player state.
     void syncAudioListener(AudioListenerSyncSystem& audioSync, float deltaTime, GameSession& session);

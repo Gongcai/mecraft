@@ -71,7 +71,9 @@ GameplayPipeline::GameplayPipeline(const GameplayPipelineProfile profile) {
 }
 
 void GameplayPipeline::buildClientFixedUpdateSystems() {
-    // Input and player state.
+    // Input and player state. InputSamplingSystem applies the local camera look orientation
+    // so PlayerIntentBuildSystem builds wish direction and BlockTargetSystem raycasts with
+    // the current camera basis.
     addFixedUpdateSystem<InputSamplingSystem>();
     addFixedUpdateSystem<PlayerIntentBuildSystem>();
     addFixedUpdateSystem<MobAISystem>();

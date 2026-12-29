@@ -109,7 +109,14 @@ int main() {
     cameraInterpolation.previousFov = 75.0f;
     cameraInterpolation.initialized = true;
 
-    raw.emplace<ecs::ViewBobComponent>(player);
+    auto& viewBob = raw.emplace<ecs::ViewBobComponent>(player);
+    viewBob.previousVerticalOffset = 0.04f;
+    viewBob.verticalOffset = 0.20f;
+    viewBob.previousHorizontalOffset = -0.02f;
+    viewBob.horizontalOffset = 0.02f;
+    auto& fallRoll = raw.emplace<ecs::FallRollComponent>(player);
+    fallRoll.previousRadians = 0.0f;
+    fallRoll.currentRadians = 0.04f;
     raw.emplace<ecs::PhysicsBodyComponent>(player);
     raw.emplace<ecs::MoveIntentComponent>(player);
     raw.emplace<ecs::InventoryDataComponent>(player);
@@ -196,11 +203,21 @@ int main() {
     GameplayPresentationBuilder builder;
     const GameplayPresentationSnapshot snap = builder.build(registry, cameraController, worldView, 0.25f);
 
-    require(near(snap.eyePosition.x, 1.0f), "eye position should interpolate x");
-    require(near(snap.eyePosition.y, 12.5f), "eye position should interpolate position and eye height");
-    require(near(snap.renderCamera.getYaw(), 355.0f), "yaw should interpolate across zero degrees");
-    require(near(snap.renderCamera.getPitch(), 5.0f), "pitch should interpolate linearly");
+    const float expectedHorizontalBob = -0.01f;
+    const float yawRad = glm::radians(10.0f);
+    const glm::vec3 expectedRight = glm::normalize(glm::vec3(-std::sin(yawRad), 0.0f, std::cos(yawRad)));
+    require(near(snap.eyePosition.x, 1.0f + expectedRight.x * expectedHorizontalBob),
+            "eye position should interpolate x and horizontal view bob");
+    require(near(snap.eyePosition.z, expectedRight.z * expectedHorizontalBob),
+            "eye position should interpolate horizontal view bob along camera right");
+    require(near(snap.eyePosition.y, 12.58f),
+            "eye position should interpolate position, eye height, and vertical view bob");
+    require(near(snap.renderCamera.getYaw(), 10.0f),
+            "local player yaw should use real-time orientation without fixed-tick lag");
+    require(near(snap.renderCamera.getPitch(), 20.0f),
+            "local player pitch should use real-time orientation without fixed-tick lag");
     require(near(snap.renderCamera.getFOV(), 80.0f), "FOV should interpolate linearly");
+    require(near(snap.fallRollRadians, 0.01f), "fall roll should interpolate linearly");
 
     static_assert(std::is_same_v<decltype(snap.renderScene), renderer::contracts::GameplayRenderSnapshot>);
     const auto& renderSnapshot = snap.renderScene;

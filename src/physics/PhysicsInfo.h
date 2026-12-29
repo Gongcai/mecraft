@@ -38,6 +38,10 @@ struct PhysicsBody {
     bool hitWall = false;
     bool isFullySubmerged = false;
     bool isEyesInWater = false;
+    float coyoteTimeRemaining = 0.0f; // Remaining grace time after leaving ground where a jump is still allowed, in seconds.
+    float jumpBufferRemaining = 0.0f; // Remaining time during which an earlier jump press is buffered before landing, in seconds.
+    bool wasJumpHeld = false; // Jump input state from the previous tick, used to detect fresh presses.
+    float lastStepUpLift = 0.0f; // Vertical lift applied by step-up resolution during the latest tick, in meters.
 };
 
 struct MoveIntent {
@@ -49,26 +53,32 @@ struct MoveIntent {
 };
 
 struct PhysicsTuning {
-    float gravity = 20.0f;
-    float jumpSpeed = 8.5f;
+    float gravity = 30.0f;
+    float jumpSpeed = 9.0f;
     float moveSpeed = 4.5f;
     float stepHeight = 0.6f;
     float sprintMultiplier = 1.3f;
-    float groundAcceleration = 45.0f;
-    float airAcceleration = 14.0f;
+    float crouchSpeedMultiplier = 0.35f; // Crouch horizontal speed relative to moveSpeed, independent of sprint speed.
+    float groundAcceleration = 58.0f;
+    float airAcceleration = 24.0f;
     float waterAcceleration = 18.0f;
-    float flyingAcceleration = 40.0f;
-    float airControl = 0.35f;
-    float groundFriction = 10.0f;
+    float flyingSpeed = 10.5f; // Horizontal creative flight speed in meters per second.
+    float flyingVerticalSpeed = 7.5f; // Ascent and descent target speed during creative flight in meters per second.
+    float flyingAcceleration = 80.0f;
+    float airControl = 0.5f;
+    float groundFriction = 36.0f;
     float groundDamping = 0.0f;
-    float airDrag = 1.0f;
-    float flyingDrag = 4.0f;
+    float airDrag = 1.0f; // Horizontal air drag applied while airborne; vertical motion is governed by gravity.
+    float flyingDrag = 6.0f; // Horizontal damping applied on input release during creative flight.
     float terminalVelocity = 30.0f;
+    float coyoteTimeSeconds = 0.09f; // Grace window after walking off a ledge during which jumping remains valid.
+    float jumpBufferSeconds = 0.10f; // Duration a fresh jump press stays buffered while airborne.
 
     float waterBuoyancyScale = 1.0f; // Buoyant acceleration relative to gravity at full submersion.
     float waterDrag = 6.0f;
     float swimSpeed = 3.2f;
-    float swimVerticalAccel = 24.0f;
+    float swimVerticalAccel = 40.0f; // Acceleration used to approach target swim vertical speed.
+    float swimUpwardSpeed = 4.5f; // Target upward swim speed while jump is held in meaningful immersion.
     float waterFlowPush = 18.0f;
 };
 

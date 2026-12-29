@@ -5,6 +5,7 @@
 
 #include "../core/UIScene.h"
 #include "../core/Tween.h"
+#include "../../app/AppSettings.h"
 
 class UIPanel;
 class UIText;
@@ -29,6 +30,9 @@ public:
     void setWindow(Window* window) { m_window = window; }
     void setPresentationController(PresentationController* controller) { m_presentationController = controller; }
     void setRenderDistanceSetter(std::function<void(int)> setter) { m_renderDistanceSetter = std::move(setter); }
+    void setControlSettingsSetter(std::function<void(const app::ControlSettings&)> setter) {
+        m_controlSettingsSetter = std::move(setter);
+    }
 
     void layout(const UIRenderContext& ctx) override;
     void updateAnimations(float dt) override;
@@ -70,12 +74,17 @@ private:
     // Helper to create a section header
     void addSectionHeader(UIWidget* parent, GameResources& resources, const std::string& text);
 
+    // Persist current control settings and push them to the live gameplay session.
+    void applyControlSettingsAndSave();
+
     RenderScene* m_renderScene = nullptr;
     World* m_world = nullptr;
     Window* m_window = nullptr;
     PresentationController* m_presentationController = nullptr;
     RhiDevice* m_rhiDevice = nullptr;
     std::function<void(int)> m_renderDistanceSetter;
+    std::function<void(const app::ControlSettings&)> m_controlSettingsSetter;
+    app::ControlSettings m_controlSettings;
 
     UIPanel* m_overlay = nullptr;
     UIText* m_title = nullptr;

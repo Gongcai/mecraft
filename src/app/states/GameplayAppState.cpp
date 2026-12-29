@@ -46,6 +46,7 @@ bool GameplayAppState::beginValidation() {
 void GameplayAppState::onEnter() {
     if (m_game && m_game->isInitialized()) {
         m_deps.input.captureMouse(true);
+        m_deps.input.clearPendingFixedEdges();
         if (m_deps.beginGameplayInputReplay) {
             m_deps.beginGameplayInputReplay();
         }
@@ -77,6 +78,7 @@ void GameplayAppState::onEnter() {
     }
 
     m_deps.input.captureMouse(true);
+    m_deps.input.clearPendingFixedEdges();
     if (m_deps.beginGameplayInputReplay) {
         m_deps.beginGameplayInputReplay();
     }
@@ -133,6 +135,13 @@ void GameplayAppState::update(double frameTime, double& accumulator) {
     };
 
     constexpr double kFixedStep = 1.0 / 60.0;
+    const bool inputReplayActive = m_deps.input.isInputReplayActive();
+    if (!inputReplayActive) {
+        // Sample input once per render frame and update UI/pause contexts and local mouse look
+        // before the fixed-update loop so high refresh displays stay responsive.
+        m_deps.input.update();
+        m_game->updatePerFrameInput(static_cast<float>(frameTime));
+    }
     while (accumulator >= kFixedStep) {
         if (!m_game->fixedUpdate(kFixedStep, accumulator)) {
             MECRAFT_LOG_STREAM(std::cerr << "[GameplayAppState] Gameplay fixed update failed\n");

@@ -124,6 +124,16 @@ bool Game::fixedUpdate(const double fixedStep, double& accumulator) {
     return true;
 }
 
+void Game::updatePerFrameInput(const float frameTime) {
+    if (!m_initialized || !isLoadingComplete() || !m_renderRuntime) {
+        return;
+    }
+    if (m_deps.input.isInputReplayActive()) {
+        return;
+    }
+    m_frameOrchestrator->updatePerFrameInput(m_session, m_deps.input, m_deps.contextManager, frameTime);
+}
+
 bool Game::updateFrame(const float deltaTime) {
     // G5: Delegate to orchestrator
     if (m_validationWorldSynchronizationPending) {

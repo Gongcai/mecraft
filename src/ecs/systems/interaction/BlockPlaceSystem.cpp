@@ -246,8 +246,14 @@ void BlockPlaceSystem::update(SystemContext& ctx) {
         const auto& camera = view.get<CameraStateComponent>(e);
         const auto& moveIntent = view.get<MoveIntentComponent>(e);
         const auto& physicsBody = view.get<PhysicsBodyComponent>(e);
+        const auto& transform = view.get<TransformComponent>(e);
         auto& inventoryState = view.get<InventoryComponent>(e);
         auto& inventoryData = view.get<InventoryDataComponent>(e);
+
+        // Track button edges so single taps bypass hold-to-repeat placement cooldowns.
+        const bool wantsPlace = intent.wantsPlace;
+        const bool freshPlaceClick = wantsPlace && !runtime.wasPlaceHeld;
+        runtime.wasPlaceHeld = wantsPlace;
 
         runtime.placeCooldownRemaining = std::max(0.0f, runtime.placeCooldownRemaining - dt);
         runtime.postPlaceInteractionSuppressSeconds = std::max(0.0f, runtime.postPlaceInteractionSuppressSeconds - dt);
@@ -255,11 +261,15 @@ void BlockPlaceSystem::update(SystemContext& ctx) {
         // Sync selected slot to inventory
         inventoryData.inventory.setSelectedSlot(inventoryState.selectedHotbarSlot);
 
-        if (!intent.wantsPlace || !target.hasTarget) {
+        if (!wantsPlace) {
+            runtime.placeCooldownRemaining = 0.0f;
+            continue;
+        }
+        if (!target.hasTarget) {
             continue;
         }
 
-        // Server-side distance validation: player must be within reach
+        // Server-side distance validation: the player's eye must be within reach of the placement cell AABB.
         Inventory& inventory = inventoryData.inventory;
         const ItemID selectedItem = inventory.getSelectedItem();
         const BlockID blockToPlace = ItemRegistry::toPlaceBlock(selectedItem);
@@ -270,12 +280,9 @@ void BlockPlaceSystem::update(SystemContext& ctx) {
             placement.placeBlock = target.placeBlock;
         }
         const glm::ivec3 placeBlock = placement.placeBlock;
-        constexpr float kMaxPlaceDistance = 6.5f;
-        const glm::vec3 blockCenter = glm::vec3(placeBlock) + glm::vec3(0.5f);
-        const glm::vec3 playerPos = view.get<TransformComponent>(e).position;
-        const glm::vec3 diff = playerPos - blockCenter;
-        const float distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
-        if (distSq > kMaxPlaceDistance * kMaxPlaceDistance) {
+        const glm::vec3 playerPos = transform.position;
+        const glm::vec3 eyePos = playerPos + glm::vec3(0.0f, transform.eyeHeight, 0.0f);
+        if (!isBlockWithinEyeReach(eyePos, placeBlock, kBlockPlacementReach)) {
             continue;
         }
 
@@ -285,7 +292,7 @@ void BlockPlaceSystem::update(SystemContext& ctx) {
         request.hasHit = target.hasTarget;
         request.wantsBreak = intent.wantsBreak;
         request.wantsPlace = intent.wantsPlace;
-        request.placeCooldownRemaining = runtime.placeCooldownRemaining;
+        request.placeCooldownRemaining = freshPlaceClick ? 0.0f : runtime.placeCooldownRemaining;
         if (target.hasTarget) {
             request.targetBlock = worldView.getBlockState(placeBlock.x, placeBlock.y, placeBlock.z);
             request.placementReplacesTarget = placement.replacesExisting;

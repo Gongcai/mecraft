@@ -6,7 +6,8 @@
 namespace ecs {
 
 namespace {
-constexpr float kPickDistance = 6.0f;
+// Shared with block break/place validation so any highlighted block stays within interaction reach.
+constexpr float kPickDistance = kBlockInteractionReach;
 } // namespace
 
 void BlockTargetSystem::update(SystemContext& ctx) {

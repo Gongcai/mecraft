@@ -183,7 +183,7 @@ void FirstPersonHeldItemRenderer::shutdown() {
     m_resources = nullptr;
     m_rhiDevice = nullptr;
     m_hasPrevSample = false;
-    m_prevTimeSeconds = 0.0f;
+    m_animationTimeSeconds = 0.0f;
     m_visibleItemId = 0;
     m_lastSelectedItemId = 0;
     m_equipProgress = 1.0f;
@@ -1041,21 +1041,22 @@ void FirstPersonHeldItemRenderer::destroyBlockGBufferResources() {
 }
 
 void FirstPersonHeldItemRenderer::prepareFrame(const glm::mat4& cameraView, const Inventory& inventory,
-                                               const FirstPersonHeldItemMotion& motion, const float timeSeconds) {
+                                               const FirstPersonHeldItemMotion& motion,
+                                               const float deltaTimeSeconds) {
     if (!m_initialized) {
         return;
     }
 
     const ItemID selectedItem = inventory.getSelectedItem();
     if (!m_hasPrevSample) {
-        m_prevTimeSeconds = timeSeconds;
+        m_animationTimeSeconds = 0.0f;
         m_visibleItemId = selectedItem;
         m_lastSelectedItemId = selectedItem;
         m_hasPrevSample = true;
     }
 
-    const float dt = std::clamp(timeSeconds - m_prevTimeSeconds, 0.0f, 0.1f);
-    m_prevTimeSeconds = timeSeconds;
+    const float dt = std::clamp(deltaTimeSeconds, 0.0f, 0.1f);
+    m_animationTimeSeconds += dt;
 
     if (!m_hasLagSample) {
         m_lagYawDegrees = motion.cameraYawDegrees;
@@ -1094,7 +1095,7 @@ void FirstPersonHeldItemRenderer::prepareFrame(const glm::mat4& cameraView, cons
         }
     }
 
-    const float bobPhase = timeSeconds * std::max(0.0f, motion.bobFrequency);
+    const float bobPhase = m_animationTimeSeconds * std::max(0.0f, motion.bobFrequency);
     const float sprintMul = motion.sprinting ? 1.18f : 1.0f;
     const float bobX = std::cos(bobPhase + motion.bobPhaseOffset) * m_config.bobOffsetX * m_walkBobBlend * sprintMul;
     const float bobY = std::abs(std::sin(bobPhase)) * m_config.bobOffsetY * m_walkBobBlend * sprintMul;

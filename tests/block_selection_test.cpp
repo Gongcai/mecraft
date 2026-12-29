@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <utility>
@@ -5,6 +6,13 @@
 
 #include <glm/vec3.hpp>
 
+#include "../src/ecs/GameplayRegistry.h"
+#include "../src/ecs/GameplayServices.h"
+#include "../src/ecs/SystemContext.h"
+#include "../src/ecs/components/Components.h"
+#include "../src/ecs/systems/combat/DamageSystem.h"
+#include "../src/ecs/systems/combat/PlayerMeleeSystem.h"
+#include "../src/ecs/util/DamageEventBuffer.h"
 #include "../src/world/block/BedBlock.h"
 #include "../src/world/block/BlockCollision.h"
 #include "../src/world/block/BlockSelection.h"
@@ -23,6 +31,146 @@ void loadChunks(World& world) {
     for (int i = 0; i < 8; ++i) {
         world.update(glm::vec3(0.0f));
     }
+}
+
+bool nearlyEqual(const float a, const float b) {
+    return std::fabs(a - b) < 0.001f;
+}
+
+int testMeleeReachUsesBlockHitPosition() {
+    {
+        ecs::GameplayRegistry registry;
+        ecs::GameplayServices services;
+        auto& raw = registry.registry();
+
+        const entt::entity player = raw.create();
+        raw.emplace<ecs::LocalPlayerTag>(player);
+        raw.emplace<ecs::TransformComponent>(player, glm::vec3(0.5f, 63.28f, 0.5f), 1.62f);
+        auto& camera = raw.emplace<ecs::CameraStateComponent>(player);
+        camera.front = glm::vec3(1.0f, 0.0f, 0.0f);
+        auto& intent = raw.emplace<ecs::BlockActionIntentComponent>(player);
+        intent.wantsBreak = true;
+        auto& blockTarget = raw.emplace<ecs::BlockTargetComponent>(player);
+        blockTarget.hasTarget = true;
+        blockTarget.targetBlock = glm::ivec3(1, 64, 0);
+        blockTarget.placeBlock = glm::ivec3(0, 64, 0);
+        blockTarget.hitNormal = glm::ivec3(-1, 0, 0);
+        // Aimed block surface hit point is 1.4m from the eye; the block center is only 1.08m away.
+        blockTarget.hitPosition = glm::vec3(1.9f, 64.9f, 0.5f);
+        raw.emplace<ecs::MeleeAttackComponent>(player);
+        raw.emplace<ecs::BlockInteractionRuntimeComponent>(player);
+
+        // Mob near face is 1.2m from the eye: closer than the aimed block hit point.
+        const entt::entity mob = raw.create();
+        raw.emplace<ecs::MobTag>(mob);
+        raw.emplace<ecs::TransformComponent>(mob, glm::vec3(2.0f, 64.0f, 0.5f), 1.62f);
+        raw.emplace<ecs::HealthComponent>(mob, 20, 20);
+
+        ecs::PlayerMeleeSystem meleeSystem;
+        auto ctx = ecs::SystemContext{registry, services, 0.05f, 1};
+        meleeSystem.update(ctx);
+
+        if (!registry.ctxHas<ecs::DamageEventBus>() ||
+            registry.ctxGet<ecs::DamageEventBus>().events.size() != 1 ||
+            registry.ctxGet<ecs::DamageEventBus>().events.front().target != mob) {
+            return fail("melee should hit a mob whose near face is closer than the aimed block hit point");
+        }
+        if (intent.wantsBreak || blockTarget.hasTarget) {
+            return fail("melee hit should consume the break intent and clear the block target");
+        }
+        if (raw.get<ecs::BlockInteractionRuntimeComponent>(player).heldItemSwingSequence != 1) {
+            return fail("melee hit should advance the held item swing sequence");
+        }
+    }
+    {
+        // Mob further away than the aimed block hit point must be occluded.
+        ecs::GameplayRegistry registry;
+        ecs::GameplayServices services;
+        auto& raw = registry.registry();
+
+        const entt::entity player = raw.create();
+        raw.emplace<ecs::LocalPlayerTag>(player);
+        raw.emplace<ecs::TransformComponent>(player, glm::vec3(0.5f, 63.28f, 0.5f), 1.62f);
+        auto& camera = raw.emplace<ecs::CameraStateComponent>(player);
+        camera.front = glm::vec3(1.0f, 0.0f, 0.0f);
+        auto& intent = raw.emplace<ecs::BlockActionIntentComponent>(player);
+        intent.wantsBreak = true;
+        auto& blockTarget = raw.emplace<ecs::BlockTargetComponent>(player);
+        blockTarget.hasTarget = true;
+        blockTarget.hitPosition = glm::vec3(1.9f, 64.9f, 0.5f);
+        raw.emplace<ecs::MeleeAttackComponent>(player);
+
+        // Mob near face sits 1.8m from the eye, beyond the 1.4m aimed block hit point.
+        const entt::entity mob = raw.create();
+        raw.emplace<ecs::MobTag>(mob);
+        raw.emplace<ecs::TransformComponent>(mob, glm::vec3(2.6f, 64.0f, 0.5f), 1.62f);
+        raw.emplace<ecs::HealthComponent>(mob, 20, 20);
+
+        ecs::PlayerMeleeSystem meleeSystem;
+        auto ctx = ecs::SystemContext{registry, services, 0.05f, 1};
+        meleeSystem.update(ctx);
+
+        if (registry.ctxHas<ecs::DamageEventBus>() && !registry.ctxGet<ecs::DamageEventBus>().events.empty()) {
+            return fail("melee must not reach a mob behind the aimed block hit point");
+        }
+        if (!intent.wantsBreak) {
+            return fail("missed melee swing should keep the break intent intact");
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
+int testDamageKnockbackImpulse() {
+    ecs::GameplayRegistry registry;
+    ecs::GameplayServices services;
+    auto& raw = registry.registry();
+
+    const entt::entity source = raw.create();
+    raw.emplace<ecs::LocalPlayerTag>(source);
+    raw.emplace<ecs::TransformComponent>(source, glm::vec3(0.0f, 64.0f, 0.0f), 1.62f);
+    auto& sourceCamera = raw.emplace<ecs::CameraStateComponent>(source);
+    sourceCamera.front = glm::vec3(0.0f, 0.0f, -1.0f);
+
+    const entt::entity target = raw.create();
+    raw.emplace<ecs::MobTag>(target);
+    raw.emplace<ecs::TransformComponent>(target, glm::vec3(2.0f, 64.0f, 0.0f), 1.62f);
+    raw.emplace<ecs::HealthComponent>(target, 20, 20);
+    auto& bodyComponent = raw.emplace<ecs::PhysicsBodyComponent>(target);
+    bodyComponent.body.position = glm::vec3(2.0f, 64.0f, 0.0f);
+    bodyComponent.body.isGrounded = true;
+    raw.emplace<ecs::VelocityComponent>(target);
+
+    ecs::ensureDamageEventBus(registry).push({target, source, 4});
+
+    ecs::DamageSystem damageSystem;
+    auto damageCtx = ecs::SystemContext{registry, services, 0.05f, 1};
+    damageSystem.update(damageCtx);
+
+    const auto& body = raw.get<ecs::PhysicsBodyComponent>(target).body;
+    if (raw.get<ecs::HealthComponent>(target).current != 16) {
+        return fail("damage system should still apply damage before knockback");
+    }
+    if (!nearlyEqual(body.velocity.x, 5.5f) || !nearlyEqual(body.velocity.z, 0.0f) ||
+        !nearlyEqual(body.velocity.y, 3.2f)) {
+        return fail("damage knockback should push the target away from the source with an upward hop");
+    }
+    const glm::vec3 synced = raw.get<ecs::VelocityComponent>(target).velocity;
+    if (!nearlyEqual(synced.x, body.velocity.x) || !nearlyEqual(synced.y, body.velocity.y) ||
+        !nearlyEqual(synced.z, body.velocity.z)) {
+        return fail("damage knockback should sync VelocityComponent with the physics body");
+    }
+
+    // Overlapping entities fall back to the source's horizontal facing direction.
+    bodyComponent.body.velocity = glm::vec3(0.0f);
+    raw.get<ecs::TransformComponent>(target).position = glm::vec3(0.0f, 64.0f, 0.0f);
+    ecs::ensureDamageEventBus(registry).push({target, source, 4});
+    auto fallbackCtx = ecs::SystemContext{registry, services, 0.05f, 2};
+    damageSystem.update(fallbackCtx);
+    const auto& fallbackVelocity = raw.get<ecs::PhysicsBodyComponent>(target).body.velocity;
+    if (!nearlyEqual(fallbackVelocity.x, 0.0f) || !nearlyEqual(fallbackVelocity.z, -5.5f)) {
+        return fail("overlapping damage source should knock back along its horizontal view direction");
+    }
+    return EXIT_SUCCESS;
 }
 
 } // namespace
@@ -545,6 +693,13 @@ int main() {
     const RayHit hitTorchHit = world.raycast(hitTorchRay, 6.0f);
     if (!hitTorchHit.hit || hitTorchHit.blockPos != glm::ivec3(0, baseY + 1, 0)) {
         return fail("ray through torch selection box should target the torch");
+    }
+
+    if (testMeleeReachUsesBlockHitPosition() != EXIT_SUCCESS) {
+        return EXIT_FAILURE;
+    }
+    if (testDamageKnockbackImpulse() != EXIT_SUCCESS) {
+        return EXIT_FAILURE;
     }
 
     std::cout << "[block_selection_test] PASS\n";

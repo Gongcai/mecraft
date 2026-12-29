@@ -19,17 +19,22 @@
 #include "UIState.h"
 #include "UIStateContext.h"
 #include "../../ecs/GameplayRegistry.h"
+#include "../../ecs/GameplayScene.h"
 #include "../../ecs/components/Components.h"
 #include "../../ecs/util/GameplayRuntimeContext.h"
+#include "../../ecs/util/InputFrameState.h"
 #include "../../client/GameClient.h"
 #include "../../locale/LocaleManager.h"
 #include "../../player/Inventory.h"
 #include "../../ui/core/UIRenderer.h"
 #include "../../world/World.h"
+#include "../../world/WorldRaycast.h"
 #include "../../world/block/BedBlock.h"
 #include "../../world/block/BlockStateRegistry.h"
 
 namespace {
+
+constexpr float kBlockPickDistance = 6.0f;
 
 [[noreturn]] void failGameplayState(const std::string& message) {
     std::cerr << message << '\n';
@@ -89,6 +94,9 @@ void GameplayState::onEnter() {
 void GameplayState::update(float dt, const InputSnapshot& snapshot) {
     static_cast<void>(snapshot);
     if (handleBlockContainerInteraction(snapshot)) {
+        if (m_ctx.ecsRegistry.ctxHas<ecs::InputFrameState>()) {
+            m_ctx.ecsRegistry.ctxGet<ecs::InputFrameState>().blockInteractionConsumedUseItem = true;
+        }
         resetBlockBreakSession();
         return;
     }
@@ -109,20 +117,39 @@ void GameplayState::update(float dt, const InputSnapshot& snapshot) {
 }
 
 bool GameplayState::handleBlockContainerInteraction(const InputSnapshot& snapshot) {
-    if (!m_ctx.context.isActionTriggered(Action::UseItem) ||
-        !snapshot.isMouseButtonJustPressed(GLFW_MOUSE_BUTTON_RIGHT)) {
+    static_cast<void>(snapshot);
+    if (!m_ctx.context.isActionTriggered(Action::UseItemJustPressed)) {
         return false;
     }
     if (m_ctx.context.isActionHeld(Action::Crouch)) {
         return false;
     }
 
-    auto view = m_ctx.ecsRegistry.view<ecs::LocalPlayerTag, ecs::TransformComponent, ecs::BlockTargetComponent,
-                                       ecs::BlockInteractionRuntimeComponent>();
+    if (m_ctx.world == nullptr) {
+        failGameplayState("Block interaction requires an active world context");
+    }
+
+    auto view = m_ctx.ecsRegistry.view<ecs::LocalPlayerTag, ecs::TransformComponent, ecs::CameraStateComponent,
+                                       ecs::BlockTargetComponent, ecs::BlockInteractionRuntimeComponent>();
     for (auto entity : view) {
         const auto& transform = view.get<ecs::TransformComponent>(entity);
-        const auto& target = view.get<ecs::BlockTargetComponent>(entity);
+        const auto& camera = view.get<ecs::CameraStateComponent>(entity);
+        auto& target = view.get<ecs::BlockTargetComponent>(entity);
         auto& runtime = view.get<ecs::BlockInteractionRuntimeComponent>(entity);
+
+        // Refresh the pick target from the latest camera orientation before deciding on interaction,
+        // because the gameplay state update runs before the ECS fixed-update systems each tick.
+        const PhysicsInfo pickRay = {transform.position + glm::vec3(0.0f, transform.eyeHeight, 0.0f), camera.front};
+        const RayHit hit = raycastWorldView(*m_ctx.world, pickRay, kBlockPickDistance);
+        target.hasTarget = hit.hit && hit.kind == RayHitKind::Block;
+        target.targetState =
+            target.hasTarget ? m_ctx.world->getBlockState(hit.blockPos.x, hit.blockPos.y, hit.blockPos.z)
+                             : NULL_BLOCK_STATE;
+        target.targetBlock = target.hasTarget ? hit.blockPos : glm::ivec3{};
+        target.placeBlock = target.hasTarget ? hit.blockPos + hit.normal : glm::ivec3{};
+        target.hitNormal = target.hasTarget ? hit.normal : glm::ivec3{};
+        target.hitPosition = target.hasTarget ? hit.position : glm::vec3{};
+
         if (!target.hasTarget) {
             continue;
         }
@@ -130,12 +157,7 @@ bool GameplayState::handleBlockContainerInteraction(const InputSnapshot& snapsho
             continue;
         }
 
-        if (m_ctx.world == nullptr) {
-            failGameplayState("Block interaction requires an active world context");
-        }
-
-        const BlockStateId targetState =
-            m_ctx.world->getBlockState(target.targetBlock.x, target.targetBlock.y, target.targetBlock.z);
+        const BlockStateId targetState = target.targetState;
         const BlockID targetBlock = BlockStateRegistry::getBlockId(targetState);
         if (game::interaction::hasBlockInteraction(targetBlock)) {
             if (m_ctx.isMultiplayer) {
@@ -196,11 +218,22 @@ bool GameplayState::handleMenuTransition() {
     }
 
     // G6: Create UIState with narrow UIStateContext
-    UIStateContext uiCtx{m_ctx.fsm,           m_ctx.context,
-                         m_ctx.input,         m_ctx.uiRenderer,
-                         m_ctx.localeManager, m_ctx.renderScene,
-                         m_ctx.world,         m_ctx.renderDistanceSetter,
-                         m_ctx.window,        m_ctx.presentationController};
+    UIStateContext uiCtx{
+        m_ctx.fsm,
+        m_ctx.context,
+        m_ctx.input,
+        m_ctx.uiRenderer,
+        m_ctx.localeManager,
+        m_ctx.renderScene,
+        m_ctx.world,
+        m_ctx.renderDistanceSetter,
+        [ecsRegistry = &m_ctx.ecsRegistry](const app::ControlSettings& settings) {
+            if (ecsRegistry != nullptr) {
+                ecs::applyControlSettingsToRegistry(ecsRegistry->registry(), settings);
+            }
+        },
+        m_ctx.window,
+        m_ctx.presentationController};
     m_ctx.fsm.pushState(std::make_unique<UIState>(uiCtx));
     return true;
 }

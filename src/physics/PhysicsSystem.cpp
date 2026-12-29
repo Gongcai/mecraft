@@ -16,9 +16,13 @@
 namespace {
 
 constexpr float kContactEpsilon = 0.0005f;
+constexpr float kSweepFlushEpsilon = 0.0001f;
+constexpr float kSweepFaceTolerance = 0.0005f;
 constexpr float kAxisStepLength = 0.45f;
 constexpr float kStepLiftEpsilon = 0.001f;
 constexpr float kPenetrationScoreEpsilon = 0.000001f;
+constexpr float kShallowWaterGroundedJumpMaxFill = 0.4f;
+constexpr float kAirborneSwimMinWaterFill = 0.15f;
 
 struct AABB {
     glm::vec3 min{};
@@ -366,6 +370,21 @@ float moveTowards(const float current, const float target, const float maxDelta)
     return std::max(current - maxDelta, target);
 }
 
+struct VerticalMotionContext {
+    bool useSwimVertical = false; // True when immersion is deep enough for swim vertical control.
+    bool activeSwimUp = false; // True when upward swim thrust drives vertical velocity this tick.
+    bool jumpedThisTick = false; // True when a ground, coyote, or buffered jump launched this tick.
+};
+
+/**
+ * Applies horizontal target speed, acceleration, and directional friction braking for ground, water, and flight.
+ * @param body Body whose horizontal velocity is updated in place.
+ * @param intent Movement intent containing wish direction, sprint, crouch, and flight flags.
+ * @param tuning Physics tuning constants for speed, acceleration, and friction.
+ * @param surface Surface friction and speed factor sampled beneath the body.
+ * @param wasGrounded Grounded state at the start of the simulation tick.
+ * @param dt Simulation step duration in seconds.
+ */
 void applyHorizontalControl(PhysicsBody& body, const MoveIntent& intent, const PhysicsTuning& tuning,
                             const SurfacePhysics& surface, const bool wasGrounded, const float dt) {
     glm::vec2 input = intent.move;
@@ -377,14 +396,15 @@ void applyHorizontalControl(PhysicsBody& body, const MoveIntent& intent, const P
         input = glm::vec2(0.0f);
     }
 
-    float speed = intent.isFlying ? tuning.moveSpeed : (body.isInWater ? tuning.swimSpeed : tuning.moveSpeed);
-    if (!body.isInWater || intent.isFlying) {
-        const float sprintSpeed = tuning.moveSpeed * tuning.sprintMultiplier;
-        if (!intent.isFlying && intent.wantsCrouch) {
-            speed = sprintSpeed * 0.5f;
-        } else if (intent.wantsSprint) {
-            speed = sprintSpeed;
-        }
+    float speed = tuning.moveSpeed;
+    if (intent.isFlying) {
+        speed = tuning.flyingSpeed * (intent.wantsSprint ? tuning.sprintMultiplier : 1.0f);
+    } else if (body.isInWater) {
+        speed = tuning.swimSpeed;
+    } else if (intent.wantsCrouch) {
+        speed = tuning.moveSpeed * tuning.crouchSpeedMultiplier;
+    } else if (intent.wantsSprint) {
+        speed = tuning.moveSpeed * tuning.sprintMultiplier;
     }
     if (wasGrounded && !body.isInWater && !intent.isFlying) {
         speed *= surface.speedFactor;
@@ -440,22 +460,20 @@ void applyHorizontalControl(PhysicsBody& body, const MoveIntent& intent, const P
 }
 
 /**
- * Integrates flight control or gravity, volume-based buoyancy, and jump-driven vertical thrust.
- * @param body Body velocity to update.
+ * Updates coyote-time and jump-buffer timers and integrates flight control, gravity, buoyancy, and jumps.
+ * @param body Body whose vertical velocity and jump timers are updated in place.
  * @param intent Current flight and jump controls.
- * @param tuning Physics constants controlling gravity, buoyancy, and movement.
+ * @param tuning Physics constants controlling gravity, buoyancy, jump impulse, and movement.
  * @param wasGrounded Grounded state at the beginning of the simulation step.
  * @param waterFillRatio Fraction of the body volume displaced by water, in [0, 1].
  * @param dt Simulation step duration in seconds.
+ * @param motion Output context reporting whether swim vertical control or a jump fired this tick.
  */
 void applyVerticalForces(PhysicsBody& body, const MoveIntent& intent, const PhysicsTuning& tuning,
-                         const bool wasGrounded, const float waterFillRatio, const float dt) {
+                         const bool wasGrounded, const float waterFillRatio, const float dt,
+                         VerticalMotionContext& motion) {
     if (intent.isFlying) {
-        float verticalSpeed = tuning.moveSpeed;
-        if (intent.wantsSprint) {
-            verticalSpeed *= tuning.sprintMultiplier;
-        }
-
+        const float verticalSpeed = tuning.flyingVerticalSpeed;
         float targetVelocityY = 0.0f;
         if (intent.wantsJump) {
             targetVelocityY += verticalSpeed;
@@ -464,34 +482,85 @@ void applyVerticalForces(PhysicsBody& body, const MoveIntent& intent, const Phys
             targetVelocityY -= verticalSpeed;
         }
         body.velocity.y = moveTowards(body.velocity.y, targetVelocityY, tuning.flyingAcceleration * dt);
+        body.coyoteTimeRemaining = 0.0f;
+        body.jumpBufferRemaining = 0.0f;
+        body.wasJumpHeld = intent.wantsJump;
         return;
     }
+
+    const bool freshJumpPress = intent.wantsJump && !body.wasJumpHeld;
+    if (freshJumpPress) {
+        body.jumpBufferRemaining = tuning.jumpBufferSeconds;
+    } else {
+        body.jumpBufferRemaining = std::max(0.0f, body.jumpBufferRemaining - dt);
+    }
+
+    if (wasGrounded) {
+        body.coyoteTimeRemaining = tuning.coyoteTimeSeconds;
+    } else {
+        body.coyoteTimeRemaining = std::max(0.0f, body.coyoteTimeRemaining - dt);
+    }
+    body.wasJumpHeld = intent.wantsJump;
+
+    // Shallow water while standing on solid ground allows normal grounded jumps so shorelines never trap the body.
+    motion.useSwimVertical =
+        waterFillRatio >= kShallowWaterGroundedJumpMaxFill ||
+        (!wasGrounded && waterFillRatio > kAirborneSwimMinWaterFill);
 
     // Buoyancy follows displaced water volume and balances gravity at partial submersion.
     const float netGravityScale = 1.0f - waterFillRatio * tuning.waterBuoyancyScale;
     body.velocity.y -= tuning.gravity * netGravityScale * dt;
 
-    if (waterFillRatio > 0.0f && (intent.wantsJump || intent.wantsCrouch)) {
-        const float swimDirection = intent.wantsJump ? 1.0f : -1.0f;
-        body.velocity.y += swimDirection * tuning.swimVerticalAccel * dt;
-    } else if (wasGrounded && intent.wantsJump) {
-        // Hold-to-bounce: keep jumping as soon as we are grounded again.
-        body.velocity.y = tuning.jumpSpeed;
+    if (motion.useSwimVertical) {
+        if (intent.wantsJump) {
+            body.velocity.y = moveTowards(body.velocity.y, tuning.swimUpwardSpeed, tuning.swimVerticalAccel * dt);
+            motion.activeSwimUp = true;
+        } else if (intent.wantsCrouch) {
+            body.velocity.y = moveTowards(body.velocity.y, -tuning.swimSpeed, tuning.swimVerticalAccel * dt);
+        }
+    } else {
+        const bool canGroundJump = wasGrounded || body.coyoteTimeRemaining > 0.0f;
+        const bool jumpRequested = intent.wantsJump || body.jumpBufferRemaining > 0.0f;
+        if (canGroundJump && jumpRequested) {
+            // Supports hold-to-bounce and buffered press jumps; coyote time is consumed to prevent double jumps.
+            body.velocity.y = tuning.jumpSpeed;
+            body.coyoteTimeRemaining = 0.0f;
+            body.jumpBufferRemaining = 0.0f;
+            motion.jumpedThisTick = true;
+        }
     }
 
     body.velocity.y = std::clamp(body.velocity.y, -tuning.terminalVelocity, tuning.terminalVelocity);
 }
 
+/**
+ * Applies environmental exponential damping without crushing active jump arcs or upward swim thrust.
+ * @param body Body velocity to damp in place.
+ * @param intent Current movement intent.
+ * @param tuning Physics damping constants.
+ * @param surface Surface damping properties beneath the body.
+ * @param wasGrounded Grounded state at the start of the tick.
+ * @param hasHorizontalInput True when horizontal movement input is active this tick.
+ * @param activeSwimUp True when upward swim thrust is driving vertical velocity this tick.
+ * @param dt Simulation step duration in seconds.
+ */
 void applyDrag(PhysicsBody& body, const MoveIntent& intent, const PhysicsTuning& tuning, const SurfacePhysics& surface,
-               const bool wasGrounded, const float dt) {
+               const bool wasGrounded, const bool hasHorizontalInput, const bool activeSwimUp, const float dt) {
     if (intent.isFlying) {
-        const float factor = std::exp(-tuning.flyingDrag * dt);
-        body.velocity *= factor;
+        if (!hasHorizontalInput) {
+            const float factor = std::exp(-tuning.flyingDrag * dt);
+            body.velocity.x *= factor;
+            body.velocity.z *= factor;
+        }
         return;
     }
     if (body.isInWater) {
         const float factor = std::exp(-tuning.waterDrag * dt);
-        body.velocity *= factor;
+        body.velocity.x *= factor;
+        body.velocity.z *= factor;
+        if (!activeSwimUp) {
+            body.velocity.y *= factor;
+        }
         return;
     }
     if (wasGrounded) {
@@ -501,7 +570,8 @@ void applyDrag(PhysicsBody& body, const MoveIntent& intent, const PhysicsTuning&
         return;
     }
     const float factor = std::exp(-tuning.airDrag * dt);
-    body.velocity *= factor;
+    body.velocity.x *= factor;
+    body.velocity.z *= factor;
 }
 
 void applyFluidFlow(PhysicsBody& body, const IWorldView& world, const MoveIntent& intent, const PhysicsTuning& tuning,
@@ -519,6 +589,75 @@ void applyFluidFlow(PhysicsBody& body, const IWorldView& world, const MoveIntent
     body.velocity += flow * (tuning.waterFlowPush * pushScale * dt);
 }
 
+/**
+ * Finds the body origin coordinate on one axis that stops flush against blocking obstacle faces.
+ * Only obstacles intersecting the swept AABB between previous and candidate positions can constrain the move,
+ * so the returned coordinate always lies on the segment from prevPos[axis] to candidatePos[axis] and never overlaps.
+ * @param world Collision world queried for block collision boxes.
+ * @param body Body providing collider half-extents and collider offset.
+ * @param prevPos Body origin before the colliding sub-step.
+ * @param candidatePos Body origin after the colliding sub-step.
+ * @param axis Axis index (0 = X, 1 = Y, 2 = Z) being swept.
+ * @return Flush body origin coordinate along the given axis, offset by kSweepFlushEpsilon from the contact face.
+ */
+float computeClampedAxisPosition(const IWorldView& world, const PhysicsBody& body, const glm::vec3& prevPos,
+                                 const glm::vec3& candidatePos, const int axis) {
+    const AABB prevBox = makeBodyAABBAt(body, prevPos);
+    const AABB candidateBox = makeBodyAABBAt(body, candidatePos);
+    AABB sweepBox{};
+    for (int i = 0; i < 3; ++i) {
+        sweepBox.min[i] = std::min(prevBox.min[i], candidateBox.min[i]);
+        sweepBox.max[i] = std::max(prevBox.max[i], candidateBox.max[i]);
+    }
+
+    const int minX = static_cast<int>(std::floor(sweepBox.min.x));
+    const int maxX = static_cast<int>(std::floor(sweepBox.max.x - kContactEpsilon));
+    const int minY = static_cast<int>(std::floor(sweepBox.min.y));
+    const int maxY = static_cast<int>(std::floor(sweepBox.max.y - kContactEpsilon));
+    const int minZ = static_cast<int>(std::floor(sweepBox.min.z));
+    const int maxZ = static_cast<int>(std::floor(sweepBox.max.z - kContactEpsilon));
+
+    const bool positiveDirection = candidatePos[axis] > prevPos[axis];
+    float clampedPosition = candidatePos[axis];
+    for (int x = minX; x <= maxX; ++x) {
+        for (int y = minY; y <= maxY; ++y) {
+            for (int z = minZ; z <= maxZ; ++z) {
+                const BlockStateId stateId = world.getBlockState(x, y, z);
+                if (stateId == NULL_BLOCK_STATE) {
+                    continue;
+                }
+                const glm::vec3 blockOffset(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+                for (const BlockCollisionBox& localBox : BlockCollision::getBoxes(stateId)) {
+                    const glm::vec3 obstacleMin = blockOffset + localBox.min;
+                    const glm::vec3 obstacleMax = blockOffset + localBox.max;
+                    if (!aabbIntersects(sweepBox.min, sweepBox.max, obstacleMin, obstacleMax)) {
+                        continue;
+                    }
+                    // Ignore obstacles already behind the body's leading face at prevPos (e.g. pre-existing micro-overlap).
+                    if (positiveDirection) {
+                        if (obstacleMin[axis] < prevBox.max[axis] - kSweepFaceTolerance) {
+                            continue;
+                        }
+                    } else if (obstacleMax[axis] > prevBox.min[axis] + kSweepFaceTolerance) {
+                        continue;
+                    }
+
+                    if (positiveDirection) {
+                        const float limit = obstacleMin[axis] - body.colliderOffset[axis] - body.halfExtents[axis] -
+                                            kSweepFlushEpsilon;
+                        clampedPosition = std::min(clampedPosition, limit);
+                    } else {
+                        const float limit = obstacleMax[axis] - body.colliderOffset[axis] + body.halfExtents[axis] +
+                                            kSweepFlushEpsilon;
+                        clampedPosition = std::max(clampedPosition, limit);
+                    }
+                }
+            }
+        }
+    }
+    return clampedPosition;
+}
+
 void moveAndCollideAxis(PhysicsBody& body, const IWorldView& world, const MoveIntent& intent,
                         const PhysicsTuning& tuning, const float dt, const int axis) {
     const float delta = body.velocity[axis] * dt;
@@ -528,31 +667,46 @@ void moveAndCollideAxis(PhysicsBody& body, const IWorldView& world, const MoveIn
 
     const int steps = std::max(1, static_cast<int>(std::ceil(std::abs(delta) / kAxisStepLength)));
     const float stepDelta = delta / static_cast<float>(steps);
+    const bool protectLedge =
+        axis != 1 && intent.wantsCrouch && !intent.isFlying && body.isGrounded && !body.isInWater;
 
     for (int i = 0; i < steps; ++i) {
         const glm::vec3 prevPos = body.position;
-        const bool protectLedge =
-            axis != 1 && intent.wantsCrouch && !intent.isFlying && body.isGrounded && !body.isInWater;
-        if (protectLedge) {
-            glm::vec3 candidatePos = body.position;
-            candidatePos[axis] += stepDelta;
-            if (!hasGroundSupportAt(body, world, candidatePos)) {
-                body.velocity[axis] = 0.0f;
-                body.hitWall = true;
-                return;
+        glm::vec3 candidatePos = prevPos;
+        candidatePos[axis] += stepDelta;
+
+        if (protectLedge && !hasGroundSupportAt(body, world, candidatePos)) {
+            // Slide up to the furthest supported point along the axis rather than rejecting the whole step.
+            float lowerBound = 0.0f;
+            float upperBound = 1.0f;
+            for (int iteration = 0; iteration < 12; ++iteration) {
+                const float midpoint = (lowerBound + upperBound) * 0.5f;
+                glm::vec3 probePos = prevPos;
+                probePos[axis] += stepDelta * midpoint;
+                if (hasGroundSupportAt(body, world, probePos)) {
+                    lowerBound = midpoint;
+                } else {
+                    upperBound = midpoint;
+                }
             }
+            body.position[axis] = prevPos[axis] + stepDelta * lowerBound;
+            body.velocity[axis] = 0.0f;
+            return;
         }
 
-        body.position[axis] += stepDelta;
+        body.position = candidatePos;
 
-        const AABB candidateBox = makeBodyAABBAt(body, body.position);
+        const AABB candidateBox = makeBodyAABBAt(body, candidatePos);
         if (!overlapsCollision(world, candidateBox)) {
             continue;
         }
 
-        if (axis != 1 && !intent.isFlying && body.isGrounded && !body.isInWater &&
-            tryStepUp(body, world, tuning.stepHeight)) {
-            continue;
+        if (axis != 1 && !intent.isFlying && body.isGrounded && !body.isInWater) {
+            const float preStepY = body.position.y;
+            if (tryStepUp(body, world, tuning.stepHeight)) {
+                body.lastStepUpLift += body.position.y - preStepY;
+                continue;
+            }
         }
 
         const AABB previousBox = makeBodyAABBAt(body, prevPos);
@@ -563,8 +717,8 @@ void moveAndCollideAxis(PhysicsBody& body, const IWorldView& world, const MoveIn
             continue;
         }
 
-        // Roll back to last valid position to avoid per-frame contact jitter.
-        body.position = prevPos;
+        // Clamp flush against the contacted obstacle face to remove hover gaps and wall air gaps.
+        body.position[axis] = computeClampedAxisPosition(world, body, prevPos, candidatePos, axis);
 
         if (axis == 1 && stepDelta < 0.0f) {
             body.landingImpactSpeed = -body.velocity.y;
@@ -585,6 +739,17 @@ namespace physics {
 PhysicsSystem::PhysicsSystem(const IWorldView* worldView)
     : m_worldView(worldView), m_concreteWorld(worldView ? worldView->asWorld() : nullptr) {}
 
+bool PhysicsSystem::canResizeColliderHeight(const PhysicsBody& body, const float targetHalfHeight) const {
+    if (m_worldView == nullptr || targetHalfHeight <= 0.0f) {
+        return false;
+    }
+    PhysicsBody testBody = body;
+    const float bottomOffsetFromOrigin = body.colliderOffset.y - body.halfExtents.y;
+    testBody.halfExtents.y = targetHalfHeight;
+    testBody.colliderOffset.y = bottomOffsetFromOrigin + targetHalfHeight;
+    return !overlapsCollision(*m_worldView, makeBodyAABBAt(testBody, body.position));
+}
+
 void PhysicsSystem::updateBody(PhysicsBody& body, const MoveIntent& intent, const float dt) {
     updateBody(body, intent, dt, tuning);
 }
@@ -599,15 +764,18 @@ void PhysicsSystem::updateBody(PhysicsBody& body, const MoveIntent& intent, cons
 
     body.hitWall = false;
     body.landingImpactSpeed = 0.0f;
+    body.lastStepUpLift = 0.0f;
     const float waterFillRatio = queryWaterFillRatio(body, *m_worldView);
     body.isInWater = waterFillRatio > 0.2f;
     body.isFullySubmerged = waterFillRatio > 0.95f;
     body.isEyesInWater = queryEyesInWater(body, *m_worldView);
     const SurfacePhysics surface = querySurfacePhysics(body, *m_worldView, wasGrounded);
+    const bool hasHorizontalInput = glm::length(intent.move) >= 0.001f;
 
+    VerticalMotionContext verticalMotion{};
     applyHorizontalControl(body, intent, tuningOverride, surface, wasGrounded, dt);
-    applyVerticalForces(body, intent, tuningOverride, wasGrounded, waterFillRatio, dt);
-    applyDrag(body, intent, tuningOverride, surface, wasGrounded, dt);
+    applyVerticalForces(body, intent, tuningOverride, wasGrounded, waterFillRatio, dt, verticalMotion);
+    applyDrag(body, intent, tuningOverride, surface, wasGrounded, hasHorizontalInput, verticalMotion.activeSwimUp, dt);
     applyFluidFlow(body, *m_worldView, intent, tuningOverride, waterFillRatio, dt, m_concreteWorld);
 
     body.isGrounded = false;
@@ -617,8 +785,8 @@ void PhysicsSystem::updateBody(PhysicsBody& body, const MoveIntent& intent, cons
 
     // Keep grounded state stable while resting on solid support to avoid
     // one-frame false negatives that can retrigger landing events.
-    if (!intent.isFlying && !body.isGrounded && wasGrounded && body.velocity.y <= 0.0f &&
-        hasGroundSupportAt(body, *m_worldView, body.position)) {
+    if (!intent.isFlying && !verticalMotion.jumpedThisTick && !body.isGrounded && wasGrounded &&
+        body.velocity.y <= 0.0f && hasGroundSupportAt(body, *m_worldView, body.position)) {
         body.isGrounded = true;
         body.velocity.y = 0.0f;
     }

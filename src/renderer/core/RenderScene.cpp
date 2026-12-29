@@ -583,8 +583,12 @@ bool RenderScene::renderGameplayFrame(const RenderGameplayFrameRequest& request)
         const glm::vec2 heldLight = sampleHeldItemLight(request.worldView, request.camera.getPosition());
         heldItemRenderer->setEnvironmentLight(heldLight.x, heldLight.y);
         heldItemRenderer->prepareFrameResources(*request.firstPersonInventory);
+        const float heldItemDeltaTime =
+            request.renderingGameFrames
+                ? (request.frameClock.has_value() ? request.frameClock->deltaTimeSeconds : request.frameTime)
+                : 0.0f;
         heldItemRenderer->prepareFrame(request.camera.getViewMatrix(), *request.firstPersonInventory,
-                                       *request.firstPersonHeldItemMotion, static_cast<float>(Time::getGameTime()));
+                                       *request.firstPersonHeldItemMotion, heldItemDeltaTime);
     }
 
     if (!renderFrame(request.worldView, request.camera, request.window, frameRenderSize, displaySize, frameAspectRatio,

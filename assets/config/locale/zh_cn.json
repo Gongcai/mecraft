@@ -56,7 +56,14 @@
     "setting_restart_to_apply": "重启后生效",
     "setting_display": "显示",
     "setting_vsync": "垂直同步",
-    "setting_fullscreen": "全屏"
+    "setting_fullscreen": "全屏",
+    "setting_controls": "操作控制",
+    "setting_mouse_sensitivity": "鼠标灵敏度",
+    "setting_field_of_view": "视野角度",
+    "setting_invert_y": "反转垂直视角",
+    "setting_view_bobbing": "视角晃动",
+    "setting_toggle_sprint": "切换冲刺模式",
+    "setting_toggle_crouch": "切换潜行模式"
   },
   "blocks": {
     "air": "空气",

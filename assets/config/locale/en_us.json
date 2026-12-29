@@ -56,7 +56,14 @@
     "setting_restart_to_apply": "Applies After Restart",
     "setting_display": "Display",
     "setting_vsync": "Vertical Sync",
-    "setting_fullscreen": "Fullscreen"
+    "setting_fullscreen": "Fullscreen",
+    "setting_controls": "Controls",
+    "setting_mouse_sensitivity": "Mouse Sensitivity",
+    "setting_field_of_view": "Field of View",
+    "setting_invert_y": "Invert Y-Axis",
+    "setting_view_bobbing": "View Bobbing",
+    "setting_toggle_sprint": "Toggle Sprint",
+    "setting_toggle_crouch": "Toggle Crouch"
   },
   "blocks": {
     "air": "Air",

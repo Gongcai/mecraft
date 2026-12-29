@@ -1,6 +1,7 @@
 #include "InputManager.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 #include <vector>
 
@@ -143,6 +144,8 @@ void InputManager::init(GLFWwindow* windowHandle) {
             glfwSetCursorPosCallback(m_handle, nullptr);
             glfwSetScrollCallback(m_handle, nullptr);
             glfwSetCharCallback(m_handle, nullptr);
+            glfwSetWindowFocusCallback(m_handle, m_previousFocusCallback);
+            m_previousFocusCallback = nullptr;
         }
         unregisterWindowBinding(m_handle, this);
         m_handle = nullptr;
@@ -160,6 +163,8 @@ void InputManager::init(GLFWwindow* windowHandle) {
     glfwSetCursorPosCallback(m_handle, cursorPosCallback);
     glfwSetScrollCallback(m_handle, scrollCallback);
     glfwSetCharCallback(m_handle, charCallback);
+    const GLFWwindowfocusfun previousFocus = glfwSetWindowFocusCallback(m_handle, focusCallback);
+    m_previousFocusCallback = previousFocus == focusCallback ? nullptr : previousFocus;
 
     // Initialize baseline cursor position to avoid a large first-frame delta.
     resetMouseDelta();
@@ -175,6 +180,8 @@ void InputManager::shutdown() {
             glfwSetCursorPosCallback(m_handle, nullptr);
             glfwSetScrollCallback(m_handle, nullptr);
             glfwSetCharCallback(m_handle, nullptr);
+            glfwSetWindowFocusCallback(m_handle, m_previousFocusCallback);
+            m_previousFocusCallback = nullptr;
         }
         unregisterWindowBinding(m_handle, this);
         m_handle = nullptr;
@@ -195,6 +202,7 @@ void InputManager::updateWithTimestamp(const double nowSeconds) {
             m_mouseY = static_cast<double>(m_snapshot.mousePosition.y);
             m_mouseDeltaX = static_cast<double>(m_snapshot.mouseDelta.x);
             m_mouseDeltaY = static_cast<double>(m_snapshot.mouseDelta.y);
+            latchPendingEdges(m_snapshot);
             return;
         }
         m_snapshot = {};
@@ -269,6 +277,7 @@ void InputManager::updateWithTimestamp(const double nowSeconds) {
     }
     m_typedCharCount = 0u;
 
+    latchPendingEdges(m_snapshot);
     m_replay.recordFrame(m_snapshot);
 }
 
@@ -293,11 +302,23 @@ void InputManager::updateGamepadState(const double nowSeconds) {
                 m_gamepadButtonsPrev[btn] = pressed;
             }
 
+            const glm::vec2 leftStick =
+                applyRadialDeadZone(state.axes[GLFW_GAMEPAD_AXIS_LEFT_X], state.axes[GLFW_GAMEPAD_AXIS_LEFT_Y],
+                                    InputSnapshot::GamepadState::kStickDeadZone);
+            const glm::vec2 rightStick =
+                applyRadialDeadZone(state.axes[GLFW_GAMEPAD_AXIS_RIGHT_X], state.axes[GLFW_GAMEPAD_AXIS_RIGHT_Y],
+                                    InputSnapshot::GamepadState::kStickDeadZone);
+
             for (size_t axis = 0u; axis < InputSnapshot::kGamepadAxisCount; ++axis) {
                 float rawValue = state.axes[axis];
-                if (axis == GLFW_GAMEPAD_AXIS_LEFT_X || axis == GLFW_GAMEPAD_AXIS_LEFT_Y ||
-                    axis == GLFW_GAMEPAD_AXIS_RIGHT_X || axis == GLFW_GAMEPAD_AXIS_RIGHT_Y) {
-                    rawValue = applyDeadZone(rawValue, InputSnapshot::GamepadState::kStickDeadZone);
+                if (axis == GLFW_GAMEPAD_AXIS_LEFT_X) {
+                    rawValue = leftStick.x;
+                } else if (axis == GLFW_GAMEPAD_AXIS_LEFT_Y) {
+                    rawValue = leftStick.y;
+                } else if (axis == GLFW_GAMEPAD_AXIS_RIGHT_X) {
+                    rawValue = rightStick.x;
+                } else if (axis == GLFW_GAMEPAD_AXIS_RIGHT_Y) {
+                    rawValue = rightStick.y;
                 } else if (axis == GLFW_GAMEPAD_AXIS_LEFT_TRIGGER || axis == GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER) {
                     // GLFW maps triggers to [-1, 1]; normalize into [0, 1].
                     rawValue = (rawValue + 1.0f) * 0.5f;
@@ -320,7 +341,123 @@ void InputManager::updateGamepadState(const double nowSeconds) {
 }
 
 const InputSnapshot& InputManager::snapshot() const {
-    return m_snapshot;
+    return m_fixedSnapshotActive ? m_fixedSnapshot : m_snapshot;
+}
+
+void InputManager::beginFixedTick() {
+    m_fixedSnapshot = m_snapshot;
+    // Present a latched press as held for the consuming tick so Held-triggered actions
+    // (jump, attack, use item) never drop a press that was released before the fixed tick.
+    for (size_t key = 0u; key < InputSnapshot::kKeyCount; ++key) {
+        m_fixedSnapshot.keys[key] = m_fixedSnapshot.keys[key] || m_pendingKeysJustPressed[key];
+    }
+    for (size_t button = 0u; button < InputSnapshot::kMouseButtonCount; ++button) {
+        m_fixedSnapshot.mouseButtons[button] =
+            m_fixedSnapshot.mouseButtons[button] || m_pendingMouseButtonsJustPressed[button];
+    }
+    for (size_t button = 0u; button < InputSnapshot::kGamepadButtonCount; ++button) {
+        m_fixedSnapshot.gamepad.buttons[button] =
+            m_fixedSnapshot.gamepad.buttons[button] || m_pendingGamepadButtonsJustPressed[button];
+    }
+    m_fixedSnapshot.keysJustPressed = m_pendingKeysJustPressed;
+    m_fixedSnapshot.keysJustReleased = m_pendingKeysJustReleased;
+    m_fixedSnapshot.keysDoubleTapped = m_pendingKeysDoubleTapped;
+    m_fixedSnapshot.mouseButtonsJustPressed = m_pendingMouseButtonsJustPressed;
+    m_fixedSnapshot.mouseButtonsJustReleased = m_pendingMouseButtonsJustReleased;
+    m_fixedSnapshot.mouseButtonsDoubleTapped = m_pendingMouseButtonsDoubleTapped;
+    m_fixedSnapshot.gamepad.buttonsJustPressed = m_pendingGamepadButtonsJustPressed;
+    m_fixedSnapshot.gamepad.buttonsJustReleased = m_pendingGamepadButtonsJustReleased;
+    m_fixedSnapshot.gamepad.buttonsDoubleTapped = m_pendingGamepadButtonsDoubleTapped;
+    m_fixedSnapshot.scrollDelta = m_pendingScrollDelta;
+    clearPendingFixedEdges();
+    m_fixedSnapshotActive = true;
+}
+
+void InputManager::endFixedTick() {
+    m_fixedSnapshotActive = false;
+}
+
+void InputManager::clearPendingFixedEdges() {
+    m_pendingKeysJustPressed.fill(false);
+    m_pendingKeysJustReleased.fill(false);
+    m_pendingKeysDoubleTapped.fill(false);
+    m_pendingMouseButtonsJustPressed.fill(false);
+    m_pendingMouseButtonsJustReleased.fill(false);
+    m_pendingMouseButtonsDoubleTapped.fill(false);
+    m_pendingGamepadButtonsJustPressed.fill(false);
+    m_pendingGamepadButtonsJustReleased.fill(false);
+    m_pendingGamepadButtonsDoubleTapped.fill(false);
+    m_pendingScrollDelta = 0.0;
+}
+
+void InputManager::clearMouseDelta() {
+    m_mouseDeltaX = 0.0;
+    m_mouseDeltaY = 0.0;
+    m_snapshot.mouseDelta = {0.0f, 0.0f};
+}
+
+void InputManager::latchPendingEdges(const InputSnapshot& snapshot) {
+    for (size_t key = 0u; key < InputSnapshot::kKeyCount; ++key) {
+        m_pendingKeysJustPressed[key] = m_pendingKeysJustPressed[key] || snapshot.keysJustPressed[key];
+        m_pendingKeysJustReleased[key] = m_pendingKeysJustReleased[key] || snapshot.keysJustReleased[key];
+        m_pendingKeysDoubleTapped[key] = m_pendingKeysDoubleTapped[key] || snapshot.keysDoubleTapped[key];
+    }
+    for (size_t button = 0u; button < InputSnapshot::kMouseButtonCount; ++button) {
+        m_pendingMouseButtonsJustPressed[button] =
+            m_pendingMouseButtonsJustPressed[button] || snapshot.mouseButtonsJustPressed[button];
+        m_pendingMouseButtonsJustReleased[button] =
+            m_pendingMouseButtonsJustReleased[button] || snapshot.mouseButtonsJustReleased[button];
+        m_pendingMouseButtonsDoubleTapped[button] =
+            m_pendingMouseButtonsDoubleTapped[button] || snapshot.mouseButtonsDoubleTapped[button];
+    }
+    for (size_t button = 0u; button < InputSnapshot::kGamepadButtonCount; ++button) {
+        m_pendingGamepadButtonsJustPressed[button] =
+            m_pendingGamepadButtonsJustPressed[button] || snapshot.gamepad.buttonsJustPressed[button];
+        m_pendingGamepadButtonsJustReleased[button] =
+            m_pendingGamepadButtonsJustReleased[button] || snapshot.gamepad.buttonsJustReleased[button];
+        m_pendingGamepadButtonsDoubleTapped[button] =
+            m_pendingGamepadButtonsDoubleTapped[button] || snapshot.gamepad.buttonsDoubleTapped[button];
+    }
+    m_pendingScrollDelta += snapshot.scrollDelta;
+}
+
+void InputManager::clearInputOnFocusLoss() {
+    m_keys.fill(false);
+    m_keysPrev.fill(false);
+    m_keysPressedSinceUpdate.fill(false);
+    m_keysReleasedSinceUpdate.fill(false);
+    m_keysJustPressed.fill(false);
+    m_keysJustReleased.fill(false);
+    m_keyLastPressTime.fill(0.0);
+
+    m_mouseButtons.fill(false);
+    m_mouseButtonsPrev.fill(false);
+    m_mouseButtonsPressedSinceUpdate.fill(false);
+    m_mouseButtonsReleasedSinceUpdate.fill(false);
+    m_mouseButtonsJustPressed.fill(false);
+    m_mouseButtonsJustReleased.fill(false);
+    m_mouseButtonLastPressTime.fill(0.0);
+
+    m_mouseDeltaX = 0.0;
+    m_mouseDeltaY = 0.0;
+    m_accumDeltaX = 0.0;
+    m_accumDeltaY = 0.0;
+    m_accumScrollY = 0.0;
+    m_typedCharCount = 0u;
+
+    clearPendingFixedEdges();
+
+    m_snapshot.keys.fill(false);
+    m_snapshot.keysJustPressed.fill(false);
+    m_snapshot.keysJustReleased.fill(false);
+    m_snapshot.keysDoubleTapped.fill(false);
+    m_snapshot.mouseButtons.fill(false);
+    m_snapshot.mouseButtonsJustPressed.fill(false);
+    m_snapshot.mouseButtonsJustReleased.fill(false);
+    m_snapshot.mouseButtonsDoubleTapped.fill(false);
+    m_snapshot.mouseDelta = {0.0f, 0.0f};
+    m_snapshot.scrollDelta = 0.0;
+    m_fixedSnapshotActive = false;
 }
 
 bool InputManager::configureInputRecording(const std::filesystem::path& path) {
@@ -387,6 +524,9 @@ void InputManager::resetMouseDelta() {
     m_accumDeltaX = 0.0;
     m_accumDeltaY = 0.0;
     m_accumScrollY = 0.0;
+    m_pendingScrollDelta = 0.0;
+    m_snapshot.mouseDelta = {0.0f, 0.0f};
+    m_snapshot.scrollDelta = 0.0;
     // Ignore the first sample after reset or capture toggle to prevent cursor-warp spikes.
     m_firstMouse = true;
 }
@@ -547,12 +687,27 @@ void InputManager::charCallback(GLFWwindow* w, unsigned int codepoint) {
 #endif
 }
 
-float InputManager::applyDeadZone(const float value, const float deadZone) {
-    if (value > deadZone) {
-        return (value - deadZone) / (1.0f - deadZone);
+void InputManager::focusCallback(GLFWwindow* w, int focused) {
+    auto* self = fromWindow(w);
+    if (self == nullptr) {
+        return;
     }
-    if (value < -deadZone) {
-        return (value + deadZone) / (1.0f - deadZone);
+    if (self->m_previousFocusCallback != nullptr) {
+        self->m_previousFocusCallback(w, focused);
     }
-    return 0.0f;
+    if (focused == GLFW_FALSE) {
+        self->clearInputOnFocusLoss();
+        return;
+    }
+    self->clearPendingFixedEdges();
+    self->resetMouseDelta();
+}
+
+glm::vec2 InputManager::applyRadialDeadZone(const float x, const float y, const float deadZone) {
+    const float magnitude = std::sqrt(x * x + y * y);
+    if (magnitude <= deadZone) {
+        return {0.0f, 0.0f};
+    }
+    const float normalizedMagnitude = std::min(1.0f, (magnitude - deadZone) / (1.0f - deadZone));
+    return {x / magnitude * normalizedMagnitude, y / magnitude * normalizedMagnitude};
 }

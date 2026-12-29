@@ -866,20 +866,64 @@ int readRenderDistance(const json& root) {
     return std::clamp(renderDistance, kMinRenderDistance, kMaxRenderDistance);
 }
 
+app::ControlSettings readControlSettings(const json& root) {
+    app::ControlSettings settings;
+    const auto controlsIt = root.find("controls");
+    if (controlsIt != root.end() && controlsIt->is_object()) {
+        readFloat(*controlsIt, "mouseSensitivity", settings.mouseSensitivity);
+        readFloat(*controlsIt, "fov", settings.fov);
+        readBool(*controlsIt, "invertY", settings.invertY);
+        readBool(*controlsIt, "viewBobbing", settings.viewBobbing);
+        readBool(*controlsIt, "toggleSprint", settings.toggleSprint);
+        readBool(*controlsIt, "toggleCrouch", settings.toggleCrouch);
+    }
+    return app::clampControlSettings(settings);
+}
+
+json toJson(const app::ControlSettings& s) {
+    return {
+        {"mouseSensitivity", s.mouseSensitivity},
+        {"fov", s.fov},
+        {"invertY", s.invertY},
+        {"viewBobbing", s.viewBobbing},
+        {"toggleSprint", s.toggleSprint},
+        {"toggleCrouch", s.toggleCrouch},
+    };
+}
+
 } // namespace
 
 namespace app {
+
+ControlSettings clampControlSettings(const ControlSettings& settings) {
+    ControlSettings result = settings;
+    const ControlSettings defaults;
+    if (!std::isfinite(result.mouseSensitivity)) {
+        result.mouseSensitivity = defaults.mouseSensitivity;
+    }
+    if (!std::isfinite(result.fov)) {
+        result.fov = defaults.fov;
+    }
+    result.mouseSensitivity = std::clamp(result.mouseSensitivity, 0.02f, 0.50f);
+    result.fov = std::clamp(result.fov, 50.0f, 110.0f);
+    return result;
+}
 
 AppSettingsData loadSettings() {
     const json root = readSettingsFile();
     AppSettingsData settings;
     settings.renderDistance = readRenderDistance(root);
     settings.renderSettings = loadRenderSettings(settings.renderSettings);
+    settings.controlSettings = readControlSettings(root);
     return settings;
 }
 
 int loadRenderDistance() {
     return readRenderDistance(readSettingsFile());
+}
+
+ControlSettings loadControlSettings() {
+    return readControlSettings(readSettingsFile());
 }
 
 RenderSettings loadRenderSettings(const RenderSettings& fallback) {
@@ -999,6 +1043,13 @@ bool saveSettings(const AppSettingsData& settings) {
     RenderSettings renderSettings = settings.renderSettings;
     normalizeRenderSettingsDependencies(renderSettings);
     root["render"] = toJson(renderSettings);
+    root["controls"] = toJson(clampControlSettings(settings.controlSettings));
+    return writeSettingsFile(root);
+}
+
+bool saveControlSettings(const ControlSettings& settings) {
+    json root = readSettingsFile();
+    root["controls"] = toJson(clampControlSettings(settings));
     return writeSettingsFile(root);
 }
 

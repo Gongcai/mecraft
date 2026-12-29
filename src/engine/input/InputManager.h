@@ -146,6 +146,20 @@ public:
     /// @param nowSeconds Monotonic timestamp in seconds.
     void updateWithTimestamp(double nowSeconds);
 
+    /// Begins a fixed-tick input view. The fixed snapshot inherits the latest held input state and
+    /// carries the accumulated discrete edges and scroll delta latched since the previous tick.
+    void beginFixedTick();
+
+    /// Ends the fixed-tick input view and restores the live per-frame snapshot for UI queries.
+    void endFixedTick();
+
+    /// Discards latched discrete edges and scroll delta without consuming them for gameplay.
+    /// UI and pause states consume input per render frame and must not leak stale edges into gameplay.
+    void clearPendingFixedEdges();
+
+    /// Clears the per-frame mouse look delta after it has been applied to the local camera.
+    void clearMouseDelta();
+
     /// Returns the read-only input snapshot captured by the most recent update.
     [[nodiscard]] const InputSnapshot& snapshot() const;
 
@@ -242,6 +256,22 @@ private:
     InputSnapshot::UIDragPayload m_draggedItem{};
     InputReplayController m_replay{};
 
+    // Discrete edge latches accumulated across render frames until consumed by the next fixed tick.
+    std::array<bool, InputSnapshot::kKeyCount> m_pendingKeysJustPressed{};
+    std::array<bool, InputSnapshot::kKeyCount> m_pendingKeysJustReleased{};
+    std::array<bool, InputSnapshot::kKeyCount> m_pendingKeysDoubleTapped{};
+    std::array<bool, InputSnapshot::kMouseButtonCount> m_pendingMouseButtonsJustPressed{};
+    std::array<bool, InputSnapshot::kMouseButtonCount> m_pendingMouseButtonsJustReleased{};
+    std::array<bool, InputSnapshot::kMouseButtonCount> m_pendingMouseButtonsDoubleTapped{};
+    std::array<bool, InputSnapshot::kGamepadButtonCount> m_pendingGamepadButtonsJustPressed{};
+    std::array<bool, InputSnapshot::kGamepadButtonCount> m_pendingGamepadButtonsJustReleased{};
+    std::array<bool, InputSnapshot::kGamepadButtonCount> m_pendingGamepadButtonsDoubleTapped{};
+    double m_pendingScrollDelta = 0.0;
+
+    // Fixed-tick snapshot presented to gameplay systems while m_fixedSnapshotActive is true.
+    InputSnapshot m_fixedSnapshot{};
+    bool m_fixedSnapshotActive = false;
+
     // Gamepad state tracking for the first joystick slot (GLFW_JOYSTICK_1 == 0).
     static constexpr int kGamepadJoystickId = GLFW_JOYSTICK_1;
     std::array<bool, InputSnapshot::kGamepadButtonCount> m_gamepadButtons{};
@@ -259,8 +289,14 @@ private:
     /// Looks up the registered InputManager bound to a GLFW window handle.
     static InputManager* fromWindow(GLFWwindow* w);
 
-    /// Rescales an analog stick axis value outside [-deadZone, deadZone] back into [-1, 1].
-    static float applyDeadZone(float value, float deadZone);
+    /// Rescales a two-axis stick sample outside a radial dead zone back into the unit disc.
+    static glm::vec2 applyRadialDeadZone(float x, float y, float deadZone);
+
+    /// Merges the live snapshot discrete edges and scroll delta into the fixed-tick latches.
+    void latchPendingEdges(const InputSnapshot& snapshot);
+
+    /// Clears held keys, mouse buttons, edge latches, mouse deltas, and scroll deltas on focus loss.
+    void clearInputOnFocusLoss();
 
     /// Updates gamepad button/axis state or clears all gamepad fields on disconnect.
     void updateGamepadState(double nowSeconds);
@@ -270,4 +306,7 @@ private:
     static void cursorPosCallback(GLFWwindow* w, double xpos, double ypos);
     static void scrollCallback(GLFWwindow* w, double xoffset, double yoffset);
     static void charCallback(GLFWwindow* w, unsigned int codepoint);
+    static void focusCallback(GLFWwindow* w, int focused);
+
+    GLFWwindowfocusfun m_previousFocusCallback = nullptr;
 };

@@ -29,18 +29,6 @@ glm::vec3 lerpVec3(const glm::vec3& a, const glm::vec3& b, const float t) {
     return a + (b - a) * t;
 }
 
-float angleDeltaDegrees(const float from, const float to) {
-    float delta = std::fmod(to - from + 180.0f, 360.0f);
-    if (delta < 0.0f) {
-        delta += 360.0f;
-    }
-    return delta - 180.0f;
-}
-
-float lerpAngleDegrees(const float from, const float to, const float t) {
-    return from + angleDeltaDegrees(from, to) * t;
-}
-
 glm::vec3 cameraFrontFromYawPitch(const float yaw, const float pitch) {
     const glm::vec3 front = {std::cos(glm::radians(yaw)) * std::cos(glm::radians(pitch)), std::sin(glm::radians(pitch)),
                              std::sin(glm::radians(yaw)) * std::cos(glm::radians(pitch))};
@@ -316,7 +304,8 @@ GameplayPresentationSnapshot GameplayPresentationBuilder::build(ecs::GameplayReg
     {
         auto view = registry.view<ecs::LocalPlayerTag, ecs::FallRollComponent>();
         for (auto e : view) {
-            snap.fallRollRadians = registry.get<ecs::FallRollComponent>(e).currentRadians;
+            const auto& fallRoll = registry.get<ecs::FallRollComponent>(e);
+            snap.fallRollRadians = lerp(fallRoll.previousRadians, fallRoll.currentRadians, alpha);
         }
     }
 
@@ -343,12 +332,11 @@ GameplayPresentationSnapshot GameplayPresentationBuilder::build(ecs::GameplayReg
                 renderEyeHeight = lerp(transformInterpolation->previousEyeHeight, transform.eyeHeight, alpha);
             }
 
-            float renderYaw = cam.yaw;
-            float renderPitch = cam.pitch;
+            // Local player look orientation is already applied per render frame; never lag it by a fixed tick.
+            const float renderYaw = cam.yaw;
+            const float renderPitch = cam.pitch;
             float renderFov = cam.fov;
             if (cameraInterpolation != nullptr && cameraInterpolation->initialized) {
-                renderYaw = lerpAngleDegrees(cameraInterpolation->previousYaw, cam.yaw, alpha);
-                renderPitch = lerp(cameraInterpolation->previousPitch, cam.pitch, alpha);
                 renderFov = lerp(cameraInterpolation->previousFov, cam.fov, alpha);
             }
             const glm::vec3 renderFront = cameraFrontFromYawPitch(renderYaw, renderPitch);
@@ -357,8 +345,13 @@ GameplayPresentationSnapshot GameplayPresentationBuilder::build(ecs::GameplayReg
             renderCamera.setYawPitch(renderYaw, renderPitch);
             (void)renderCamera.setFOV(renderFov);
 
-            // Eye position with view bob offsets
-            eyePosition = renderPosition + glm::vec3(0.0f, renderEyeHeight + viewBob.verticalOffset, 0.0f);
+            const float renderVerticalBob =
+                lerp(viewBob.previousVerticalOffset, viewBob.verticalOffset, alpha);
+            const float renderHorizontalBob =
+                lerp(viewBob.previousHorizontalOffset, viewBob.horizontalOffset, alpha);
+
+            // Eye position with interpolated view bob offsets
+            eyePosition = renderPosition + glm::vec3(0.0f, renderEyeHeight + renderVerticalBob, 0.0f);
 
             // Apply horizontal bob
             renderRight.y = 0.0f;
@@ -367,7 +360,7 @@ GameplayPresentationSnapshot GameplayPresentationBuilder::build(ecs::GameplayReg
             } else {
                 renderRight = glm::vec3(1.0f, 0.0f, 0.0f);
             }
-            eyePosition += renderRight * viewBob.horizontalOffset;
+            eyePosition += renderRight * renderHorizontalBob;
 
             renderCamera.setPosition(eyePosition);
             break;
@@ -404,8 +397,8 @@ GameplayPresentationSnapshot GameplayPresentationBuilder::build(ecs::GameplayReg
     snap.heldItemMotion.sprinting = playerQuery.isSprinting();
     snap.heldItemMotion.bobFrequency = playerQuery.getEyeBobFrequency();
     snap.heldItemMotion.bobPhaseOffset = playerQuery.getEyeBobPhaseOffset();
-    snap.heldItemMotion.cameraYawDegrees = playerQuery.getCameraYaw();
-    snap.heldItemMotion.cameraPitchDegrees = playerQuery.getCameraPitch();
+    snap.heldItemMotion.cameraYawDegrees = snap.renderCamera.getYaw();
+    snap.heldItemMotion.cameraPitchDegrees = snap.renderCamera.getPitch();
     {
         auto runtimeView = registry.view<ecs::LocalPlayerTag, ecs::BlockInteractionRuntimeComponent>();
         for (auto e : runtimeView) {

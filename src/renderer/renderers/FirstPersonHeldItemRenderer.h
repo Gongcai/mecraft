@@ -106,10 +106,11 @@ public:
     /// grid at the camera position; consumed as the per-draw light input.
     void setEnvironmentLight(float sunlight, float blockLight);
     void prepareFrameResources(const Inventory& inventory);
-    /// Advances animation state and builds the world-space model matrix for
+    /// Advances animation state by deltaTimeSeconds and builds the world-space model matrix for
     /// this frame (model_world = inverse(cameraView) * eye-space placement).
+    /// @param deltaTimeSeconds Real render-frame elapsed seconds, or zero while simulation is paused.
     void prepareFrame(const glm::mat4& cameraView, const Inventory& inventory,
-                      const FirstPersonHeldItemMotion& motion, float timeSeconds);
+                      const FirstPersonHeldItemMotion& motion, float deltaTimeSeconds);
     [[nodiscard]] bool hasPreparedDraw() const;
     /// Returns the stable object ID used by the prepared first-person GBuffer draw.
     [[nodiscard]] uint32_t firstPersonObjectId() const { return hasPreparedDraw() ? m_objectId : 0u; }
@@ -212,7 +213,7 @@ private:
     std::unordered_map<ItemID, Mesh> m_itemMeshes;
 
     bool m_hasPrevSample = false;
-    float m_prevTimeSeconds = 0.0f;
+    float m_animationTimeSeconds = 0.0f;
     ItemID m_visibleItemId = 0;
     ItemID m_lastSelectedItemId = 0;
     float m_equipProgress = 1.0f;

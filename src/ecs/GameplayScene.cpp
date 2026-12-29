@@ -3,8 +3,53 @@
 #include "util/InputFrameState.h"
 #include "components/Components.h"
 #include "../physics/PhysicsSystem.h"
+#include "../app/AppSettings.h"
+
+#include <algorithm>
 
 namespace ecs {
+
+void applyControlSettingsToRegistry(entt::registry& registry, const app::ControlSettings& settings) {
+    const app::ControlSettings clamped = app::clampControlSettings(settings);
+    auto view = registry.view<LocalPlayerTag>();
+    for (const auto entity : view) {
+        if (auto* camera = registry.try_get<CameraStateComponent>(entity)) {
+            camera->sensitivity = clamped.mouseSensitivity;
+            camera->invertY = clamped.invertY;
+            camera->fov = clamped.fov;
+        }
+        if (auto* cameraInterpolation = registry.try_get<CameraInterpolationComponent>(entity)) {
+            cameraInterpolation->previousFov = clamped.fov;
+        }
+        if (auto* sprintFov = registry.try_get<SprintFovComponent>(entity)) {
+            sprintFov->walkFov = clamped.fov;
+            sprintFov->sprintFov = std::min(120.0f, clamped.fov + 8.0f);
+        }
+        if (auto* viewBob = registry.try_get<ViewBobComponent>(entity)) {
+            viewBob->enabled = clamped.viewBobbing;
+        }
+        auto* control = registry.try_get<PlayerControlSettingsComponent>(entity);
+        if (control == nullptr) {
+            control = &registry.emplace<PlayerControlSettingsComponent>(entity);
+        }
+        if (control->toggleSprint != clamped.toggleSprint) {
+            control->sprintToggleLatched = false;
+            control->prevSprintInput = false;
+        }
+        if (control->toggleCrouch != clamped.toggleCrouch) {
+            control->crouchToggleLatched = false;
+            control->prevCrouchInput = false;
+        }
+        control->toggleSprint = clamped.toggleSprint;
+        control->toggleCrouch = clamped.toggleCrouch;
+        if (!clamped.toggleSprint) {
+            control->sprintToggleLatched = false;
+        }
+        if (!clamped.toggleCrouch) {
+            control->crouchToggleLatched = false;
+        }
+    }
+}
 
 GameplayScene::GameplayScene() : m_pipeline(GameplayPipelineProfile::Client) {}
 
@@ -12,6 +57,7 @@ void GameplayScene::initLocalPlayer(const glm::vec3& spawnPos) {
     m_localPlayer = m_registry.create();
     m_registry.emplace<LocalPlayerTag>(m_localPlayer);
     m_registry.emplace<MoveIntentComponent>(m_localPlayer);
+    m_registry.emplace<PlayerControlSettingsComponent>(m_localPlayer);
     m_registry.emplace<LookIntentComponent>(m_localPlayer);
     m_registry.emplace<HotbarIntentComponent>(m_localPlayer);
     m_registry.emplace<BlockActionIntentComponent>(m_localPlayer);
@@ -53,7 +99,7 @@ void GameplayScene::initLocalPlayer(const glm::vec3& spawnPos) {
 
     auto& sprintFov = m_registry.emplace<SprintFovComponent>(m_localPlayer);
     sprintFov.walkFov = 75.0f;
-    sprintFov.sprintFov = 90.0f;
+    sprintFov.sprintFov = std::min(120.0f, sprintFov.walkFov + 8.0f);
 
     auto& inventory = m_registry.emplace<InventoryComponent>(m_localPlayer);
     inventory.selectedHotbarSlot = 0;
@@ -80,6 +126,12 @@ void GameplayScene::initLocalPlayer(const glm::vec3& spawnPos) {
     if (!m_registry.ctxHas<InputFrameState>()) {
         m_registry.ctxSet<InputFrameState>();
     }
+
+    applyControlSettings(app::loadControlSettings());
+}
+
+void GameplayScene::applyControlSettings(const app::ControlSettings& settings) {
+    applyControlSettingsToRegistry(m_registry.registry(), settings);
 }
 
 void GameplayScene::runFixedUpdate(float dt) {

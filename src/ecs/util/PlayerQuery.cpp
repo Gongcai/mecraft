@@ -129,7 +129,8 @@ bool PlayerQuery::isMoving() const {
     auto* physics = m_registry.try_get<PhysicsBodyComponent>(e);
     if (move && physics) {
         const bool hasMoveInput = (move->move.x != 0.0f || move->move.y != 0.0f);
-        return hasMoveInput && physics->body.isGrounded;
+        const glm::vec2 horizontalVelocity(physics->body.velocity.x, physics->body.velocity.z);
+        return hasMoveInput && physics->body.isGrounded && glm::length(horizontalVelocity) > 0.25f;
     }
     return false;
 }

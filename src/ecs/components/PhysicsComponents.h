@@ -14,7 +14,11 @@ struct PhysicsBodyComponent {
 struct CharacterControllerComponent {
     PhysicsTuning tuning{};
     float standEyeHeight = 1.62f;
-    float crouchEyeHeight = 1.0f;
+    float crouchEyeHeight = 1.27f;
+    float standHalfHeight = 0.9f; // Standing collider vertical half-extent (1.8m total height).
+    float crouchHalfHeight = 0.74f; // Crouched collider vertical half-extent (1.48m total height, fits 1.5m gaps).
+    float stepSmoothSpeed = 18.0f; // Exponential decay rate for smoothing step-up camera lift.
+    float stepEyeOffset = 0.0f; // Runtime camera height offset remaining from recent step-up lifts.
     float eyeHeightLerpSpeed = 15.0f;
     bool crouchChangesEyeHeight = true;
 };

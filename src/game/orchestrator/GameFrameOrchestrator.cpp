@@ -4,6 +4,8 @@
 #include "../states/GameStateMachine.h"
 #include "../../client/GameClient.h"
 #include "../../engine/input/InputManager.h"
+#include "../../player/InputContextManager.h"
+#include "../../player/ActionMap.h"
 #ifdef MECRAFT_DEBUG
 #include <chrono>
 #include "../debug/DebugFrameProfiler.h"
@@ -33,6 +35,7 @@
 #include "../camera/CameraController.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <optional>
 
@@ -45,6 +48,16 @@ bool prepareUiOverlayFrame(RenderResourceHub& renderer, GameplayHudPresenter& hu
         return false;
     }
     return hudPresenter.prepareTextFrame(*commandList);
+}
+
+/// Recomputes camera basis vectors after applying Euler-angle look deltas outside the ECS pipeline.
+void updateCameraStateVectors(ecs::CameraStateComponent& camera) {
+    const glm::vec3 front = {std::cos(glm::radians(camera.yaw)) * std::cos(glm::radians(camera.pitch)),
+                             std::sin(glm::radians(camera.pitch)),
+                             std::sin(glm::radians(camera.yaw)) * std::cos(glm::radians(camera.pitch))};
+    camera.front = glm::normalize(front);
+    camera.right = glm::normalize(glm::cross(camera.front, glm::vec3(0.0f, 1.0f, 0.0f)));
+    camera.up = glm::normalize(glm::cross(camera.right, camera.front));
 }
 
 void sendClientInput(GameSession& session, const float fixedStep) {
@@ -86,6 +99,55 @@ void sendClientInput(GameSession& session, const float fixedStep) {
 
 } // namespace
 
+void GameFrameOrchestrator::updatePerFrameInput(GameSession& session, InputManager& input,
+                                                InputContextManager& contextManager, const float frameTime) {
+    GameStateMachine& stateMachine = session.stateMachine();
+    const InputContextType currentContext = contextManager.getCurrentContext();
+    const bool uiOrPaused = currentContext != InputContextType::Gameplay || stateMachine.pausesSimulation();
+
+    if (uiOrPaused) {
+        // UI and pause states consume input at native display refresh rate. Discard latched
+        // fixed-tick edges so a closing UI press cannot immediately re-trigger gameplay.
+        input.clearPendingFixedEdges();
+        stateMachine.update(frameTime, input.snapshot());
+        input.clearMouseDelta();
+    }
+
+    const bool gameplayActiveNow =
+        contextManager.getCurrentContext() == InputContextType::Gameplay && !stateMachine.pausesSimulation();
+    if (gameplayActiveNow) {
+        const AxisSample lookX = contextManager.getAxisSample(Axis::LookX);
+        const AxisSample lookY = contextManager.getAxisSample(Axis::LookY);
+        const bool mouseLookX = lookX.device == InputDevice::Mouse && lookX.value != 0.0f;
+        const bool mouseLookY = lookY.device == InputDevice::Mouse && lookY.value != 0.0f;
+        if (mouseLookX || mouseLookY) {
+            auto& gameplayRegistry = session.gameplayScene().registry();
+            auto& reg = gameplayRegistry.registry();
+            auto view = reg.view<ecs::LocalPlayerTag, ecs::CameraStateComponent>();
+            for (auto entity : view) {
+                const auto* health = reg.try_get<ecs::HealthComponent>(entity);
+                if (health != nullptr && health->current <= 0) {
+                    continue;
+                }
+                auto& camera = view.get<ecs::CameraStateComponent>(entity);
+                if (mouseLookX) {
+                    camera.yaw += lookX.value * camera.sensitivity;
+                }
+                if (mouseLookY) {
+                    const float verticalSign = camera.invertY ? -1.0f : 1.0f;
+                    camera.pitch =
+                        std::clamp(camera.pitch + lookY.value * camera.sensitivity * verticalSign, -89.0f, 89.0f);
+                }
+                updateCameraStateVectors(camera);
+            }
+        }
+    }
+
+    // The mouse delta has either been applied above or belongs to UI handling; clear it so the
+    // fixed-step sampling path cannot apply the same mouse look a second time.
+    input.clearMouseDelta();
+}
+
 bool GameFrameOrchestrator::runFixedUpdate(GameSession& session, InputManager& input,
                                            GameplayRenderRuntime* renderRuntime, double fixedStep,
                                            double& accumulator) {
@@ -95,7 +157,16 @@ bool GameFrameOrchestrator::runFixedUpdate(GameSession& session, InputManager& i
 #ifdef MECRAFT_DEBUG
     const auto inputStart = std::chrono::steady_clock::now();
 #endif
-    input.update();
+    const bool replayActive = input.isInputReplayActive();
+    if (replayActive) {
+        // Deterministic replay/recording owns fixed-tick sampling cadence.
+        input.update();
+    }
+    input.beginFixedTick();
+    struct FixedTickScope {
+        InputManager& manager;
+        ~FixedTickScope() { manager.endFixedTick(); }
+    } fixedTickScope{input};
     const InputSnapshot& inputSnapshot = input.snapshot();
 #ifdef MECRAFT_DEBUG
     const auto inputEnd = std::chrono::steady_clock::now();
@@ -111,7 +182,16 @@ bool GameFrameOrchestrator::runFixedUpdate(GameSession& session, InputManager& i
 #ifdef MECRAFT_DEBUG
     const auto stateMachineStart = std::chrono::steady_clock::now();
 #endif
-    session.stateMachine().update(static_cast<float>(fixedStep), inputSnapshot);
+    bool updateStateInFixedTick = true;
+    if (!replayActive) {
+        const auto* inputCtx = session.gameplayScene().services().inputContextManager.get();
+        const bool uiContext =
+            inputCtx != nullptr && inputCtx->getCurrentContext() != InputContextType::Gameplay;
+        updateStateInFixedTick = !uiContext && !session.stateMachine().pausesSimulation();
+    }
+    if (updateStateInFixedTick) {
+        session.stateMachine().update(static_cast<float>(fixedStep), inputSnapshot);
+    }
 #ifdef MECRAFT_DEBUG
     const auto stateEnd = std::chrono::steady_clock::now();
 #endif

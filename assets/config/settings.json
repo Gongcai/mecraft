@@ -7,6 +7,14 @@
   "game": {
     "renderDistance": 17
   },
+  "controls": {
+    "mouseSensitivity": 0.1,
+    "fov": 75.0,
+    "invertY": false,
+    "viewBobbing": true,
+    "toggleSprint": false,
+    "toggleCrouch": false
+  },
   "language": "zh_cn",
   "render": {
     "blockMaterialMaps": {

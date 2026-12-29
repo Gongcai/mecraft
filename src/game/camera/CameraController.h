@@ -30,11 +30,17 @@ public:
     /// when a solid block lies between the eye and desired camera position.
     [[nodiscard]] Camera computeRenderCamera(const Camera& eyeCamera, const glm::vec3& eyePosition,
                                              const IWorldView& worldView) const;
+    /// Compute the effective render camera with an explicit frame delta for obstruction smoothing.
+    /// Obstruction shortens the camera distance immediately; clearing obstruction eases the distance out.
+    [[nodiscard]] Camera computeRenderCamera(const Camera& eyeCamera, const glm::vec3& eyePosition,
+                                             const IWorldView& worldView, float deltaTimeSeconds) const;
 
 private:
     ViewMode m_viewMode = ViewMode::FirstPerson;
     float m_thirdPersonDistance = 4.0f;
     float m_thirdPersonHeight = 1.0f;
+    mutable float m_smoothedDistance = 0.0f;
+    mutable bool m_smoothedDistanceInitialized = false;
 };
 
 #endif // MECRAFT_CAMERA_CONTROLLER_H

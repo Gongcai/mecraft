@@ -49,6 +49,10 @@ public:
 
     [[nodiscard]] bool fixedUpdate(double fixedStep, double& accumulator);
     [[nodiscard]] bool updateFrame(float deltaTime);
+    /// Advances render-rate input handling (UI/pause state updates and zero-lag local mouse look).
+    /// No-op while deterministic input replay drives fixed-tick sampling.
+    /// @param frameTime Render-frame elapsed seconds.
+    void updatePerFrameInput(float frameTime);
     void setFixedInterpolationAlpha(float alpha);
     [[nodiscard]] bool renderFrame(float frameTime);
 

@@ -547,7 +547,48 @@ void SettingsScreen::buildGeneralTab(UIWidget* contentPanel, GameResources& reso
         },
         presentation->fullscreenControlAvailable());
 
+    addSectionHeader(stack, resources, loc(getLocaleManager(), "setting_controls", "Controls"));
+    m_controlSettings = app::loadControlSettings();
+    addSliderRow(stack, resources, loc(getLocaleManager(), "setting_mouse_sensitivity", "Mouse Sensitivity"), 0.02f,
+                 0.50f, m_controlSettings.mouseSensitivity, 0.01f, [this](const float value) {
+                     m_controlSettings.mouseSensitivity = value;
+                     applyControlSettingsAndSave();
+                 });
+    addSliderRow(stack, resources, loc(getLocaleManager(), "setting_field_of_view", "Field of View"), 50.0f, 110.0f,
+                 m_controlSettings.fov, 1.0f, [this](const float value) {
+                     m_controlSettings.fov = value;
+                     applyControlSettingsAndSave();
+                 });
+    addToggle(stack, resources, loc(getLocaleManager(), "setting_invert_y", "Invert Y-Axis"), m_controlSettings.invertY,
+              [this](const bool enabled) {
+                  m_controlSettings.invertY = enabled;
+                  applyControlSettingsAndSave();
+              });
+    addToggle(stack, resources, loc(getLocaleManager(), "setting_view_bobbing", "View Bobbing"),
+              m_controlSettings.viewBobbing, [this](const bool enabled) {
+                  m_controlSettings.viewBobbing = enabled;
+                  applyControlSettingsAndSave();
+              });
+    addToggle(stack, resources, loc(getLocaleManager(), "setting_toggle_sprint", "Toggle Sprint"),
+              m_controlSettings.toggleSprint, [this](const bool enabled) {
+                  m_controlSettings.toggleSprint = enabled;
+                  applyControlSettingsAndSave();
+              });
+    addToggle(stack, resources, loc(getLocaleManager(), "setting_toggle_crouch", "Toggle Crouch"),
+              m_controlSettings.toggleCrouch, [this](const bool enabled) {
+                  m_controlSettings.toggleCrouch = enabled;
+                  applyControlSettingsAndSave();
+              });
+
     finalizeScrollTab(tabLayout.scroll, stack);
+}
+
+void SettingsScreen::applyControlSettingsAndSave() {
+    m_controlSettings = app::clampControlSettings(m_controlSettings);
+    app::saveControlSettings(m_controlSettings);
+    if (m_controlSettingsSetter) {
+        m_controlSettingsSetter(m_controlSettings);
+    }
 }
 
 void SettingsScreen::buildShadowsTab(UIWidget* contentPanel, GameResources& resources) {

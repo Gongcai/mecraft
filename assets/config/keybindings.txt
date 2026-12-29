@@ -6,26 +6,31 @@
 # Gameplay Context - Main game controls
 # ============================================================
 
-# Jump - Space / Gamepad A
+# Jump - Space / Gamepad A (held so swimming/flying ascend continuously)
 Gameplay Jump Keyboard SPACE Held -
 Gameplay Jump Keyboard SPACE DoubleTap -
-Gameplay Jump Gamepad A Pressed -
+Gameplay Jump Gamepad A Held -
 
 # Crouch - Left Shift / Gamepad Right Stick Press (R3)
 Gameplay Crouch Keyboard LEFT_SHIFT Held -
 Gameplay Crouch Gamepad RIGHT_THUMB Held -
 
-# Sprint - Left Control / Gamepad Left Bumper
+# Sprint - Left Control / Double-tap W / Gamepad Left Stick Press (L3)
 Gameplay Sprint Keyboard LEFT_CONTROL Held -
-Gameplay Sprint Gamepad LB Held -
+Gameplay Sprint Keyboard W DoubleTap -
+Gameplay Sprint Gamepad LEFT_THUMB Held -
 
 # Attack - Left Click / Gamepad Right Bumper
 Gameplay Attack Mouse LEFT Held -
 Gameplay Attack Gamepad RB Held -
 
-# Use Item - Right Click / Gamepad Left Trigger (as button)
+# Use Item - Right Click / Gamepad Left Bumper (LB)
 Gameplay UseItem Mouse RIGHT Held -
 Gameplay UseItem Gamepad LEFT_BUMPER Held -
+
+# Use Item just-pressed edge for containers, doors, and buttons (device agnostic)
+Gameplay UseItemJustPressed Mouse RIGHT Pressed -
+Gameplay UseItemJustPressed Gamepad LEFT_BUMPER Pressed -
 
 # Inventory - E / Gamepad Y
 Gameplay Inventory Keyboard E Pressed -

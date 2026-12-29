@@ -51,12 +51,18 @@ void resetBreakSession(BlockBreakComponent& blockBreak, BlockInteractionRuntimeC
     runtime.breakActive = false;
     runtime.breakElapsedMs = 0.0f;
     runtime.breakRequiredMs = 0.0f;
+    runtime.breakFeedbackTimer = 0.0f;
     runtime.breakBlockPos = glm::ivec3{};
     blockBreak.active = false;
     blockBreak.blockPos = glm::ivec3{};
     blockBreak.hitNormal = glm::ivec3{};
     blockBreak.progress01 = 0.0f;
 }
+
+constexpr float kSurvivalBreakCooldownSeconds = 0.25f;
+constexpr float kSurvivalBreakFeedbackIntervalSeconds = 0.20f;
+constexpr float kBreakHitSoundVolume = 0.55f;
+constexpr int kBreakHitParticleCount = 10;
 
 std::string_view requiredToolKind(const BlockDef& blockDef) {
     switch (blockDef.materialKind) {
@@ -183,21 +189,33 @@ void BlockBreakSystem::update(SystemContext& ctx) {
 
         inventoryData.inventory.setSelectedSlot(inventoryState.selectedHotbarSlot);
 
-        runtime.creativeBreakCooldownRemaining = std::max(0.0f, runtime.creativeBreakCooldownRemaining - dt);
+        // Track button edges so single taps bypass hold-to-repeat cooldowns.
+        const bool freshBreakClick = intent.wantsBreak && !runtime.wasBreakHeld;
+        runtime.wasBreakHeld = intent.wantsBreak;
 
-        if (!intent.wantsBreak || !target.hasTarget) {
+        runtime.creativeBreakCooldownRemaining = std::max(0.0f, runtime.creativeBreakCooldownRemaining - dt);
+        runtime.survivalBreakCooldownRemaining = std::max(0.0f, runtime.survivalBreakCooldownRemaining - dt);
+
+        if (!intent.wantsBreak) {
+            runtime.creativeBreakCooldownRemaining = 0.0f;
+            runtime.survivalBreakCooldownRemaining = 0.0f;
             resetBreakSession(blockBreak, runtime);
+            continue;
+        }
+
+        if (!target.hasTarget) {
+            resetBreakSession(blockBreak, runtime);
+            if (freshBreakClick) {
+                ++runtime.heldItemSwingSequence;
+            }
             continue;
         }
 
         const glm::ivec3 hitBlock = target.targetBlock;
 
-        // Server-side distance validation: player must be within reach
-        constexpr float kMaxBreakDistance = 6.5f;
-        const glm::vec3 blockCenter = glm::vec3(hitBlock) + glm::vec3(0.5f);
-        const glm::vec3 diff = transform.position - blockCenter;
-        const float distSq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
-        if (distSq > kMaxBreakDistance * kMaxBreakDistance) {
+        // Server-side distance validation: the player's eye must be within reach of the block AABB.
+        const glm::vec3 eyePos = transform.position + glm::vec3(0.0f, transform.eyeHeight, 0.0f);
+        if (!isBlockWithinEyeReach(eyePos, hitBlock, kBlockInteractionReach)) {
             resetBreakSession(blockBreak, runtime);
             continue;
         }
@@ -211,7 +229,7 @@ void BlockBreakSystem::update(SystemContext& ctx) {
 
         if (!modeRules.shouldReportBreakProgress()) {
             // Creative instant break
-            if (runtime.creativeBreakCooldownRemaining > 0.0f)
+            if (!freshBreakClick && runtime.creativeBreakCooldownRemaining > 0.0f)
                 continue;
             if (mutableWorld == nullptr) {
                 if (ctx.services.gameClient) {
@@ -263,12 +281,18 @@ void BlockBreakSystem::update(SystemContext& ctx) {
         }
 
         // Survival break with progress
+        if (runtime.survivalBreakCooldownRemaining > 0.0f) {
+            resetBreakSession(blockBreak, runtime);
+            continue;
+        }
+
         const float requiredMs = survivalBreakDurationMs(targetBlock, inventoryData.inventory.getSelectedStack());
         if (!runtime.breakActive || runtime.breakBlockPos != hitBlock) {
             runtime.breakActive = true;
             runtime.breakBlockPos = hitBlock;
             runtime.breakElapsedMs = 0.0f;
             runtime.breakRequiredMs = requiredMs;
+            runtime.breakFeedbackTimer = 0.0f;
         }
         runtime.breakRequiredMs = requiredMs;
 
@@ -277,6 +301,17 @@ void BlockBreakSystem::update(SystemContext& ctx) {
         blockBreak.blockPos = hitBlock;
         blockBreak.hitNormal = target.hitNormal;
         blockBreak.progress01 = std::clamp(runtime.breakElapsedMs / runtime.breakRequiredMs, 0.0f, 1.0f);
+
+        // Periodically emit mining chip particles and a quieter hit sound while progress is ongoing.
+        runtime.breakFeedbackTimer -= dt;
+        if (runtime.breakFeedbackTimer <= 0.0f) {
+            if (runtime.breakElapsedMs < runtime.breakRequiredMs) {
+                audioBus.push({blockSoundEventId(targetBlock, "hit"), glm::vec3(hitBlock) + glm::vec3(0.5f), true,
+                               kBreakHitSoundVolume});
+                particleBus.push(makeImpactParticleEvent(target.hitPosition, targetBlock, kBreakHitParticleCount));
+            }
+            runtime.breakFeedbackTimer = kSurvivalBreakFeedbackIntervalSeconds;
+        }
 
         if (runtime.breakElapsedMs >= runtime.breakRequiredMs) {
             if (mutableWorld == nullptr) {
@@ -292,6 +327,7 @@ void BlockBreakSystem::update(SystemContext& ctx) {
                 } else {
                     ++runtime.heldItemSwingSequence;
                 }
+                runtime.survivalBreakCooldownRemaining = kSurvivalBreakCooldownSeconds;
                 resetBreakSession(blockBreak, runtime);
                 continue;
             }
@@ -303,6 +339,7 @@ void BlockBreakSystem::update(SystemContext& ctx) {
                 spawnWireContainerPartDrops(registry, removedWireParts, hitBlock);
                 applySelectedToolDurabilityWear(inventoryData.inventory);
                 ++runtime.heldItemSwingSequence;
+                runtime.survivalBreakCooldownRemaining = kSurvivalBreakCooldownSeconds;
                 resetBreakSession(blockBreak, runtime);
                 continue;
             }
@@ -328,6 +365,7 @@ void BlockBreakSystem::update(SystemContext& ctx) {
             }
             applySelectedToolDurabilityWear(inventoryData.inventory);
             ++runtime.heldItemSwingSequence;
+            runtime.survivalBreakCooldownRemaining = kSurvivalBreakCooldownSeconds;
             resetBreakSession(blockBreak, runtime);
         }
     }

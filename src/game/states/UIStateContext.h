@@ -14,6 +14,10 @@ class World;
 class Window;
 class PresentationController;
 
+namespace app {
+struct ControlSettings;
+}
+
 /// Narrow context for UIState — only UI-relevant dependencies.
 struct UIStateContext {
     GameStateMachine& fsm;
@@ -24,6 +28,7 @@ struct UIStateContext {
     RenderScene* renderScene = nullptr; ///< Optional; for settings screen
     World* world = nullptr; ///< Optional; for render distance control
     std::function<void(int)> renderDistanceSetter;
+    std::function<void(const app::ControlSettings&)> controlSettingsSetter;
     Window* window = nullptr;
     PresentationController* presentationController = nullptr;
 };

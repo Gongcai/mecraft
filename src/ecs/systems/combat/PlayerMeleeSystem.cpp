@@ -92,8 +92,8 @@ void PlayerMeleeSystem::update(SystemContext& ctx) {
         const glm::vec3 origin = transform.position + glm::vec3(0.0f, transform.eyeHeight, 0.0f);
         float reachLimit = melee.reach;
         if (blockTarget.hasTarget) {
-            const glm::vec3 blockCenter = glm::vec3(blockTarget.targetBlock) + glm::vec3(0.5f);
-            reachLimit = std::min(reachLimit, glm::length(blockCenter - origin));
+            // Clamp melee reach to the actual aimed block surface hit point.
+            reachLimit = std::min(reachLimit, glm::length(blockTarget.hitPosition - origin));
         }
 
         entt::entity bestTarget = entt::null;

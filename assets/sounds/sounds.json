@@ -251,6 +251,164 @@
     "mob.sheep.death": {
       "file": "foo",
       "extension": ".ogg"
+    },
+    "block.wool.break": {
+      "variants": [
+        { "file": "put1", "extension": ".wav" },
+        { "file": "put2", "extension": ".wav" },
+        { "file": "put3", "extension": ".wav" },
+        { "file": "put4", "extension": ".wav" },
+        { "file": "put5", "extension": ".wav" }
+      ]
+    },
+    "block.wool.place": {
+      "variants": [
+        { "file": "put1", "extension": ".wav" },
+        { "file": "put2", "extension": ".wav" },
+        { "file": "put3", "extension": ".wav" },
+        { "file": "put4", "extension": ".wav" },
+        { "file": "put5", "extension": ".wav" }
+      ]
+    },
+    "block.stone.hit": {
+      "variants": [
+        { "file": "put1", "extension": ".wav" },
+        { "file": "put2", "extension": ".wav" },
+        { "file": "put3", "extension": ".wav" },
+        { "file": "put4", "extension": ".wav" },
+        { "file": "put5", "extension": ".wav" }
+      ]
+    },
+    "block.stone.step": {
+      "variants": [
+        { "file": "walk_grass1", "extension": ".wav" },
+        { "file": "walk_grass2", "extension": ".wav" },
+        { "file": "walk_grass3", "extension": ".wav" },
+        { "file": "walk_grass4", "extension": ".wav" },
+        { "file": "walk_grass5", "extension": ".wav" },
+        { "file": "walk_grass6", "extension": ".wav" }
+      ]
+    },
+    "block.grass.hit": {
+      "variants": [
+        { "file": "grass1", "extension": ".wav" },
+        { "file": "grass2", "extension": ".wav" },
+        { "file": "grass3", "extension": ".wav" },
+        { "file": "grass4", "extension": ".wav" }
+      ]
+    },
+    "block.gravel.hit": {
+      "variants": [
+        { "file": "put1", "extension": ".wav" },
+        { "file": "put2", "extension": ".wav" },
+        { "file": "put3", "extension": ".wav" },
+        { "file": "put4", "extension": ".wav" },
+        { "file": "put5", "extension": ".wav" }
+      ]
+    },
+    "block.gravel.step": {
+      "variants": [
+        { "file": "walk_grass1", "extension": ".wav" },
+        { "file": "walk_grass2", "extension": ".wav" },
+        { "file": "walk_grass3", "extension": ".wav" },
+        { "file": "walk_grass4", "extension": ".wav" },
+        { "file": "walk_grass5", "extension": ".wav" },
+        { "file": "walk_grass6", "extension": ".wav" }
+      ]
+    },
+    "block.wood.hit": {
+      "variants": [
+        { "file": "put1", "extension": ".wav" },
+        { "file": "put2", "extension": ".wav" },
+        { "file": "put3", "extension": ".wav" },
+        { "file": "put4", "extension": ".wav" },
+        { "file": "put5", "extension": ".wav" }
+      ]
+    },
+    "block.wood.step": {
+      "variants": [
+        { "file": "walk_grass1", "extension": ".wav" },
+        { "file": "walk_grass2", "extension": ".wav" },
+        { "file": "walk_grass3", "extension": ".wav" },
+        { "file": "walk_grass4", "extension": ".wav" },
+        { "file": "walk_grass5", "extension": ".wav" },
+        { "file": "walk_grass6", "extension": ".wav" }
+      ]
+    },
+    "block.sand.hit": {
+      "variants": [
+        { "file": "put1", "extension": ".wav" },
+        { "file": "put2", "extension": ".wav" },
+        { "file": "put3", "extension": ".wav" },
+        { "file": "put4", "extension": ".wav" },
+        { "file": "put5", "extension": ".wav" }
+      ]
+    },
+    "block.sand.step": {
+      "variants": [
+        { "file": "walk_grass1", "extension": ".wav" },
+        { "file": "walk_grass2", "extension": ".wav" },
+        { "file": "walk_grass3", "extension": ".wav" },
+        { "file": "walk_grass4", "extension": ".wav" },
+        { "file": "walk_grass5", "extension": ".wav" },
+        { "file": "walk_grass6", "extension": ".wav" }
+      ]
+    },
+    "block.glass.hit": {
+      "variants": [
+        { "file": "grass1", "extension": ".wav" },
+        { "file": "grass2", "extension": ".wav" },
+        { "file": "grass3", "extension": ".wav" },
+        { "file": "grass4", "extension": ".wav" }
+      ]
+    },
+    "block.glass.step": {
+      "variants": [
+        { "file": "walk_grass1", "extension": ".wav" },
+        { "file": "walk_grass2", "extension": ".wav" },
+        { "file": "walk_grass3", "extension": ".wav" },
+        { "file": "walk_grass4", "extension": ".wav" },
+        { "file": "walk_grass5", "extension": ".wav" },
+        { "file": "walk_grass6", "extension": ".wav" }
+      ]
+    },
+    "block.metal.hit": {
+      "variants": [
+        { "file": "put1", "extension": ".wav" },
+        { "file": "put2", "extension": ".wav" },
+        { "file": "put3", "extension": ".wav" },
+        { "file": "put4", "extension": ".wav" },
+        { "file": "put5", "extension": ".wav" }
+      ]
+    },
+    "block.metal.step": {
+      "variants": [
+        { "file": "walk_grass1", "extension": ".wav" },
+        { "file": "walk_grass2", "extension": ".wav" },
+        { "file": "walk_grass3", "extension": ".wav" },
+        { "file": "walk_grass4", "extension": ".wav" },
+        { "file": "walk_grass5", "extension": ".wav" },
+        { "file": "walk_grass6", "extension": ".wav" }
+      ]
+    },
+    "block.wool.hit": {
+      "variants": [
+        { "file": "put1", "extension": ".wav" },
+        { "file": "put2", "extension": ".wav" },
+        { "file": "put3", "extension": ".wav" },
+        { "file": "put4", "extension": ".wav" },
+        { "file": "put5", "extension": ".wav" }
+      ]
+    },
+    "block.wool.step": {
+      "variants": [
+        { "file": "walk_grass1", "extension": ".wav" },
+        { "file": "walk_grass2", "extension": ".wav" },
+        { "file": "walk_grass3", "extension": ".wav" },
+        { "file": "walk_grass4", "extension": ".wav" },
+        { "file": "walk_grass5", "extension": ".wav" },
+        { "file": "walk_grass6", "extension": ".wav" }
+      ]
     }
   }
 }

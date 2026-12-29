@@ -302,33 +302,43 @@ uint8_t inferBlockMaterialKind(const BlockDef& def) {
             return BlockMaterialKinds::GLASS;
         }
     }
+    if (path == "ice" || containsToken(path, "_ice")) {
+        return BlockMaterialKinds::ICE;
+    }
+    if (containsToken(path, "glass")) {
+        return BlockMaterialKinds::GLASS;
+    }
     if (def.biomeTint == BiomeTintKind::Foliage || containsToken(path, "leaves")) {
         return BlockMaterialKinds::LEAVES;
     }
-    if (path == "grass" || containsToken(path, "short_grass")) {
+    if (path == "grass" || path == "grass_block" || containsToken(path, "short_grass") ||
+        containsToken(path, "tall_grass")) {
         return BlockMaterialKinds::GRASS;
     }
-    if (containsToken(path, "wool")) {
+    if (containsAnyToken(path, {"wool", "bed", "snow"})) {
         return BlockMaterialKinds::WOOL;
     }
     if (containsAnyToken(path, {"ore", "diamond", "coal", "emerald", "lapis", "redstone", "amethyst", "quartz"})) {
         return BlockMaterialKinds::ORE;
     }
     if (containsAnyToken(path, {"iron_block", "gold_block", "copper_block", "cut_copper", "raw_iron_block",
-                                "raw_gold_block", "raw_copper_block"})) {
+                                "raw_gold_block", "raw_copper_block", "anvil", "cauldron", "hopper"})) {
         return BlockMaterialKinds::METAL;
     }
-    if (containsAnyToken(path, {"log", "wood", "planks", "stem", "hyphae", "bamboo"})) {
+    if (containsAnyToken(path, {"log", "wood", "planks", "stem", "hyphae", "bamboo", "oak_", "spruce_", "birch_",
+                                "jungle_", "acacia_", "dark_oak_", "mangrove_", "cherry_", "pale_oak_", "crimson_",
+                                "warped_"})) {
         return BlockMaterialKinds::WOOD;
     }
     if (containsAnyToken(path, {"sand", "gravel"})) {
         return BlockMaterialKinds::SAND;
     }
-    if (containsAnyToken(path, {"dirt", "mud", "clay", "podzol", "mycelium"})) {
+    if (containsAnyToken(path, {"dirt", "mud", "clay", "podzol", "mycelium", "farmland"})) {
         return BlockMaterialKinds::DIRT;
     }
     if (containsAnyToken(path, {"stone", "bedrock", "deepslate", "andesite", "diorite", "granite", "tuff", "basalt",
-                                "brick", "concrete"})) {
+                                "brick", "concrete", "obsidian", "netherrack", "calcite", "dispenser", "dropper",
+                                "observer", "piston"})) {
         return BlockMaterialKinds::STONE;
     }
     return BlockMaterialKinds::DEFAULT;

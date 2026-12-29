@@ -22,6 +22,7 @@ void FallRollEffectSystem::update(SystemContext& ctx) {
             roll.elapsed = 0.0f;
         }
 
+        roll.previousRadians = roll.currentRadians;
         if (!roll.active)
             continue;
 

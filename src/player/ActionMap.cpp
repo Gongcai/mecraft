@@ -193,6 +193,9 @@ bool ActionMap::isActionDoubleTapped(Action action, InputContextType context, co
 }
 
 AxisSample ActionMap::getAxisSample(Axis axis, InputContextType context, const InputSnapshot& input) const {
+    if (axis == Axis::ScrollWheel) {
+        return {static_cast<float>(input.scrollDelta), InputDevice::Scroll};
+    }
     const auto it = m_axisBindings.find(axis);
     if (it != m_axisBindings.end()) {
         for (const auto& binding : it->second) {
@@ -268,6 +271,7 @@ static Action stringToAction(const std::string& str) {
                                                          {"Crouch", Action::Crouch},
                                                          {"Attack", Action::Attack},
                                                          {"UseItem", Action::UseItem},
+                                                         {"UseItemJustPressed", Action::UseItemJustPressed},
                                                          {"Inventory", Action::Inventory},
                                                          {"Menu", Action::Menu},
                                                          {"Hotbar1", Action::Hotbar1},
@@ -312,7 +316,9 @@ static Axis stringToAxis(const std::string& str) {
         return Axis::LookX;
     if (str == "LookY")
         return Axis::LookY;
-    return Axis::Vertical; // 或者随便选个默认
+    if (str == "ScrollWheel")
+        return Axis::ScrollWheel;
+    return Axis::Vertical; // Default fallback for unknown axis names.
 }
 
 // Helper for string to key code (Simplified)

@@ -4,13 +4,13 @@
 #include <cmath>
 
 #include "../../components/Components.h"
-#include "engine/platform/Time.h"
 
 namespace ecs {
 
 void ViewBobSystem::update(SystemContext& ctx) {
     auto& registry = ctx.registry;
     const float dt = ctx.dt;
+    constexpr float kWalkReferenceSpeed = 4.5f;
 
     auto view =
         registry
@@ -20,20 +20,27 @@ void ViewBobSystem::update(SystemContext& ctx) {
         const auto& physicsBody = view.get<PhysicsBodyComponent>(e);
         auto& viewBob = view.get<ViewBobComponent>(e);
 
-        const bool hasMoveInput = (moveIntent.move.x != 0.0f || moveIntent.move.y != 0.0f);
-        const bool shouldBob = hasMoveInput && physicsBody.body.isGrounded && !moveIntent.wantsCrouch;
+        const glm::vec2 horizontalVelocity(physicsBody.body.velocity.x, physicsBody.body.velocity.z);
+        const float horizontalSpeed = glm::length(horizontalVelocity);
+        const bool shouldBob =
+            viewBob.enabled && horizontalSpeed > 0.25f && physicsBody.body.isGrounded && !moveIntent.wantsCrouch;
 
         const float targetBlend = shouldBob ? 1.0f : 0.0f;
         const float blendSpeed = shouldBob ? viewBob.fadeInSpeed : viewBob.fadeOutSpeed;
         viewBob.blend = std::clamp(viewBob.blend + (targetBlend - viewBob.blend) * dt * blendSpeed, 0.0f, 1.0f);
 
-        const float phase = static_cast<float>(Time::getGameTime()) * viewBob.frequency;
+        viewBob.previousVerticalOffset = viewBob.verticalOffset;
+        viewBob.previousHorizontalOffset = viewBob.horizontalOffset;
 
-        const float verticalBob = viewBob.amplitude * static_cast<float>(std::sin(phase)) * viewBob.blend;
+        const float speedScale = std::clamp(horizontalSpeed / kWalkReferenceSpeed, 0.0f, 2.0f);
+        viewBob.phase += dt * viewBob.frequency * speedScale;
+
+        const float verticalBob = viewBob.amplitude * static_cast<float>(std::sin(viewBob.phase)) * viewBob.blend;
         viewBob.verticalOffset = verticalBob * verticalBob;
 
         viewBob.horizontalOffset =
-            viewBob.horizontalAmplitude * static_cast<float>(std::cos(phase + viewBob.phaseOffset)) * viewBob.blend;
+            viewBob.horizontalAmplitude * static_cast<float>(std::cos(viewBob.phase + viewBob.phaseOffset)) *
+            viewBob.blend;
     }
 }
 

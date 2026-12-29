@@ -113,6 +113,69 @@ int main() {
         }
     }
 
+    {
+        // A block that intersects only a near-plane corner probe must still shorten the camera,
+        // even though the center ray misses it.
+        Camera cornerEyeCamera;
+        const glm::vec3 cornerEyePosition(0.9f, 1.5f, 0.5f);
+        cornerEyeCamera.setPosition(cornerEyePosition);
+        cornerEyeCamera.setYawPitch(-90.0f, 0.0f);
+
+        CameraController cornerController;
+        cornerController.setViewMode(CameraController::ViewMode::ThirdPerson);
+        cornerController.setThirdPersonDistance(4.0f);
+        cornerController.setThirdPersonHeight(0.0f);
+
+        FakeWorldView worldView;
+        worldView.addSolidBlock(glm::ivec3(1, 1, 4));
+        const Camera renderCamera = cornerController.computeRenderCamera(cornerEyeCamera, cornerEyePosition, worldView);
+        if (renderCamera.getPosition().z >= 4.4f) {
+            return fail("third-person corner probes must shorten the camera before a corner-clipping voxel");
+        }
+        if (renderCamera.getPosition().z <= 3.0f) {
+            return fail("third-person corner probes must not over-shorten the camera");
+        }
+    }
+
+    {
+        CameraController smoothingController;
+        smoothingController.setViewMode(CameraController::ViewMode::ThirdPerson);
+        smoothingController.setThirdPersonDistance(4.0f);
+        smoothingController.setThirdPersonHeight(0.0f);
+
+        FakeWorldView obstructedWorld;
+        obstructedWorld.addSolidBlock(glm::ivec3(0, 1, 2));
+        constexpr float kFrameDt = 1.0f / 60.0f;
+
+        const Camera snappedIn = smoothingController.computeRenderCamera(eyeCamera, eyePosition, obstructedWorld, kFrameDt);
+        if (!nearlyEqual(snappedIn.getPosition().z, 1.82f, 0.01f)) {
+            return fail("obstructed third-person camera distance must snap in immediately");
+        }
+
+        const FakeWorldView clearWorld;
+        const Camera easingOut = smoothingController.computeRenderCamera(eyeCamera, eyePosition, clearWorld, kFrameDt);
+        if (easingOut.getPosition().z <= snappedIn.getPosition().z + 0.05f) {
+            return fail("cleared third-person camera distance must begin easing out");
+        }
+        if (easingOut.getPosition().z >= 4.3f) {
+            return fail("cleared third-person camera distance must not snap out immediately");
+        }
+
+        Camera converged = easingOut;
+        for (int i = 0; i < 180; ++i) {
+            converged = smoothingController.computeRenderCamera(eyeCamera, eyePosition, clearWorld, kFrameDt);
+        }
+        if (!nearlyEqual(converged.getPosition().z, 4.5f, 0.05f)) {
+            return fail("unobstructed third-person camera distance must converge back to the configured distance");
+        }
+
+        const Camera snappedInAgain =
+            smoothingController.computeRenderCamera(eyeCamera, eyePosition, obstructedWorld, kFrameDt);
+        if (!nearlyEqual(snappedInAgain.getPosition().z, 1.82f, 0.01f)) {
+            return fail("re-obstruction must again snap the third-person camera inward immediately");
+        }
+    }
+
     std::cout << "[camera_controller_test] PASS\n";
     return EXIT_SUCCESS;
 }

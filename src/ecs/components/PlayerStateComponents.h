@@ -19,6 +19,7 @@ struct FallRollComponent {
     bool active = false;
     float elapsed = 0.0f;
     float currentRadians = 0.0f;
+    float previousRadians = 0.0f;
     static constexpr float kMaxRadians = 0.06f;
     static constexpr float kDurationSeconds = 0.24f;
     static constexpr float kPeakRatio = 0.35f;

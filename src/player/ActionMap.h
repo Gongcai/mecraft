@@ -18,10 +18,11 @@ enum class InputContextType {
 };
 
 enum class Axis {
-    Vertical, // 控制前后
-    Horizontal, // 控制左右
-    LookX, // X轴视角移动
-    LookY // Y轴视角移动
+    Vertical, // Forward and backward movement axis.
+    Horizontal, // Left and right strafe axis.
+    LookX, // Horizontal camera look axis.
+    LookY, // Vertical camera look axis.
+    ScrollWheel // Exact mouse wheel delta, exposed without collapsing to discrete steps.
 };
 
 enum class Action {
@@ -31,6 +32,7 @@ enum class Action {
     // Mouse actions
     Attack, // e.g. Left Click
     UseItem, // e.g. Right Click
+    UseItemJustPressed, // Device-agnostic just-pressed edge for item use interactions.
     Inventory, // e.g. E or I
     Menu, // e.g. ESC
     // Hotbar slot selection
