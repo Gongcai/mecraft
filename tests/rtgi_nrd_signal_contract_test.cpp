@@ -1,7 +1,9 @@
 #include "renderer/contracts/RtgiNrdSignalContract.h"
+#include "renderer/core/RenderSettings.h"
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -77,11 +79,19 @@ namespace {
                                           std::istreambuf_iterator<char>()};
     return signalSource.find("const float RTGI_NRD_FP16_MAX = 65504.0;") != std::string::npos &&
            signalSource.find("const float RTGI_NRD_EPSILON = 1.0e-6;") != std::string::npos &&
+           signalSource.find("((pixel.x ^ pixel.y) ^ frameIndex) & 1u") != std::string::npos &&
+           signalSource.find("uvec2 rtgiCheckerboardScreenTexel(uvec2 packedTexel, uint frameIndex, uint mode)") !=
+               std::string::npos &&
+           signalSource.find("return uvec2((packedTexel.x << 1u) | parity, packedTexel.y);") != std::string::npos &&
            signalSource.find("dot(color, vec3(0.25, 0.5, 0.25))") != std::string::npos &&
            signalSource.find("exp2(-200.0 * roughness * roughness)") != std::string::npos &&
            packSource.find("layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D "
                            "uPackedDiffuseRadianceHitDistance;") != std::string::npos &&
            packSource.find("layout(set = 0, binding = 3, rg32ui) uniform uimage2D uValidation;") != std::string::npos &&
+           packSource.find("rtgiCheckerboardScreenTexel(uvec2(packedTexel), pc.checkerboardState.w, "
+                           "pc.checkerboardState.y)") != std::string::npos &&
+           packSource.find("imageLoad(uValidation, packedTexel)") != std::string::npos &&
+           packSource.find("texelFetch(uDepthTexture, screenTexel, 0)") != std::string::npos &&
            packSource.find("uRelaxDiffuseRadianceHitDistance") == std::string::npos &&
            packSource.find("uReblurDiffuseRadianceHitDistance") == std::string::npos &&
            packSource.find("MECRAFT_RTGI_SIGNAL_PACK_RELAX") != std::string::npos &&
@@ -91,20 +101,31 @@ namespace {
            packSource.find("vec3 sceneRadiance = rawSignal.rgb * pc.preExposureAndInverse.y;") != std::string::npos &&
            packSource.find("uvec4(validationWord, validation.y, 0u, 0u)") != std::string::npos &&
            traceSource.find("vec3 preExposedIndirect = indirectRadiance * preExposure;") != std::string::npos &&
+           traceSource.find("rtgiCheckerboardScreenTexel(packedTexel, pc.materialGeometryCounts.w, "
+                            "checkerboardMode)") != std::string::npos &&
+           traceSource.find("rtgiCheckerboardPackedWidth(fullWidth)") != std::string::npos &&
+           traceSource.find("rtgiWriteResult(writeTexel, primarySample.radiance") != std::string::npos &&
            traceSource.find("uEmissiveDirectRadiance") == std::string::npos &&
            traceSource.find("uCombinedDiffuseRadianceHitDistance") == std::string::npos &&
            traceSource.find("result.radiance = rtgiSuppressSolarSkyLobe(sampleSkyRadiance(uSkyCapture, rayDirection), "
                             "rayDirection) *") != std::string::npos &&
            traceSource.find("rtgiOffsetSurfaceOrigin") != std::string::npos &&
            traceSource.find("dot(geometricNormal, outgoingDirection) < 0.0 ? -1.0 : 1.0") != std::string::npos &&
-           guideSource.find("layout(binding = 4, rgba16f) uniform writeonly image2D uMotion;") != std::string::npos &&
-           guideSource.find("layout(binding = 7, r8) uniform writeonly image2D uReprojectionCoverage;") !=
+           guideSource.find("layout(binding = 4) uniform sampler2D uPerObjectVelocityTexture;") !=
+               std::string::npos &&
+           guideSource.find("layout(binding = 5, rgba16f) uniform writeonly image2D uMotion;") != std::string::npos &&
+           guideSource.find("layout(binding = 8, r8) uniform writeonly image2D uReprojectionCoverage;") !=
                std::string::npos &&
            guideSource.find("#ifdef MECRAFT_NRD_GUIDE_PREP_LEAKAGE_GUIDES") != std::string::npos &&
            guideSource.find("uValidationTexture") == std::string::npos &&
            guideSource.find("uPreviousValidationTexture") == std::string::npos &&
            guideSource.find("uValidationHistory") == std::string::npos &&
            guideSource.find("vec2 motion = -texelFetch(uVelocityTexture, texel, 0).rg;") != std::string::npos &&
+           guideSource.find("perObjectVelocity.a > 0.5 && nrdGuideFinite(perObjectVelocity)") !=
+               std::string::npos &&
+           guideSource.find("motion = -perObjectVelocity.rg;") != std::string::npos &&
+           guideSource.find("motionViewZ = perObjectVelocity.b;") != std::string::npos &&
+           pipelineSource.find("guideResources.perObjectVelocity = perObjectVelocity;") != std::string::npos &&
            guideSource.find("float nrdGuideMaterialId(SurfaceMaterial material, float roughness)") !=
                std::string::npos &&
            guideSource.find("vec3 nrdGuideVoxelGeometricNormal(vec3 shadingNormal)") != std::string::npos &&
@@ -128,6 +149,17 @@ namespace {
            pipelineSource.find("glm::vec2 nrdCameraJitterPixels(const TemporalJitter& jitter)") != std::string::npos &&
            pipelineSource.find("return -jitter.pixels;") != std::string::npos &&
            pipelineSource.find("commonSettings.motionVectorScale[2] = 1.0f;") != std::string::npos &&
+           pipelineSource.find("commonSettings.frameIndex = nrdFrameIndex;") != std::string::npos &&
+           pipelineSource.find("const uint32_t nrdFrameIndex = static_cast<uint32_t>(ctx.frameIndex);") !=
+               std::string::npos &&
+           pipelineSource.find("traceSettings.checkerboardFrameIndex = nrdFrameIndex;") != std::string::npos &&
+           pipelineSource.find("packSettings.checkerboardFrameIndex = nrdFrameIndex;") != std::string::npos &&
+           pipelineSource.find("reblurSettings.checkerboardMode =") != std::string::npos &&
+           pipelineSource.find("::nrd::CheckerboardMode::BLACK") != std::string::npos &&
+           pipelineSource.find("nrdCheckerboardConfigurationValid(settings.nrd, settings.rtgi)") !=
+               std::string::npos &&
+           pipelineSource.find("m_currentSettings.nrd.checkerboardEnabled != settings.nrd.checkerboardEnabled") !=
+               std::string::npos &&
            pipelineSource.find("relaxSettings.minMaterialForDiffuse = 4.0f;") != std::string::npos &&
            pipelineSource.find("relaxSettings.enableAntiFirefly = false;") != std::string::npos &&
            pipelineSource.find("reblurSettings.minMaterialForDiffuse = 4.0f;") != std::string::npos &&
@@ -176,6 +208,8 @@ namespace {
            debugShaderSource.find("vec3 denoised = debugNrdSceneRadiance(textureUv);") != std::string::npos &&
            sceneSource.find("ctx.jitter.pixels.x = frameX * 0.5f;") != std::string::npos &&
            sceneSource.find("ctx.jitter.pixels.y = -frameY * 0.5f;") != std::string::npos &&
+           sceneSource.find("normalizedSettings.nrd.checkerboardEnabled != m_settings.nrd.checkerboardEnabled") !=
+               std::string::npos &&
            sceneSource.find("m_previousContext.camera.projection != ctx.camera.projection") == std::string::npos &&
            modelSceneSource.find("previousContext.camera.projection != context.camera.projection") ==
                std::string::npos &&
@@ -191,6 +225,100 @@ namespace {
            lightingSource.find("uRtgiRadianceScale pRtgi.z") != std::string::npos &&
            lightingSource.find("* uRtgiRadianceScale;") != std::string::npos;
 }
+[[nodiscard]] bool validateCheckerboardMapping() {
+    using namespace renderer::contracts;
+    if (rtgiCheckerboardPackedWidth(0u) != 0u || rtgiCheckerboardPackedWidth(1u) != 1u ||
+        rtgiCheckerboardPackedWidth(2u) != 1u || rtgiCheckerboardPackedWidth(4u) != 2u ||
+        rtgiCheckerboardPackedWidth(5u) != 3u || rtgiActiveTraceWidth(5u, false) != 5u ||
+        rtgiActiveTraceWidth(5u, true) != 3u || !rtgiCheckerboardModeValid(RtgiCheckerboardMode::Black) ||
+        !rtgiCheckerboardModeValid(RtgiCheckerboardMode::White) ||
+        rtgiTraceMaterialFlags(false, false, RtgiCheckerboardMode::Black) != 0u ||
+        rtgiTraceMaterialFlags(true, false, RtgiCheckerboardMode::Black) !=
+            kRtgiTraceMaterialFlagReferenceSampling ||
+        rtgiTraceMaterialFlags(false, true, RtgiCheckerboardMode::Black) !=
+            kRtgiTraceMaterialFlagCheckerboardEnabled ||
+        rtgiTraceMaterialFlags(false, true, RtgiCheckerboardMode::White) !=
+            (kRtgiTraceMaterialFlagCheckerboardEnabled | kRtgiTraceMaterialFlagCheckerboardWhite)) {
+        return false;
+    }
+    for (uint32_t frameIndex = 0u; frameIndex < 8u; ++frameIndex) {
+        for (uint32_t y = 0u; y < 8u; ++y) {
+            for (uint32_t x = 0u; x < 16u; ++x) {
+                const glm::uvec2 pixel{x, y};
+                const uint32_t expected = ((x ^ y) ^ frameIndex) & 1u;
+                if (rtgiCheckerboardField(pixel, frameIndex) != expected ||
+                    rtgiCheckerboardPixelValid(pixel, frameIndex, RtgiCheckerboardMode::Black) != (expected == 0u) ||
+                    rtgiCheckerboardPixelValid(pixel, frameIndex, RtgiCheckerboardMode::White) != (expected == 1u) ||
+                    rtgiCheckerboardPackedTexel(pixel) != glm::uvec2(x >> 1u, y)) {
+                    return false;
+                }
+            }
+        }
+    }
+    const uint32_t widths[] = {1u, 2u, 5u, 6u, 7u};
+    for (const uint32_t width : widths) {
+        const uint32_t packedWidth = rtgiCheckerboardPackedWidth(width);
+        for (uint32_t frameIndex = 0u; frameIndex < 6u; ++frameIndex) {
+            for (const RtgiCheckerboardMode mode : {RtgiCheckerboardMode::Black, RtgiCheckerboardMode::White}) {
+                bool mapped[8][4] = {};
+                for (uint32_t y = 0u; y < 4u; ++y) {
+                    for (uint32_t packedX = 0u; packedX < packedWidth; ++packedX) {
+                        const glm::uvec2 packedTexel{packedX, y};
+                        const glm::uvec2 screenTexel = rtgiCheckerboardScreenTexel(packedTexel, frameIndex, mode);
+                        if (screenTexel.y != y) {
+                            return false;
+                        }
+                        if (screenTexel.x >= width) {
+                            // Only the trailing odd-width pair may map out of bounds, and only when the
+                            // in-bounds member of that pair is invalid for the current phase.
+                            if (packedX + 1u != packedWidth || width != packedWidth * 2u - 1u ||
+                                rtgiCheckerboardPixelValid(glm::uvec2(packedX * 2u, y), frameIndex, mode)) {
+                                return false;
+                            }
+                            continue;
+                        }
+                        if (!rtgiCheckerboardPixelValid(screenTexel, frameIndex, mode) ||
+                            rtgiCheckerboardPackedTexel(screenTexel) != packedTexel || mapped[screenTexel.x][y]) {
+                            return false;
+                        }
+                        mapped[screenTexel.x][y] = true;
+                    }
+                    for (uint32_t x = 0u; x < width; ++x) {
+                        if (rtgiCheckerboardPixelValid(glm::uvec2(x, y), frameIndex, mode) != mapped[x][y]) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool validateCheckerboardSettings() {
+    NrdSettings nrd;
+    RtgiSettings rtgi;
+    if (!nrdCheckerboardConfigurationValid(nrd, rtgi)) {
+        return false;
+    }
+    nrd.checkerboardEnabled = true;
+    nrd.method = NrdDiffuseMethod::Relax;
+    if (nrdCheckerboardConfigurationValid(nrd, rtgi)) {
+        return false;
+    }
+    nrd.method = NrdDiffuseMethod::Reblur;
+    if (!nrdCheckerboardConfigurationValid(nrd, rtgi)) {
+        return false;
+    }
+    rtgi.referenceSamplingEnabled = true;
+    if (nrdCheckerboardConfigurationValid(nrd, rtgi)) {
+        return false;
+    }
+    rtgi.referenceSamplingEnabled = false;
+    nrd.checkerboardEnabled = false;
+    nrd.method = NrdDiffuseMethod::Relax;
+    return nrdCheckerboardConfigurationValid(nrd, rtgi);
+}
 } // namespace
 
 int main() {
@@ -200,12 +328,20 @@ int main() {
     valid = requireTrue(kRtgiNrdFp16Max == 65504.0f && kRtgiNrdEpsilon == 1.0e-6f,
                         "RTGI NRD FP16 and epsilon constants must remain exact") &&
             valid;
-    valid = requireTrue(sizeof(RtgiSignalPackPushConstants) == 112u && alignof(RtgiSignalPackPushConstants) == 16u &&
+    valid = requireTrue(sizeof(RtgiSignalPackPushConstants) == 128u && alignof(RtgiSignalPackPushConstants) == 16u &&
                             offsetof(RtgiSignalPackPushConstants, inverseProjection) == 0u &&
                             offsetof(RtgiSignalPackPushConstants, renderExtentAndInverse) == 64u &&
                             offsetof(RtgiSignalPackPushConstants, reblurParametersAndDiffuseRoughness) == 80u &&
-                            offsetof(RtgiSignalPackPushConstants, preExposureAndInverse) == 96u,
+                            offsetof(RtgiSignalPackPushConstants, preExposureAndInverse) == 96u &&
+                            offsetof(RtgiSignalPackPushConstants, checkerboardState) == 112u &&
+                            RtgiSignalPackPushConstants{}.checkerboardState.z == 1u,
                         "RTGI signal-pack push constants must remain Vulkan-minimum compatible") &&
+            valid;
+    valid = requireTrue(validateCheckerboardMapping(),
+                        "RTGI checkerboard mapping must match NRD 4.17.3 for even/odd widths, rows, and frames") &&
+            valid;
+    valid = requireTrue(validateCheckerboardSettings(),
+                        "NRD checkerboard settings must reject RELAX and reference-sampling combinations") &&
             valid;
 
     const std::optional<glm::vec3> sceneRadiance = rtgiRemovePreExposure(glm::vec3(4.0f, 8.0f, 12.0f), 4.0f);

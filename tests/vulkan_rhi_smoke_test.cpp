@@ -881,6 +881,7 @@ void setNrdIdentityMatrix(float (&matrix)[16]) {
         velocity[pixel * 2u + 0u] = glm::packHalf1x16(0.125f);
         velocity[pixel * 2u + 1u] = glm::packHalf1x16(-0.125f);
     }
+    std::vector<uint16_t> perObjectVelocity(kPixelCount * 4u, 0u);
 
     constexpr RhiTextureUsageFlags kSampledUsage = rhiFlag(RhiTextureUsage::Sampled);
     constexpr RhiTextureUsageFlags kDepthUsage =
@@ -891,6 +892,7 @@ void setNrdIdentityMatrix(float (&matrix)[16]) {
     NrdSmokeTexture normalAoTexture;
     NrdSmokeTexture materialTexture;
     NrdSmokeTexture velocityTexture;
+    NrdSmokeTexture perObjectVelocityTexture;
     NrdSmokeTexture motionTexture;
     NrdSmokeTexture normalRoughnessTexture;
     NrdSmokeTexture viewZTexture;
@@ -913,6 +915,7 @@ void setNrdIdentityMatrix(float (&matrix)[16]) {
         destroyNrdSmokeTexture(device, viewZTexture);
         destroyNrdSmokeTexture(device, normalRoughnessTexture);
         destroyNrdSmokeTexture(device, motionTexture);
+        destroyNrdSmokeTexture(device, perObjectVelocityTexture);
         destroyNrdSmokeTexture(device, velocityTexture);
         destroyNrdSmokeTexture(device, materialTexture);
         destroyNrdSmokeTexture(device, normalAoTexture);
@@ -945,6 +948,11 @@ void setNrdIdentityMatrix(float (&matrix)[16]) {
                                              velocity.size() * sizeof(uint16_t), RhiResourceState::ShaderRead,
                                              velocityTexture),
                        "velocity") &&
+        requireTexture(createNrdSmokeTexture(device, "VulkanSmoke.NRD.Guide.PerObjectVelocity",
+                                             RhiTextureFormat::Rgba16Float, kWidth, kHeight, kSampledUsage,
+                                             perObjectVelocity.data(), perObjectVelocity.size() * sizeof(uint16_t),
+                                             RhiResourceState::ShaderRead, perObjectVelocityTexture),
+                       "per-object velocity") &&
         requireTexture(createNrdSmokeTexture(device, "VulkanSmoke.NRD.Guide.Motion", RhiTextureFormat::Rgba16Float,
                                              kWidth, kHeight, kGuideOutputUsage, nullptr, 0u,
                                              RhiResourceState::Undefined, motionTexture),
@@ -1014,6 +1022,8 @@ void setNrdIdentityMatrix(float (&matrix)[16]) {
         resources.normalAo = importTexture(normalAoTexture, RhiResourceState::ShaderRead, RhiResourceState::ShaderRead);
         resources.material = importTexture(materialTexture, RhiResourceState::ShaderRead, RhiResourceState::ShaderRead);
         resources.velocity = importTexture(velocityTexture, RhiResourceState::ShaderRead, RhiResourceState::ShaderRead);
+        resources.perObjectVelocity =
+            importTexture(perObjectVelocityTexture, RhiResourceState::ShaderRead, RhiResourceState::ShaderRead);
         resources.motion = importTexture(motionTexture, RhiResourceState::Undefined, RhiResourceState::ShaderWrite);
         resources.normalRoughness =
             importTexture(normalRoughnessTexture, RhiResourceState::Undefined, RhiResourceState::ShaderWrite);
@@ -1046,8 +1056,8 @@ void setNrdIdentityMatrix(float (&matrix)[16]) {
         settings.writeLeakageGuides = writeLeakageGuides;
         const RgPassHandle guideHandle = pass.addGraphPass(graph, frame, settings, resources, inputReady);
         bool passValid = resources.depth.isValid() && resources.normalAo.isValid() && resources.material.isValid() &&
-                         resources.velocity.isValid() && resources.motion.isValid() &&
-                         resources.normalRoughness.isValid() && resources.viewZ.isValid() &&
+                         resources.velocity.isValid() && resources.perObjectVelocity.isValid() &&
+                         resources.motion.isValid() && resources.normalRoughness.isValid() && resources.viewZ.isValid() &&
                          resources.reprojectionCoverage.isValid() && readbackResource.isValid() &&
                          (!writeLeakageGuides || (resources.leakageNormal.isValid() && resources.leakageViewZ.isValid())) &&
                          guideHandle.isValid();

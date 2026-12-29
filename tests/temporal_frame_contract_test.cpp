@@ -27,6 +27,14 @@ bool requireTrue(const bool condition, const char* message) {
     return true;
 }
 
+bool nearFloat(const float lhs, const float rhs, const float tolerance = 1.0e-4f) {
+    return std::abs(lhs - rhs) <= tolerance;
+}
+
+bool finiteVec2(const glm::vec2 value) {
+    return std::isfinite(value.x) && std::isfinite(value.y);
+}
+
 RhiTextureHandle textureHandle(const uint32_t index) {
     return {index, 1u};
 }
@@ -96,8 +104,20 @@ bool testRtgiNrdDependencyNormalization() {
 
     settings.rtgi.enabled = false;
     settings.nrd.enabled = true;
-    return requireTrue(normalizeRenderSettingsDependencies(settings) && !settings.nrd.enabled,
-                       "runtime settings normalization must disable NRD with RTGI");
+    if (!requireTrue(normalizeRenderSettingsDependencies(settings) && !settings.nrd.enabled,
+                     "runtime settings normalization must disable NRD with RTGI")) {
+        return false;
+    }
+
+    RenderSettings checkerboardSource;
+    checkerboardSource.nrd.method = NrdDiffuseMethod::Reblur;
+    checkerboardSource.nrd.checkerboardEnabled = true;
+    RenderSettings checkerboardDecoded;
+    return requireTrue(
+        app::deserializeRenderSettings(app::serializeRenderSettings(checkerboardSource), checkerboardDecoded, error) &&
+            checkerboardDecoded.nrd.method == NrdDiffuseMethod::Reblur &&
+            checkerboardDecoded.nrd.checkerboardEnabled,
+        "NRD checkerboard settings must round-trip through render settings JSON");
 }
 
 bool testTemporalReconstructionSelection() {
@@ -160,6 +180,81 @@ bool testMotionVectorConvention() {
            requireTrue(TemporalMotionVectorConvention::minimumStoredValue == -2.0f &&
                            TemporalMotionVectorConvention::maximumStoredValue == 2.0f,
                        "motion-vector storage range must match RG16F resolve clamping");
+}
+
+// CPU mirror of the Rgba16Float PerObjectVelocity 4-channel contract:
+// rg = current minus previous top-left texture UV velocity,
+// b = previous minus current positive view-space Z motion,
+// a = 1.0 when valid dynamic 2.5D motion was written, 0.0 otherwise.
+struct PerObjectVelocitySample final {
+    glm::vec2 textureUvVelocity{0.0f};
+    float currentPositiveViewZ = 0.0f;
+    float previousPositiveViewZ = 0.0f;
+    float motionViewZ = 0.0f;
+    float alpha = 0.0f;
+};
+
+struct GuideMotionSample final {
+    glm::vec2 uvMotion{0.0f};
+    float motionViewZ = 0.0f;
+    bool fromPerObject = false;
+};
+
+glm::vec2 clipToTopLeftTextureUv(const glm::vec4& clip) {
+    const glm::vec2 ndc = glm::vec2(clip.x, clip.y) / clip.w;
+    return glm::vec2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
+}
+
+PerObjectVelocitySample evaluatePerObjectVelocity(const glm::mat4& currentModelViewProj,
+                                                  const glm::mat4& previousModelViewProj,
+                                                  const glm::vec4& localPosition) {
+    PerObjectVelocitySample sample;
+    const glm::vec4 currentClip = currentModelViewProj * localPosition;
+    const glm::vec4 previousClip = previousModelViewProj * localPosition;
+    const bool clipFinite = std::isfinite(currentClip.x) && std::isfinite(currentClip.y) &&
+                            std::isfinite(currentClip.z) && std::isfinite(currentClip.w) &&
+                            std::isfinite(previousClip.x) && std::isfinite(previousClip.y) &&
+                            std::isfinite(previousClip.z) && std::isfinite(previousClip.w);
+    if (!clipFinite || currentClip.w <= 1.0e-5f || previousClip.w <= 1.0e-5f) {
+        return sample;
+    }
+    const glm::vec2 currentUv = clipToTopLeftTextureUv(currentClip);
+    const glm::vec2 previousUv = clipToTopLeftTextureUv(previousClip);
+    if (!finiteVec2(currentUv) || !finiteVec2(previousUv)) {
+        return sample;
+    }
+    sample.textureUvVelocity = currentUv - previousUv;
+    sample.currentPositiveViewZ = currentClip.w;
+    sample.previousPositiveViewZ = previousClip.w;
+    sample.motionViewZ = sample.previousPositiveViewZ - sample.currentPositiveViewZ;
+    sample.alpha = 1.0f;
+    return sample;
+}
+
+bool sampleMotionFinite(const PerObjectVelocitySample& sample) {
+    return finiteVec2(sample.textureUvVelocity) && std::isfinite(sample.currentPositiveViewZ) &&
+           std::isfinite(sample.previousPositiveViewZ) && std::isfinite(sample.motionViewZ) &&
+           std::isfinite(sample.alpha);
+}
+
+glm::vec2 resolveVelocity(const PerObjectVelocitySample& sample, const glm::vec2& cameraVelocity) {
+    return (sampleMotionFinite(sample) && sample.alpha > 0.5f) ? sample.textureUvVelocity : cameraVelocity;
+}
+
+GuideMotionSample selectGuideMotion(const PerObjectVelocitySample& sample, const glm::vec2& cameraUvMotion,
+                                    const float cameraMotionViewZ) {
+    if (sampleMotionFinite(sample) && sample.alpha > 0.5f) {
+        return {-sample.textureUvVelocity, sample.motionViewZ, true};
+    }
+    return {cameraUvMotion, cameraMotionViewZ, false};
+}
+
+// NRD stores signed negative View-Z, takes abs() in UnpackViewZ, then adds
+// IN_MV.z * motionVectorScale.z to obtain the previous positive linear Z.
+float nrdPreviousLinearZ(const float currentPositiveViewZ, const float motionViewZ) {
+    const float storedSignedViewZ = -currentPositiveViewZ;
+    const float currentLinearZ = std::abs(storedSignedViewZ);
+    return currentLinearZ + motionViewZ;
 }
 
 glm::vec2 applySkyHomography(const renderer::contracts::TemporalSkyReprojectionHomography& homography,
@@ -573,6 +668,202 @@ bool testFrameValidation() {
                        "missing HDR output view must be rejected explicitly");
 }
 
+bool testDynamicObject25DMotion() {
+    const glm::mat4 projection = glm::perspective(glm::radians(70.0f), 16.0f / 9.0f, 0.1f, 500.0f);
+    if (!requireTrue(projection[2][3] == -1.0f && projection[3][3] == 0.0f,
+                     "right-handed perspective projection must make clip W equal -viewPos.z")) {
+        return false;
+    }
+    const glm::mat4 view =
+        glm::lookAt(glm::vec3(0.0f), glm::vec3(0.0f, 0.0f, -1.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+    const glm::mat4 viewProj = projection * view;
+    const glm::vec4 localPoint(0.0f, 0.0f, 0.0f, 1.0f);
+
+    // Pure view-Z motion toward the camera: previous depth 10 -> current 8.
+    {
+        const PerObjectVelocitySample sample = evaluatePerObjectVelocity(
+            viewProj * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -8.0f)),
+            viewProj * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -10.0f)), localPoint);
+        if (!requireTrue(sample.alpha > 0.5f && nearFloat(sample.currentPositiveViewZ, 8.0f) &&
+                             nearFloat(sample.previousPositiveViewZ, 10.0f) &&
+                             nearFloat(sample.motionViewZ, 2.0f) &&
+                             nearFloat(sample.textureUvVelocity.x, 0.0f) &&
+                             nearFloat(sample.textureUvVelocity.y, 0.0f),
+                         "pure Z motion toward the camera must produce positive previous-minus-current view Z")) {
+            return false;
+        }
+        if (!requireTrue(nearFloat(nrdPreviousLinearZ(sample.currentPositiveViewZ, sample.motionViewZ), 10.0f),
+                         "NRD must reconstruct the previous positive linear Z from pure Z motion")) {
+            return false;
+        }
+        const GuideMotionSample guide = selectGuideMotion(sample, glm::vec2(0.25f, -0.1f), -1.5f);
+        if (!requireTrue(guide.fromPerObject && nearFloat(guide.uvMotion.x, 0.0f) &&
+                             nearFloat(guide.uvMotion.y, 0.0f) && nearFloat(guide.motionViewZ, 2.0f),
+                         "guide prep must use valid per-object pure Z motion with zero XY motion")) {
+            return false;
+        }
+        // Pure Z motion has zero XY velocity; alpha must still select the
+        // per-object branch instead of a magnitude threshold on rg.
+        const glm::vec2 resolvedWithCameraVarying = resolveVelocity(sample, glm::vec2(0.25f, -0.1f));
+        if (!requireTrue(nearFloat(resolvedWithCameraVarying.x, 0.0f) &&
+                             nearFloat(resolvedWithCameraVarying.y, 0.0f),
+                         "velocity resolve must override camera motion for a pure Z dynamic object")) {
+            return false;
+        }
+        const float oldMagnitudeHeuristic = glm::dot(sample.textureUvVelocity, sample.textureUvVelocity);
+        if (!requireTrue(oldMagnitudeHeuristic <= 1.0e-10f,
+                         "pure Z regression case must keep rg near zero to guard the alpha flag contract")) {
+            return false;
+        }
+    }
+
+    // Pure view-Z motion away from the camera: previous depth 8 -> current 10.
+    {
+        const PerObjectVelocitySample sample = evaluatePerObjectVelocity(
+            viewProj * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -10.0f)),
+            viewProj * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -8.0f)), localPoint);
+        if (!requireTrue(sample.alpha > 0.5f && nearFloat(sample.motionViewZ, -2.0f) &&
+                             nearFloat(nrdPreviousLinearZ(sample.currentPositiveViewZ, sample.motionViewZ), 8.0f),
+                         "pure Z motion away from the camera must reconstruct the previous depth")) {
+            return false;
+        }
+    }
+
+    // Lateral motion: same depth, object moves along +X.
+    {
+        const glm::mat4 currentMvp =
+            viewProj * glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 0.0f, -10.0f));
+        const glm::mat4 previousMvp = viewProj * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -10.0f));
+        const PerObjectVelocitySample sample =
+            evaluatePerObjectVelocity(currentMvp, previousMvp, localPoint);
+        const glm::vec2 currentUv = clipToTopLeftTextureUv(currentMvp * localPoint);
+        const glm::vec2 previousUv = clipToTopLeftTextureUv(previousMvp * localPoint);
+        if (!requireTrue(sample.alpha > 0.5f && sample.textureUvVelocity.x > 1.0e-4f &&
+                             nearFloat(sample.textureUvVelocity.y, 0.0f) &&
+                             nearFloat(sample.motionViewZ, 0.0f),
+                         "lateral dynamic motion must populate rg velocity with zero view Z motion")) {
+            return false;
+        }
+        const GuideMotionSample guide = selectGuideMotion(sample, glm::vec2(0.0f), 0.0f);
+        const glm::vec2 previousFromGuide = currentUv + guide.uvMotion;
+        if (!requireTrue(guide.fromPerObject && nearFloat(previousFromGuide.x, previousUv.x) &&
+                             nearFloat(previousFromGuide.y, previousUv.y),
+                         "guide previous UV must reconstruct the previous lateral screen position")) {
+            return false;
+        }
+        const glm::vec2 resolved = resolveVelocity(sample, glm::vec2(0.3f, 0.2f));
+        if (!requireTrue(nearFloat(resolved.x, sample.textureUvVelocity.x) &&
+                             nearFloat(resolved.y, sample.textureUvVelocity.y),
+                         "velocity resolve must select per-object lateral velocity")) {
+            return false;
+        }
+    }
+
+    // Combined camera + object motion.
+    {
+        const glm::mat4 previousCameraView =
+            glm::lookAt(glm::vec3(0.0f), glm::vec3(0.0f, 0.0f, -1.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+        const glm::mat4 currentCameraView =
+            glm::lookAt(glm::vec3(0.25f, 0.05f, 0.5f), glm::vec3(0.25f, 0.05f, -0.5f), glm::vec3(0.0f, 1.0f, 0.0f));
+        const glm::mat4 previousMvp = projection * previousCameraView *
+                                      glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -10.0f));
+        const glm::mat4 currentMvp = projection * currentCameraView *
+                                     glm::translate(glm::mat4(1.0f), glm::vec3(0.4f, 0.0f, -9.0f));
+        const PerObjectVelocitySample sample =
+            evaluatePerObjectVelocity(currentMvp, previousMvp, localPoint);
+        const glm::vec2 currentUv = clipToTopLeftTextureUv(currentMvp * localPoint);
+        const glm::vec2 previousUv = clipToTopLeftTextureUv(previousMvp * localPoint);
+        if (!requireTrue(sample.alpha > 0.5f && nearFloat(sample.currentPositiveViewZ, 9.5f) &&
+                             nearFloat(sample.previousPositiveViewZ, 10.0f) &&
+                             nearFloat(sample.motionViewZ, 0.5f),
+                         "combined camera and object motion must keep current and previous view depths exact")) {
+            return false;
+        }
+        const GuideMotionSample guide = selectGuideMotion(sample, glm::vec2(0.0f), 0.0f);
+        const glm::vec2 previousFromGuide = currentUv + guide.uvMotion;
+        if (!requireTrue(guide.fromPerObject && nearFloat(previousFromGuide.x, previousUv.x) &&
+                             nearFloat(previousFromGuide.y, previousUv.y) &&
+                             nearFloat(nrdPreviousLinearZ(sample.currentPositiveViewZ, guide.motionViewZ), 10.0f),
+                         "guide prep must combine camera and object motion into exact previous UV and view Z")) {
+            return false;
+        }
+
+        // Static camera reprojection of the current world point sees depth 9.0,
+        // which differs from the object's true previous depth 10.0.
+        const glm::mat4 cameraOnlyPreviousMvp = projection * previousCameraView *
+                                                glm::translate(glm::mat4(1.0f), glm::vec3(0.4f, 0.0f, -9.0f));
+        const PerObjectVelocitySample cameraOnlySample =
+            evaluatePerObjectVelocity(currentMvp, cameraOnlyPreviousMvp, localPoint);
+        const float cameraMotionViewZ = cameraOnlySample.previousPositiveViewZ - cameraOnlySample.currentPositiveViewZ;
+        if (!requireTrue(nearFloat(cameraOnlySample.currentPositiveViewZ, 9.5f) &&
+                             nearFloat(cameraOnlySample.previousPositiveViewZ, 9.0f) &&
+                             nearFloat(cameraMotionViewZ, -0.5f),
+                         "static camera reprojection must ignore object motion in view Z")) {
+            return false;
+        }
+
+        // alpha == 0 selects the static camera fallback.
+        PerObjectVelocitySample staticSample = sample;
+        staticSample.alpha = 0.0f;
+        const GuideMotionSample staticGuide =
+            selectGuideMotion(staticSample, glm::vec2(0.125f, -0.25f), cameraMotionViewZ);
+        const glm::vec2 resolvedStatic = resolveVelocity(staticSample, glm::vec2(0.125f, -0.25f));
+        if (!requireTrue(!staticGuide.fromPerObject &&
+                             nearFloat(staticGuide.uvMotion.x, 0.125f) &&
+                             nearFloat(staticGuide.uvMotion.y, -0.25f) &&
+                             nearFloat(staticGuide.motionViewZ, cameraMotionViewZ) &&
+                             nearFloat(resolvedStatic.x, 0.125f) && nearFloat(resolvedStatic.y, -0.25f),
+                         "alpha 0 must fall back to camera-derived UV and view Z motion")) {
+            return false;
+        }
+    }
+
+    // Invalid clip-space depths and non-finite transforms must write alpha 0.
+    {
+        const PerObjectVelocitySample behindCurrent = evaluatePerObjectVelocity(
+            viewProj * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 1.0f)),
+            viewProj * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -8.0f)), localPoint);
+        const PerObjectVelocitySample behindPrevious = evaluatePerObjectVelocity(
+            viewProj * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, -8.0f)),
+            viewProj * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.0f, 1.0f)), localPoint);
+        glm::mat4 nonFiniteMvp = viewProj;
+        nonFiniteMvp[3][3] = std::numeric_limits<float>::quiet_NaN();
+        const PerObjectVelocitySample nonFinite =
+            evaluatePerObjectVelocity(nonFiniteMvp, viewProj, localPoint);
+        if (!requireTrue(behindCurrent.alpha == 0.0f && behindPrevious.alpha == 0.0f && nonFinite.alpha == 0.0f &&
+                             behindCurrent.textureUvVelocity == glm::vec2(0.0f) &&
+                             behindPrevious.motionViewZ == 0.0f &&
+                             finiteVec2(nonFinite.textureUvVelocity) && std::isfinite(nonFinite.motionViewZ),
+                         "invalid clip W or non-finite transforms must reject cleanly with alpha 0")) {
+            return false;
+        }
+        const GuideMotionSample fallback =
+            selectGuideMotion(behindCurrent, glm::vec2(0.05f, 0.0f), 0.5f);
+        if (!requireTrue(!fallback.fromPerObject && nearFloat(fallback.motionViewZ, 0.5f),
+                         "invalid dynamic samples must fall back to static reprojection")) {
+            return false;
+        }
+    }
+
+    const std::string targetsPath =
+        std::string(MECRAFT_TEST_SOURCE_DIR) + "/src/renderer/targets/DeferredRenderTargets.cpp";
+    std::ifstream targetsFile(targetsPath, std::ios::binary);
+    if (!requireTrue(targetsFile.is_open(), "DeferredRenderTargets source must be readable")) {
+        return false;
+    }
+    const std::string targetsSource{std::istreambuf_iterator<char>(targetsFile),
+                                    std::istreambuf_iterator<char>()};
+    if (!requireTrue(targetsSource.find("DeferredTargets.PerObjectVelocity\", RhiTextureFormat::Rgba16Float") !=
+                             std::string::npos &&
+                         targetsSource.find("desc.texture = m_perObjectVelocityHandle;\n    desc.viewType = "
+                                            "RhiTextureViewType::Texture2D;\n    desc.format = "
+                                            "RhiTextureFormat::Rgba16Float;") != std::string::npos,
+                     "PerObjectVelocity texture and view must use RGBA16F")) {
+        return false;
+    }
+    return true;
+}
+
 bool testTemporalUpscaleDispatch() {
     TemporalUpscalePass pass;
     UpscaleSettings settings;
@@ -641,6 +932,8 @@ int main() {
     if (!testStableSceneIdentity())
         return 1;
     if (!testFrameValidation())
+        return 1;
+    if (!testDynamicObject25DMotion())
         return 1;
     if (!testTemporalUpscaleDispatch())
         return 1;

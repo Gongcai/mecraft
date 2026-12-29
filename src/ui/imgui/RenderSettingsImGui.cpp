@@ -298,6 +298,10 @@ bool showRtgiSettings(RenderSettings& settings) {
     static constexpr const char* kNrdMethods[] = {"RELAX", "REBLUR"};
     if (ImGui::Combo("NRD Diffuse Method", &method, kNrdMethods, IM_ARRAYSIZE(kNrdMethods))) {
         settings.nrd.method = static_cast<NrdDiffuseMethod>(method);
+        if (settings.nrd.method != NrdDiffuseMethod::Reblur) {
+            // Checkerboard 1 spp is only valid with REBLUR_DIFFUSE.
+            settings.nrd.checkerboardEnabled = false;
+        }
         changed = true;
     }
     changed |= ImGui::SliderFloat("NRD Denoising Range", &settings.nrd.denoisingRange, 1.0f, 4096.0f, "%.1f");
@@ -308,6 +312,8 @@ bool showRtgiSettings(RenderSettings& settings) {
     if (settings.nrd.method == NrdDiffuseMethod::Relax) {
         changed |= ImGui::SliderInt("NRD RELAX A-Trous Iterations", &settings.nrd.relaxAtrousIterations, 2, 8);
     } else {
+        changed |=
+            ImGui::Checkbox("NRD REBLUR Checkerboard 1 spp", &settings.nrd.checkerboardEnabled);
         changed |= ImGui::SliderFloat("NRD REBLUR Hit Distance A", &settings.nrd.reblurHitDistanceConstantScale, 0.1f,
                                       32.0f, "%.2f");
         changed |= ImGui::SliderFloat("NRD REBLUR Hit Distance B", &settings.nrd.reblurHitDistanceViewZScale, 0.001f,

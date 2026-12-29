@@ -101,7 +101,14 @@ namespace {
            traceSource.find("rtgiSuppressSolarSkyLobe(sampleSkyRadiance(uSkyCapture, rayDirection), rayDirection)") !=
                std::string::npos &&
            traceSource.find("ivec2 noiseTexel = ivec2(uvec2(texel) % uvec2(noiseExtent));") != std::string::npos &&
-           traceSource.find("pc.materialGeometryCounts.z != 0u") != std::string::npos &&
+           traceSource.find("bool referenceSampling = (materialFlags & "
+                            "RTGI_TRACE_MATERIAL_FLAG_REFERENCE_SAMPLING) != 0u;") != std::string::npos &&
+           traceSource.find("bool checkerboard = (materialFlags & "
+                            "RTGI_TRACE_MATERIAL_FLAG_CHECKERBOARD_ENABLED) != 0u;") != std::string::npos &&
+           traceSource.find("uint activeWidth = checkerboard ? rtgiCheckerboardPackedWidth(fullWidth) : fullWidth;") !=
+               std::string::npos &&
+           traceSource.find("rtgiCheckerboardScreenTexel(packedTexel, pc.materialGeometryCounts.w, "
+                            "checkerboardMode)") != std::string::npos &&
            traceSource.find("? rtgiReferenceR2Sample(pc.frameMaskAndFlags.x, uvec2(texel))") !=
                std::string::npos &&
            traceSource.find("rtgiPixelScrambledCranleyPattersonRotation(") != std::string::npos &&
@@ -150,6 +157,9 @@ namespace {
            counterSource.find("atomicMax(uCounters.words[RTGI_TRACE_COUNTER_PEAK_CANDIDATE]") != std::string::npos &&
            counterSource.find("any(notEqual(pc.renderExtentAndContract.xy, uvec2(imageSize(uValidation))))") !=
                std::string::npos &&
+           counterSource.find("uvec2 activeExtent = uvec2(pc.renderExtentAndContract.w, "
+                              "pc.renderExtentAndContract.y);") != std::string::npos &&
+           counterSource.find("bool inside = all(lessThan(texel, activeExtent));") != std::string::npos &&
            pipelineSource.find(
                "const bool rtgiTraceInspection = isRtgiTraceInspectionView(settings.debug.viewMode);") !=
                std::string::npos &&

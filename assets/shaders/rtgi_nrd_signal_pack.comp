@@ -23,6 +23,7 @@ layout(push_constant) uniform RtgiSignalPackPushConstants {
     vec4 renderExtentAndInverse;
     vec4 reblurParametersAndDiffuseRoughness;
     vec4 preExposureAndInverse;
+    uvec4 checkerboardState;
 } pc;
 
 void rtgiSignalPackWriteZero(ivec2 texel) {
@@ -48,50 +49,66 @@ bool rtgiSignalPackReconstructViewZ(ivec2 texel, float depth, out float viewZ) {
 }
 
 void main() {
-    ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
     ivec2 extent = ivec2(pc.renderExtentAndInverse.xy);
-    if (texel.x >= extent.x || texel.y >= extent.y) {
+    uvec2 fullExtent = uvec2(pc.renderExtentAndInverse.xy);
+    ivec2 packedTexel = ivec2(gl_GlobalInvocationID.xy);
+    uint activeWidth = pc.checkerboardState.z;
+    if (packedTexel.x >= int(activeWidth) || packedTexel.y >= extent.y) {
         return;
     }
 
-    uvec4 validation = imageLoad(uValidation, texel);
+    bool checkerboard = pc.checkerboardState.x != 0u;
+    ivec2 screenTexel = packedTexel;
+    if (checkerboard) {
+        uvec2 mappedTexel =
+            rtgiCheckerboardScreenTexel(uvec2(packedTexel), pc.checkerboardState.w, pc.checkerboardState.y);
+        if (mappedTexel.x >= fullExtent.x) {
+            // Odd-width trailing pair: the valid checkerboard phase lies outside the logical image,
+            // so NRD ignores this packed texel for the current frame.
+            rtgiSignalPackWriteZero(packedTexel);
+            return;
+        }
+        screenTexel = ivec2(mappedTexel);
+    }
+
+    uvec4 validation = imageLoad(uValidation, packedTexel);
     uint classification = validation.x & RTGI_TRACE_VALIDATION_CLASSIFICATION_MASK;
-    vec4 rawSignal = texelFetch(uRawDiffuseRadianceHitDistance, texel, 0);
+    vec4 rawSignal = texelFetch(uRawDiffuseRadianceHitDistance, packedTexel, 0);
     vec3 sceneRadiance = rawSignal.rgb * pc.preExposureAndInverse.y;
-    float depth = texelFetch(uDepthTexture, texel, 0).r;
+    float depth = texelFetch(uDepthTexture, screenTexel, 0).r;
     bool rawSignalValid = rtgiNrdFinite(rawSignal) && rtgiNrdFinite(sceneRadiance) &&
                           all(greaterThanEqual(sceneRadiance, vec3(0.0))) &&
                           rawSignal.a >= 0.0 && rtgiNrdFinite(depth) && depth >= 0.0 && depth <= 1.0;
     if (!rawSignalValid) {
-        rtgiSignalPackFail(texel, validation);
+        rtgiSignalPackFail(packedTexel, validation);
         return;
     }
 
     if (classification == RTGI_TRACE_CLASS_SKY || classification == RTGI_TRACE_CLASS_TRANSLUCENT) {
-        rtgiSignalPackWriteZero(texel);
+        rtgiSignalPackWriteZero(packedTexel);
         return;
     }
     if (classification == RTGI_TRACE_CLASS_NON_FINITE) {
-        rtgiSignalPackWriteZero(texel);
-        imageStore(uValidation, texel, uvec4(validation.x, validation.y, 0u, 0u));
+        rtgiSignalPackWriteZero(packedTexel);
+        imageStore(uValidation, packedTexel, uvec4(validation.x, validation.y, 0u, 0u));
         return;
     }
     if (classification != RTGI_TRACE_CLASS_HIT && classification != RTGI_TRACE_CLASS_MISS) {
-        rtgiSignalPackFail(texel, validation);
+        rtgiSignalPackFail(packedTexel, validation);
         return;
     }
 
 #if defined(MECRAFT_RTGI_SIGNAL_PACK_RELAX)
     vec4 relaxSignal = rtgiRelaxFrontEndPackRadianceAndHitDistance(sceneRadiance, rawSignal.a);
     if (!rtgiNrdFinite(relaxSignal)) {
-        rtgiSignalPackFail(texel, validation);
+        rtgiSignalPackFail(packedTexel, validation);
         return;
     }
-    imageStore(uPackedDiffuseRadianceHitDistance, texel, relaxSignal);
+    imageStore(uPackedDiffuseRadianceHitDistance, packedTexel, relaxSignal);
 #else
     float viewZ;
-    if (!rtgiSignalPackReconstructViewZ(texel, depth, viewZ)) {
-        rtgiSignalPackFail(texel, validation);
+    if (!rtgiSignalPackReconstructViewZ(screenTexel, depth, viewZ)) {
+        rtgiSignalPackFail(packedTexel, validation);
         return;
     }
     float normalizedHitDistance = rtgiReblurFrontEndGetNormalizedHitDistance(
@@ -100,9 +117,9 @@ void main() {
     vec4 reblurSignal = rtgiReblurFrontEndPackRadianceAndNormalizedHitDistance(
         sceneRadiance, normalizedHitDistance);
     if (!rtgiNrdFinite(normalizedHitDistance) || !rtgiNrdFinite(reblurSignal)) {
-        rtgiSignalPackFail(texel, validation);
+        rtgiSignalPackFail(packedTexel, validation);
         return;
     }
-    imageStore(uPackedDiffuseRadianceHitDistance, texel, reblurSignal);
+    imageStore(uPackedDiffuseRadianceHitDistance, packedTexel, reblurSignal);
 #endif
 }

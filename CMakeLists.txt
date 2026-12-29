@@ -1200,6 +1200,7 @@ if(MECRAFT_BUILD_TESTS)
     add_mecraft_test(presented_frame_rate_sampler_test tests/presented_frame_rate_sampler_test.cpp)
     if(MECRAFT_RHI_BACKEND_OPENGL)
         add_mecraft_test(rhi_core_test tests/rhi_core_test.cpp)
+        add_mecraft_test(deferred_render_targets_test tests/deferred_render_targets_test.cpp)
     endif()
     add_mecraft_test(rhi_device_factory_test tests/rhi_device_factory_test.cpp)
     target_compile_definitions(rhi_device_factory_test PRIVATE

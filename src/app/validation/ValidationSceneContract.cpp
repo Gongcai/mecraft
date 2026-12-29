@@ -173,6 +173,10 @@ constexpr double kWorldDaySeconds = 1200.0;
 [[nodiscard]] StableContentHash renderSettingsContentHash(const RenderSettings& settings) {
     Json profileSettings = app::serializeRenderSettings(settings);
     profileSettings.at("rtgi").erase("cutoutTraversal");
+    // Preserve locked validation captures while the checkerboard setting stays at its disabled default.
+    if (!settings.nrd.checkerboardEnabled) {
+        profileSettings.at("nrd").erase("checkerboardEnabled");
+    }
     const std::string serialized = profileSettings.dump();
     return renderer::contracts::stableContentHashBytes(serialized.data(), serialized.size());
 }

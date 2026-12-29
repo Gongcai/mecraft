@@ -107,6 +107,7 @@ layout(std140, binding = 33) uniform DebugParams {
 #define uDebugViewMode pFlags0.z
 #define uFrameIndex pFlags0.w
 #define uFreezeBias pFlags1.x
+#define uSsgiEnabled pFlags1.y
 #define uNrdDiffuseEncoding pRtgiParams.x
 #define uRtgiPreExposure max(pRtgiParams.y, 1.0e-6)
 #define uNrdDiffuseAvailable (pRtgiParams.z > 0.5)
@@ -890,17 +891,20 @@ void main() {
     }
 
     if (uDebugViewMode == 81) {
-        FragColor = vec4(tonemapPreview(texture(uSsgiTex, textureUv).rgb), 1.0);
+        FragColor = uSsgiEnabled != 0 ? vec4(tonemapPreview(texture(uSsgiTex, textureUv).rgb), 1.0)
+                                      : vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
 
     if (uDebugViewMode == 82) {
-        FragColor = vec4(tonemapPreview(texture(uSsgiTex, textureUv).rgb * 8.0), 1.0);
+        FragColor = uSsgiEnabled != 0 ? vec4(tonemapPreview(texture(uSsgiTex, textureUv).rgb * 8.0), 1.0)
+                                      : vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
 
     if (uDebugViewMode == 83) {
-        FragColor = vec4(vec3(texture(uSsgiTex, textureUv).a), 1.0);
+        FragColor = uSsgiEnabled != 0 ? vec4(vec3(texture(uSsgiTex, textureUv).a), 1.0)
+                                      : vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
 

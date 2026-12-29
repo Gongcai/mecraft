@@ -61,7 +61,8 @@ void rtgiTraceCounterAtomicAdd64(uint lowWord, uint highWord, uint value) {
 void main() {
     uint localIndex = gl_LocalInvocationIndex;
     uvec2 texel = gl_GlobalInvocationID.xy;
-    bool inside = all(lessThan(texel, pc.renderExtentAndContract.xy));
+    uvec2 activeExtent = uvec2(pc.renderExtentAndContract.w, pc.renderExtentAndContract.y);
+    bool inside = all(lessThan(texel, activeExtent));
     uint candidateCount = 0u;
     uint confirmedCount = 0u;
     uint skyCount = 0u;
@@ -146,7 +147,8 @@ void main() {
         if (pc.renderExtentAndContract.z != RTGI_TRACE_COUNTER_CONTRACT_VERSION) {
             atomicOr(uCounters.words[RTGI_TRACE_COUNTER_INVARIANT_ERROR], RTGI_TRACE_COUNTER_ERROR_CONTRACT);
         }
-        if (any(notEqual(pc.renderExtentAndContract.xy, uvec2(imageSize(uValidation))))) {
+        if (any(notEqual(pc.renderExtentAndContract.xy, uvec2(imageSize(uValidation)))) ||
+            pc.renderExtentAndContract.w == 0u || pc.renderExtentAndContract.w > pc.renderExtentAndContract.x) {
             atomicOr(uCounters.words[RTGI_TRACE_COUNTER_INVARIANT_ERROR], RTGI_TRACE_COUNTER_ERROR_EXTENT);
         }
     }

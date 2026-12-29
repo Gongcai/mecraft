@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <iostream>
 #include <fstream>
+#include <iterator>
 #include <vector>
 
 namespace {
@@ -71,12 +72,15 @@ void DeferredRenderTargets::initializeTextureState(RhiCommandList& commandList, 
     m_textureStates[textureStateKey(texture)] = stableState;
 }
 
-bool DeferredRenderTargets::ensureSize(const int width, const int height, const int shadowResolution) {
+bool DeferredRenderTargets::ensureSize(const int width, const int height, const int shadowResolution,
+                                       const bool ssgiEnabled) {
     const int targetWidth = std::max(1, width);
     const int targetHeight = std::max(1, height);
     const int targetShadow = std::max(256, shadowResolution);
     if (m_ready && m_width == targetWidth && m_height == targetHeight && m_shadowResolution == targetShadow) {
-        return true;
+        // The extent did not change; only the optional SSGI target set may
+        // need to transition between allocated and released.
+        return syncSsgiTextures(ssgiEnabled);
     }
 
     destroyFramebuffers();
@@ -118,9 +122,12 @@ bool DeferredRenderTargets::ensureSize(const int width, const int height, const 
         shutdown();
         return false;
     }
-    if (!createSsgiTextures()) {
-        shutdown();
-        return false;
+    if (ssgiEnabled) {
+        if (!createSsgiTextures()) {
+            shutdown();
+            return false;
+        }
+        m_ssgiEnabled = true;
     }
     if (!createCsmShadowTextures()) {
         shutdown();
@@ -146,7 +153,7 @@ bool DeferredRenderTargets::ensureSize(const int width, const int height, const 
 void DeferredRenderTargets::initializePersistentTextureStates() {
     assert(m_rhiDevice != nullptr);
 
-    const RhiTextureHandle colorTextures[] = {
+    std::vector<RhiTextureHandle> colorTextures = {
         m_gAlbedoHandle, m_gNormalAoHandle, m_gVoxelLightHandle, m_gMaterialHandle, m_gMaterialAuxHandle,
         m_gF0MetallicHandle, m_gObjectMaterialIdHandle,
         // SceneLighting/SceneComposite/TransparentComposite/Reflection/Cloud
@@ -157,10 +164,17 @@ void DeferredRenderTargets::initializePersistentTextureStates() {
         m_historyCloudHandle[0], m_historyCloudHandle[1], m_historyVolumetricHandle[0], m_historyVolumetricHandle[1],
         m_temporalCurrentHandle, m_velocityHandle, m_perObjectVelocityHandle, m_weatherMaskHandle, m_reactiveMaskHandle,
         m_transparencyMaskHandle, m_ssaoFilteredHandle, m_ssaoHalfResHandle, m_ssaoHalfResFilteredHandle,
-        m_ssaoHistoryHandle[0], m_ssaoHistoryHandle[1], m_ssaoTemporalHandle, m_ssgiHandle, m_ssgiHalfResHandle,
-        m_ssgiDenoiseHandle[0], m_ssgiDenoiseHandle[1], m_ssgiHistoryHandle[0], m_ssgiHistoryHandle[1],
-        m_ssgiMomentsHistoryHandle[0], m_ssgiMomentsHistoryHandle[1], m_ssgiTemporalHandle, m_ssgiTemporalMomentsHandle,
-        m_csmShadowColor0Handle, m_csmShadowColor1Handle};
+        m_ssaoHistoryHandle[0], m_ssaoHistoryHandle[1], m_ssaoTemporalHandle, m_csmShadowColor0Handle,
+        m_csmShadowColor1Handle};
+    if (m_ssgiEnabled) {
+        // SSGI targets only exist while the SSGI pass is active; the state
+        // map must track them exactly when they are allocated.
+        const RhiTextureHandle ssgiTextures[] = {
+            m_ssgiHandle, m_ssgiHalfResHandle, m_ssgiDenoiseHandle[0], m_ssgiDenoiseHandle[1],
+            m_ssgiHistoryHandle[0], m_ssgiHistoryHandle[1], m_ssgiMomentsHistoryHandle[0],
+            m_ssgiMomentsHistoryHandle[1], m_ssgiTemporalHandle, m_ssgiTemporalMomentsHandle};
+        colorTextures.insert(colorTextures.end(), std::begin(ssgiTextures), std::end(ssgiTextures));
+    }
     const RhiTextureHandle depthTextures[] = {m_gDepthHandle,
                                               m_historyDepthHandle[0],
                                               m_historyDepthHandle[1],
@@ -674,7 +688,10 @@ bool DeferredRenderTargets::createMotionTextures() {
                            rhiFlag(RhiTextureUsage::TransferSrc) | rhiFlag(RhiTextureUsage::TransferDst),
                        m_temporalCurrentHandle) ||
         !createTexture("DeferredTargets.Velocity", RhiTextureFormat::Rg16Float, attachmentUsage, m_velocityHandle) ||
-        !createTexture("DeferredTargets.PerObjectVelocity", RhiTextureFormat::Rg16Float, attachmentUsage,
+        // PerObjectVelocity RGBA16F contract: rg = current minus previous
+        // texture UV velocity, b = previous minus current positive view-space
+        // depth, a = 1.0 when valid dynamic 2.5D motion was written.
+        !createTexture("DeferredTargets.PerObjectVelocity", RhiTextureFormat::Rgba16Float, attachmentUsage,
                        m_perObjectVelocityHandle) ||
         !createTexture("DeferredTargets.WeatherMask", RhiTextureFormat::R8Unorm, attachmentUsage,
                        m_weatherMaskHandle) ||
@@ -819,10 +836,61 @@ bool DeferredRenderTargets::createSsgiTextures() {
 }
 
 void DeferredRenderTargets::destroySsgiTextures() {
-    if (m_rhiDevice == nullptr) {
-        return;
+    if (m_rhiDevice != nullptr) {
+        RhiTextureHandle* textures[] = {&m_ssgiHandle,
+                                        &m_ssgiHalfResHandle,
+                                        &m_ssgiDenoiseHandle[0],
+                                        &m_ssgiDenoiseHandle[1],
+                                        &m_ssgiHistoryHandle[0],
+                                        &m_ssgiHistoryHandle[1],
+                                        &m_ssgiMomentsHistoryHandle[0],
+                                        &m_ssgiMomentsHistoryHandle[1],
+                                        &m_ssgiTemporalHandle,
+                                        &m_ssgiTemporalMomentsHandle};
+        for (RhiTextureHandle* texture : textures) {
+            if (texture->isValid()) {
+                m_rhiDevice->destroyTexture(*texture);
+                *texture = {};
+            }
+        }
     }
+    m_ssgiEnabled = false;
+    m_ssgiHistoryIndex = 0;
+}
 
+void DeferredRenderTargets::destroySsgiTextureViews() {
+    RhiDevice* const viewDevice = m_rhiViewDevice != nullptr ? m_rhiViewDevice : m_rhiDevice;
+    if (viewDevice != nullptr) {
+        RhiTextureViewHandle* views[] = {&m_ssgiView,
+                                         &m_ssgiHalfResView,
+                                         &m_ssgiDenoiseView[0],
+                                         &m_ssgiDenoiseView[1],
+                                         &m_ssgiHistoryView[0],
+                                         &m_ssgiHistoryView[1],
+                                         &m_ssgiMomentsHistoryView[0],
+                                         &m_ssgiMomentsHistoryView[1],
+                                         &m_ssgiTemporalView,
+                                         &m_ssgiTemporalMomentsView};
+        for (RhiTextureViewHandle* view : views) {
+            if (view->isValid()) {
+                viewDevice->destroyTextureView(*view);
+                *view = {};
+            }
+        }
+    }
+    m_ssgiView = {};
+    m_ssgiHalfResView = {};
+    m_ssgiDenoiseView[0] = {};
+    m_ssgiDenoiseView[1] = {};
+    m_ssgiHistoryView[0] = {};
+    m_ssgiHistoryView[1] = {};
+    m_ssgiMomentsHistoryView[0] = {};
+    m_ssgiMomentsHistoryView[1] = {};
+    m_ssgiTemporalView = {};
+    m_ssgiTemporalMomentsView = {};
+}
+
+void DeferredRenderTargets::eraseSsgiTextureStates() {
     RhiTextureHandle* textures[] = {&m_ssgiHandle,
                                     &m_ssgiHalfResHandle,
                                     &m_ssgiDenoiseHandle[0],
@@ -835,10 +903,73 @@ void DeferredRenderTargets::destroySsgiTextures() {
                                     &m_ssgiTemporalMomentsHandle};
     for (RhiTextureHandle* texture : textures) {
         if (texture->isValid()) {
-            m_rhiDevice->destroyTexture(*texture);
-            *texture = {};
+            m_textureStates.erase(textureStateKey(*texture));
         }
     }
+}
+
+bool DeferredRenderTargets::initializeSsgiTextureStates() {
+    if (m_rhiDevice == nullptr || m_commandListPool == nullptr) {
+        return false;
+    }
+
+    const RhiTextureHandle textures[] = {
+        m_ssgiHandle, m_ssgiHalfResHandle, m_ssgiDenoiseHandle[0], m_ssgiDenoiseHandle[1],
+        m_ssgiHistoryHandle[0], m_ssgiHistoryHandle[1], m_ssgiMomentsHistoryHandle[0],
+        m_ssgiMomentsHistoryHandle[1], m_ssgiTemporalHandle, m_ssgiTemporalMomentsHandle};
+    for (const RhiTextureHandle texture : textures) {
+        if (!texture.isValid()) {
+            return false;
+        }
+    }
+
+    RhiCommandList* const commandListStorage = m_commandListPool->acquire(RhiCommandListType::Graphics);
+    if (commandListStorage == nullptr ||
+        !commandListStorage->begin({"DeferredTargets.InitializeSsgiStates", RhiCommandListType::Graphics})) {
+        return false;
+    }
+    RhiCommandList& commandList = *commandListStorage;
+    for (const RhiTextureHandle texture : textures) {
+        initializeTextureState(commandList, texture, RhiResourceState::ShaderRead);
+    }
+    if (!commandList.end()) {
+        return false;
+    }
+    RhiCommandList* submittedCommandLists[] = {&commandList};
+    return m_rhiDevice->submit({"DeferredTargets.InitializeSsgiStates", submittedCommandLists, 1u});
+}
+
+bool DeferredRenderTargets::syncSsgiTextures(const bool enabled) {
+    if (m_ssgiEnabled == enabled) {
+        return true;
+    }
+    if (!m_ready || m_rhiDevice == nullptr) {
+        return false;
+    }
+
+    if (!enabled) {
+        destroySsgiTextureViews();
+        eraseSsgiTextureStates();
+        destroySsgiTextures();
+        m_ssgiHistoryIndex = 0;
+        return true;
+    }
+
+    if (!createSsgiTextures()) {
+        return false;
+    }
+    m_ssgiEnabled = true;
+    m_ssgiHistoryIndex = 0;
+    if (!initializeSsgiTextureStates()) {
+        destroySsgiTextureViews();
+        eraseSsgiTextureStates();
+        destroySsgiTextures();
+        return false;
+    }
+    // New SSGI history targets start cleared so temporal accumulation never
+    // samples stale or uninitialized contents.
+    m_rebuiltSinceCheck = true;
+    return true;
 }
 
 bool DeferredRenderTargets::createCsmShadowTextures() {
@@ -911,12 +1042,21 @@ bool DeferredRenderTargets::registerRhiTextures() {
         m_transparencyMaskHandle.isValid() && m_skyCaptureHandle.isValid() && m_atmosphereLutHandle.isValid() &&
         m_ssaoFilteredHandle.isValid() && m_ssaoHalfResHandle.isValid() && m_ssaoHalfResFilteredHandle.isValid() &&
         m_ssaoHistoryHandle[0].isValid() && m_ssaoHistoryHandle[1].isValid() && m_ssaoTemporalHandle.isValid() &&
-        m_ssgiHandle.isValid() && m_ssgiHalfResHandle.isValid() && m_ssgiDenoiseHandle[0].isValid() &&
-        m_ssgiDenoiseHandle[1].isValid() && m_ssgiHistoryHandle[0].isValid() && m_ssgiHistoryHandle[1].isValid() &&
-        m_ssgiMomentsHistoryHandle[0].isValid() && m_ssgiMomentsHistoryHandle[1].isValid() &&
-        m_ssgiTemporalHandle.isValid() && m_ssgiTemporalMomentsHandle.isValid() && m_csmShadowDepthHandle.isValid() &&
-        m_csmShadowDepthAllHandle.isValid() && m_csmShadowColor0Handle.isValid() && m_csmShadowColor1Handle.isValid();
-    if (!registered) {
+        m_csmShadowDepthHandle.isValid() && m_csmShadowDepthAllHandle.isValid() &&
+        m_csmShadowColor0Handle.isValid() && m_csmShadowColor1Handle.isValid();
+    const bool ssgiRegistered =
+        m_ssgiEnabled
+            ? (m_ssgiHandle.isValid() && m_ssgiHalfResHandle.isValid() && m_ssgiDenoiseHandle[0].isValid() &&
+               m_ssgiDenoiseHandle[1].isValid() && m_ssgiHistoryHandle[0].isValid() &&
+               m_ssgiHistoryHandle[1].isValid() && m_ssgiMomentsHistoryHandle[0].isValid() &&
+               m_ssgiMomentsHistoryHandle[1].isValid() && m_ssgiTemporalHandle.isValid() &&
+               m_ssgiTemporalMomentsHandle.isValid())
+            : (!m_ssgiHandle.isValid() && !m_ssgiHalfResHandle.isValid() && !m_ssgiDenoiseHandle[0].isValid() &&
+               !m_ssgiDenoiseHandle[1].isValid() && !m_ssgiHistoryHandle[0].isValid() &&
+               !m_ssgiHistoryHandle[1].isValid() && !m_ssgiMomentsHistoryHandle[0].isValid() &&
+               !m_ssgiMomentsHistoryHandle[1].isValid() && !m_ssgiTemporalHandle.isValid() &&
+               !m_ssgiTemporalMomentsHandle.isValid());
+    if (!registered || !ssgiRegistered) {
         MECRAFT_LOG_STREAM(std::cerr << "DeferredRenderTargets: failed to register RHI texture handles\n");
         unregisterRhiTextures();
         return false;
@@ -1334,7 +1474,7 @@ bool DeferredRenderTargets::ensurePerObjectVelocityTextureView(RhiDevice& rhiDev
     RhiTextureViewDesc desc;
     desc.texture = m_perObjectVelocityHandle;
     desc.viewType = RhiTextureViewType::Texture2D;
-    desc.format = RhiTextureFormat::Rg16Float;
+    desc.format = RhiTextureFormat::Rgba16Float;
     desc.baseMip = 0;
     desc.mipCount = 1;
     desc.baseLayer = 0;

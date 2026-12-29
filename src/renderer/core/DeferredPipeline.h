@@ -220,7 +220,7 @@ private:
     // Private orchestration methods
     [[nodiscard]] bool recordDeferredAuxiliaryClear(RhiCommandList& commandList, DeferredRenderTargets& targets,
                                                     bool clearReflection, bool clearSceneComposite, bool clearCloud,
-                                                    bool clearSsaoFiltered);
+                                                    bool clearSsaoFiltered, bool clearSsgi);
     void commitDeferredHistoryState();
     [[nodiscard]] bool prepareSceneTlas(const glm::vec3& cameraPosition);
     [[nodiscard]] bool bootstrapSceneTlasForRtgi(RenderDebugService* debugService);

@@ -54,8 +54,11 @@ enum class RtgiTraceCounterWord : size_t {
 inline constexpr size_t kRtgiTraceCounterWordCount = static_cast<size_t>(RtgiTraceCounterWord::Count);
 
 /// Push constants for reducing one complete RTGI validation image.
+/// renderExtentAndContract is (logical full width, height, contract version, active traced width).
+/// The active width is the packed half width when checkerboard tracing is enabled and equals the
+/// logical width otherwise; the validation image keeps its logical full-resolution dimensions.
 struct alignas(16) RtgiTraceCounterPushConstants final {
-    glm::uvec4 renderExtentAndContract{1u, 1u, kRtgiTraceCounterContractVersion, 0u};
+    glm::uvec4 renderExtentAndContract{1u, 1u, kRtgiTraceCounterContractVersion, 1u};
 };
 
 static_assert(sizeof(RtgiTraceCounterPushConstants) == 16u);
@@ -81,6 +84,8 @@ struct RtgiTraceCounterFrameStats final {
 };
 
 /// Push constants shared by the production RTGI trace pass and Vulkan smoke validation.
+/// frameMaskAndFlags is (temporalSampleIndex, instanceMask, sceneInstanceCount, shadowInstanceMask).
+/// materialGeometryCounts is (materialCount, geometryCount, trace material flags, checkerboard frameIndex).
 struct alignas(16) RtgiTracePushConstants final {
     glm::mat4 inverseViewProjection{1.0f};
     glm::vec4 cameraPositionAndMaxDistance{0.0f, 0.0f, 0.0f, 64.0f};
@@ -201,8 +206,8 @@ static_assert(sizeof(RtgiSecondaryLightingParams) == 128u);
 /// @param words Exact reduction payload copied from the GPU statistics buffer.
 /// @param sequence Non-zero monotonic readback identity assigned by the owning pass.
 /// @param frameIndex Source render-frame identity captured when the copy was recorded.
-/// @param width Source validation-image width.
-/// @param height Source validation-image height.
+/// @param width Active traced width of the validation-image reduction.
+/// @param height Active traced height of the validation-image reduction.
 /// @return Validated 64-bit counter snapshot, or no value when any GPU invariant is broken.
 [[nodiscard]] std::optional<RtgiTraceCounterFrameStats>
 decodeRtgiTraceCounterReadback(const std::array<uint32_t, kRtgiTraceCounterWordCount>& words, uint64_t sequence,

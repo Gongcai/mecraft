@@ -2,6 +2,7 @@
 #define MECRAFT_RTGI_TRACE_PASS_H
 
 #include "RenderPass.h"
+#include "renderer/contracts/RtgiNrdSignalContract.h"
 #include "renderer/contracts/RtgiSamplingContract.h"
 #include "renderer/core/FrameContext.h"
 #include "renderer/rhi/RhiHandles.h"
@@ -62,6 +63,12 @@ public:
         uint32_t temporalSampleIndex = 0u;
         // Reference capture uses the shared R2 sequence without spatial blue-noise offsets.
         bool referenceSamplingEnabled = false;
+        // NRD checkerboard tracing packs one valid full-resolution pixel into the left half per frame.
+        bool checkerboardEnabled = false;
+        renderer::contracts::RtgiCheckerboardMode checkerboardMode =
+            renderer::contracts::RtgiCheckerboardMode::Black;
+        // Must equal NRD CommonSettings::frameIndex so trace, pack, and NRD stay phase-locked.
+        uint32_t checkerboardFrameIndex = 0u;
         bool terrainNormalMapsEnabled = true;
         bool terrainSpecularMapsEnabled = true;
         // Match the artistic irradiance scale used by deferred sunlight.
@@ -75,6 +82,9 @@ public:
         uint64_t sceneTlasRevision = 0u;
         uint32_t width = 0u;
         uint32_t height = 0u;
+        uint32_t activeWidth = 0u;
+        bool checkerboardEnabled = false;
+        uint32_t checkerboardFrameIndex = 0u;
         uint8_t instanceMask = 0u;
         uint64_t terrainHitDataBytes = 0u;
         uint64_t gpuSceneMaterialBytes = 0u;
@@ -165,7 +175,8 @@ private:
     [[nodiscard]] bool consumeCounterReadback(RhiDevice& rhiDevice);
     [[nodiscard]] bool ensureCounterBindGroup(RhiDevice& rhiDevice, RhiTextureViewHandle validationView);
     [[nodiscard]] bool recordCounterReduction(RhiCommandList& commandList, RhiTextureViewHandle validationView,
-                                              uint64_t frameIndex, uint32_t width, uint32_t height);
+                                              uint64_t frameIndex, uint32_t logicalWidth, uint32_t logicalHeight,
+                                              uint32_t activeWidth);
     void destroyRhiResources();
 
     RhiDevice* m_rhiDevice = nullptr;

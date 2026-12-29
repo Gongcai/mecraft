@@ -53,7 +53,9 @@ namespace {
 
 [[nodiscard]] bool validNrdSettings(const NrdSettings& settings) {
     const bool methodValid = settings.method == NrdDiffuseMethod::Relax || settings.method == NrdDiffuseMethod::Reblur;
-    return methodValid && std::isfinite(settings.denoisingRange) && settings.denoisingRange > 0.0f &&
+    const bool checkerboardValid = !settings.checkerboardEnabled || settings.method == NrdDiffuseMethod::Reblur;
+    return methodValid && checkerboardValid && std::isfinite(settings.denoisingRange) &&
+           settings.denoisingRange > 0.0f &&
            std::isfinite(settings.disocclusionThreshold) && settings.disocclusionThreshold >= 0.01f &&
            settings.disocclusionThreshold <= 0.02f && std::isfinite(settings.disocclusionThresholdAlternate) &&
            settings.disocclusionThresholdAlternate >= 0.02f && settings.disocclusionThresholdAlternate <= 0.2f &&
@@ -199,18 +201,22 @@ bool clearRebuiltHistoryTargets(RhiDevice& rhiDevice, RhiCommandListPool& comman
         return view;
     };
 
+    const bool ssgiEnabled = targets.isSsgiEnabled();
     const RhiTextureViewHandle ssaoHistoryView =
         createView(targets.ssaoHistoryTextureHandle(), RhiTextureFormat::R8Unorm);
     const RhiTextureViewHandle ssaoHistoryPrevView =
         createView(targets.ssaoHistoryTexturePrevHandle(), RhiTextureFormat::R8Unorm);
-    const RhiTextureViewHandle ssgiHistoryView =
-        createView(targets.ssgiHistoryTextureHandle(), RhiTextureFormat::Rgba16Float);
-    const RhiTextureViewHandle ssgiMomentsHistoryView =
-        createView(targets.ssgiMomentsHistoryTextureHandle(), RhiTextureFormat::Rgba16Float);
-    const RhiTextureViewHandle ssgiHistoryPrevView =
-        createView(targets.ssgiHistoryTexturePrevHandle(), RhiTextureFormat::Rgba16Float);
-    const RhiTextureViewHandle ssgiMomentsHistoryPrevView =
-        createView(targets.ssgiMomentsHistoryTexturePrevHandle(), RhiTextureFormat::Rgba16Float);
+    RhiTextureViewHandle ssgiHistoryView;
+    RhiTextureViewHandle ssgiMomentsHistoryView;
+    RhiTextureViewHandle ssgiHistoryPrevView;
+    RhiTextureViewHandle ssgiMomentsHistoryPrevView;
+    if (ssgiEnabled) {
+        ssgiHistoryView = createView(targets.ssgiHistoryTextureHandle(), RhiTextureFormat::Rgba16Float);
+        ssgiMomentsHistoryView = createView(targets.ssgiMomentsHistoryTextureHandle(), RhiTextureFormat::Rgba16Float);
+        ssgiHistoryPrevView = createView(targets.ssgiHistoryTexturePrevHandle(), RhiTextureFormat::Rgba16Float);
+        ssgiMomentsHistoryPrevView =
+            createView(targets.ssgiMomentsHistoryTexturePrevHandle(), RhiTextureFormat::Rgba16Float);
+    }
     const RhiTextureViewHandle historyDepthView =
         createView(targets.historyDepthTextureHandle(), RhiTextureFormat::Depth32Float);
     const RhiTextureViewHandle historyDepthPrevView =
@@ -220,10 +226,11 @@ bool clearRebuiltHistoryTargets(RhiDevice& rhiDevice, RhiCommandListPool& comman
     const RhiTextureViewHandle taaHistoryDepthPrevView =
         createView(targets.taaHistoryDepthTexturePrevHandle(), RhiTextureFormat::Depth32Float);
 
-    if (!ssaoHistoryView.isValid() || !ssaoHistoryPrevView.isValid() || !ssgiHistoryView.isValid() ||
-        !ssgiMomentsHistoryView.isValid() || !ssgiHistoryPrevView.isValid() || !ssgiMomentsHistoryPrevView.isValid() ||
-        !historyDepthView.isValid() || !historyDepthPrevView.isValid() || !taaHistoryDepthView.isValid() ||
-        !taaHistoryDepthPrevView.isValid()) {
+    if (!ssaoHistoryView.isValid() || !ssaoHistoryPrevView.isValid() || !historyDepthView.isValid() ||
+        !historyDepthPrevView.isValid() || !taaHistoryDepthView.isValid() || !taaHistoryDepthPrevView.isValid() ||
+        (ssgiEnabled &&
+         (!ssgiHistoryView.isValid() || !ssgiMomentsHistoryView.isValid() || !ssgiHistoryPrevView.isValid() ||
+          !ssgiMomentsHistoryPrevView.isValid()))) {
         destroyTextureViews(rhiDevice, views, viewCount);
         return false;
     }
@@ -236,11 +243,13 @@ bool clearRebuiltHistoryTargets(RhiDevice& rhiDevice, RhiCommandListPool& comman
     RhiCommandList& commandList = *commandListStorage;
     targets.transitionTexture(commandList, targets.ssaoHistoryTextureHandle(), RhiResourceState::RenderTarget);
     targets.transitionTexture(commandList, targets.ssaoHistoryTexturePrevHandle(), RhiResourceState::RenderTarget);
-    targets.transitionTexture(commandList, targets.ssgiHistoryTextureHandle(), RhiResourceState::RenderTarget);
-    targets.transitionTexture(commandList, targets.ssgiMomentsHistoryTextureHandle(), RhiResourceState::RenderTarget);
-    targets.transitionTexture(commandList, targets.ssgiHistoryTexturePrevHandle(), RhiResourceState::RenderTarget);
-    targets.transitionTexture(commandList, targets.ssgiMomentsHistoryTexturePrevHandle(),
-                              RhiResourceState::RenderTarget);
+    if (ssgiEnabled) {
+        targets.transitionTexture(commandList, targets.ssgiHistoryTextureHandle(), RhiResourceState::RenderTarget);
+        targets.transitionTexture(commandList, targets.ssgiMomentsHistoryTextureHandle(), RhiResourceState::RenderTarget);
+        targets.transitionTexture(commandList, targets.ssgiHistoryTexturePrevHandle(), RhiResourceState::RenderTarget);
+        targets.transitionTexture(commandList, targets.ssgiMomentsHistoryTexturePrevHandle(),
+                                  RhiResourceState::RenderTarget);
+    }
     targets.transitionTexture(commandList, targets.historyDepthTextureHandle(), RhiResourceState::DepthWrite);
     targets.transitionTexture(commandList, targets.historyDepthTexturePrevHandle(), RhiResourceState::DepthWrite);
     targets.transitionTexture(commandList, targets.taaHistoryDepthTextureHandle(), RhiResourceState::DepthWrite);
@@ -252,13 +261,15 @@ bool clearRebuiltHistoryTargets(RhiDevice& rhiDevice, RhiCommandListPool& comman
     clearColorAttachments(commandList, "DeferredHistorySsaoInit", targets.width(), targets.height(), ssaoAttachments,
                           2u);
 
-    RhiColorAttachment ssgiAttachments[4];
-    setClearAttachment(ssgiAttachments[0], ssgiHistoryView, 0.0f, 0.0f, 0.0f, 0.0f);
-    setClearAttachment(ssgiAttachments[1], ssgiMomentsHistoryView, 0.0f, 0.0f, 0.0f, 0.0f);
-    setClearAttachment(ssgiAttachments[2], ssgiHistoryPrevView, 0.0f, 0.0f, 0.0f, 0.0f);
-    setClearAttachment(ssgiAttachments[3], ssgiMomentsHistoryPrevView, 0.0f, 0.0f, 0.0f, 0.0f);
-    clearColorAttachments(commandList, "DeferredHistorySsgiInit", targets.width(), targets.height(), ssgiAttachments,
-                          4u);
+    if (ssgiEnabled) {
+        RhiColorAttachment ssgiAttachments[4];
+        setClearAttachment(ssgiAttachments[0], ssgiHistoryView, 0.0f, 0.0f, 0.0f, 0.0f);
+        setClearAttachment(ssgiAttachments[1], ssgiMomentsHistoryView, 0.0f, 0.0f, 0.0f, 0.0f);
+        setClearAttachment(ssgiAttachments[2], ssgiHistoryPrevView, 0.0f, 0.0f, 0.0f, 0.0f);
+        setClearAttachment(ssgiAttachments[3], ssgiMomentsHistoryPrevView, 0.0f, 0.0f, 0.0f, 0.0f);
+        clearColorAttachments(commandList, "DeferredHistorySsgiInit", targets.width(), targets.height(),
+                              ssgiAttachments, 4u);
+    }
 
     clearDepthAttachment(commandList, "DeferredHistoryDepthInit", targets.width(), targets.height(), historyDepthView,
                          1.0f);
@@ -271,10 +282,13 @@ bool clearRebuiltHistoryTargets(RhiDevice& rhiDevice, RhiCommandListPool& comman
 
     targets.transitionTexture(commandList, targets.ssaoHistoryTextureHandle(), RhiResourceState::ShaderRead);
     targets.transitionTexture(commandList, targets.ssaoHistoryTexturePrevHandle(), RhiResourceState::ShaderRead);
-    targets.transitionTexture(commandList, targets.ssgiHistoryTextureHandle(), RhiResourceState::ShaderRead);
-    targets.transitionTexture(commandList, targets.ssgiMomentsHistoryTextureHandle(), RhiResourceState::ShaderRead);
-    targets.transitionTexture(commandList, targets.ssgiHistoryTexturePrevHandle(), RhiResourceState::ShaderRead);
-    targets.transitionTexture(commandList, targets.ssgiMomentsHistoryTexturePrevHandle(), RhiResourceState::ShaderRead);
+    if (ssgiEnabled) {
+        targets.transitionTexture(commandList, targets.ssgiHistoryTextureHandle(), RhiResourceState::ShaderRead);
+        targets.transitionTexture(commandList, targets.ssgiMomentsHistoryTextureHandle(), RhiResourceState::ShaderRead);
+        targets.transitionTexture(commandList, targets.ssgiHistoryTexturePrevHandle(), RhiResourceState::ShaderRead);
+        targets.transitionTexture(commandList, targets.ssgiMomentsHistoryTexturePrevHandle(),
+                                  RhiResourceState::ShaderRead);
+    }
     targets.transitionTexture(commandList, targets.historyDepthTextureHandle(), RhiResourceState::DepthRead);
     targets.transitionTexture(commandList, targets.historyDepthTexturePrevHandle(), RhiResourceState::DepthRead);
     targets.transitionTexture(commandList, targets.taaHistoryDepthTextureHandle(), RhiResourceState::DepthRead);
@@ -913,6 +927,13 @@ FrameOutput DeferredPipeline::renderFrame(const FrameContext& ctx, const RenderS
     const int windowHeight = static_cast<int>(ctx.temporalExtents.renderExtent.height);
 
     // Use settings from RenderScene
+#if defined(MECRAFT_ENABLE_NRD)
+    if (m_currentSettings.nrd.checkerboardEnabled != settings.nrd.checkerboardEnabled) {
+        // Never reuse NRD history across checkerboard/full-resolution transitions.
+        m_nrdClearHistory = true;
+        m_rtgiTemporalSampleIndex = 0u;
+    }
+#endif
     m_currentSettings = settings;
 
     // Per-frame state reset
@@ -922,8 +943,10 @@ FrameOutput DeferredPipeline::renderFrame(const FrameContext& ctx, const RenderS
     m_nrdDiffuseTexture = {};
     m_rtgiLeakageGuidesCaptured = false;
 
-    // Ensure deferred targets are sized correctly
-    if (!targets.ensureSize(windowWidth, windowHeight, m_currentSettings.shadow.resolution)) {
+    // Ensure deferred targets are sized correctly. SSGI persistent targets are
+    // allocated only while the SSGI pass is active.
+    const bool ssgiActive = m_currentSettings.ssgi.enabled && m_currentSettings.debug.deferredLightDebugMode <= 0;
+    if (!targets.ensureSize(windowWidth, windowHeight, m_currentSettings.shadow.resolution, ssgiActive)) {
         MECRAFT_LOG_STREAM(std::cerr << "[DeferredPipeline] deferred target resize failed for " << windowWidth << 'x'
                                      << windowHeight << '\n');
         return {};
@@ -963,7 +986,8 @@ FrameOutput DeferredPipeline::renderFrame(const FrameContext& ctx, const RenderS
 
 bool DeferredPipeline::recordDeferredAuxiliaryClear(RhiCommandList& commandList, DeferredRenderTargets& targets,
                                                     const bool clearReflection, const bool clearSceneComposite,
-                                                    const bool clearCloud, const bool clearSsaoFiltered) {
+                                                    const bool clearCloud, const bool clearSsaoFiltered,
+                                                    const bool clearSsgi) {
     // Optional clears must mirror the AuxiliaryClear write declarations. The
     // transient targets are cleared only when their producers do not run, and
     // disabled SSAO is defined as fully unoccluded for lighting and debug views.
@@ -992,22 +1016,37 @@ bool DeferredPipeline::recordDeferredAuxiliaryClear(RhiCommandList& commandList,
         setClearAttachment(halfResAttachments[halfResAttachmentCount++], targets.cloudTextureViewHandle(), 0.0f, 0.0f,
                            0.0f, 1.0f);
     }
-    setClearAttachment(halfResAttachments[halfResAttachmentCount++], targets.ssgiHalfResTextureViewHandle(), 0.0f, 0.0f,
-                       0.0f, 0.0f);
-    clearColorAttachments(commandList, "DeferredAuxiliaryHalfResClear", targets.halfWidth(), targets.halfHeight(),
-                          halfResAttachments, halfResAttachmentCount);
+    if (clearSsgi) {
+        setClearAttachment(halfResAttachments[halfResAttachmentCount++], targets.ssgiHalfResTextureViewHandle(), 0.0f,
+                           0.0f, 0.0f, 0.0f);
+    }
+    if (halfResAttachmentCount > 0u) {
+        clearColorAttachments(commandList, "DeferredAuxiliaryHalfResClear", targets.halfWidth(), targets.halfHeight(),
+                              halfResAttachments, halfResAttachmentCount);
+    }
 
-    RhiColorAttachment ssgiAttachments[8];
-    setClearAttachment(ssgiAttachments[0], targets.ssgiTextureViewHandle(), 0.0f, 0.0f, 0.0f, 0.0f);
-    setClearAttachment(ssgiAttachments[1], targets.ssgiDenoiseTextureViewHandle(0), 0.0f, 0.0f, 0.0f, 0.0f);
-    setClearAttachment(ssgiAttachments[2], targets.ssgiDenoiseTextureViewHandle(1), 0.0f, 0.0f, 0.0f, 0.0f);
-    setClearAttachment(ssgiAttachments[3], targets.ssgiTemporalTextureViewHandle(), 0.0f, 0.0f, 0.0f, 0.0f);
-    setClearAttachment(ssgiAttachments[4], targets.ssgiTemporalMomentsTextureViewHandle(), 0.0f, 0.0f, 0.0f, 0.0f);
-    setClearAttachment(ssgiAttachments[5], targets.weatherMaskTextureViewHandle(), 0.0f, 0.0f, 0.0f, 0.0f);
-    setClearAttachment(ssgiAttachments[6], targets.reactiveMaskTextureViewHandle(), 0.0f, 0.0f, 0.0f, 0.0f);
-    setClearAttachment(ssgiAttachments[7], targets.transparencyMaskTextureViewHandle(), 0.0f, 0.0f, 0.0f, 0.0f);
-    clearColorAttachments(commandList, "DeferredAuxiliarySsgiClear", targets.width(), targets.height(), ssgiAttachments,
-                          8u);
+    RhiColorAttachment fullResAttachments[8];
+    uint32_t fullResAttachmentCount = 0u;
+    if (clearSsgi) {
+        setClearAttachment(fullResAttachments[fullResAttachmentCount++], targets.ssgiTextureViewHandle(), 0.0f, 0.0f,
+                           0.0f, 0.0f);
+        setClearAttachment(fullResAttachments[fullResAttachmentCount++], targets.ssgiDenoiseTextureViewHandle(0), 0.0f,
+                           0.0f, 0.0f, 0.0f);
+        setClearAttachment(fullResAttachments[fullResAttachmentCount++], targets.ssgiDenoiseTextureViewHandle(1), 0.0f,
+                           0.0f, 0.0f, 0.0f);
+        setClearAttachment(fullResAttachments[fullResAttachmentCount++], targets.ssgiTemporalTextureViewHandle(), 0.0f,
+                           0.0f, 0.0f, 0.0f);
+        setClearAttachment(fullResAttachments[fullResAttachmentCount++], targets.ssgiTemporalMomentsTextureViewHandle(),
+                           0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    setClearAttachment(fullResAttachments[fullResAttachmentCount++], targets.weatherMaskTextureViewHandle(), 0.0f, 0.0f,
+                       0.0f, 0.0f);
+    setClearAttachment(fullResAttachments[fullResAttachmentCount++], targets.reactiveMaskTextureViewHandle(), 0.0f,
+                       0.0f, 0.0f, 0.0f);
+    setClearAttachment(fullResAttachments[fullResAttachmentCount++], targets.transparencyMaskTextureViewHandle(), 0.0f,
+                       0.0f, 0.0f, 0.0f);
+    clearColorAttachments(commandList, "DeferredAuxiliarySsgiClear", targets.width(), targets.height(),
+                          fullResAttachments, fullResAttachmentCount);
 
     return true;
 }
@@ -1041,6 +1080,12 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
     const bool nrdEnabled = rtgiEnabled && settings.nrd.enabled;
     const bool rtgiReferenceSampling = rtgiEnabled && settings.rtgi.referenceSamplingEnabled && !nrdEnabled;
     const bool captureRtgiValidation = rtgiEnabled && ctx.captureRtgiValidationOutputs;
+    if ((nrdEnabled || (rtgiEnabled && settings.rtgi.referenceSamplingEnabled)) &&
+        !nrdCheckerboardConfigurationValid(settings.nrd, settings.rtgi)) {
+        MECRAFT_LOG_STREAM(std::cerr
+                           << "[DeferredPipeline] NRD checkerboard requires REBLUR and non-reference RTGI sampling\n");
+        return false;
+    }
     if (nrdEnabled && (!std::isfinite(ctx.deltaTime) || ctx.deltaTime < 0.0f)) {
         MECRAFT_LOG_STREAM(std::cerr << "[DeferredPipeline] NRD requires a finite non-negative frame delta\n");
         return false;
@@ -1049,6 +1094,9 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
         MECRAFT_LOG_STREAM(std::cerr << "[DeferredPipeline] RTGI or NRD settings are invalid\n");
         return false;
     }
+    const bool nrdCheckerboard = nrdEnabled && settings.nrd.method == NrdDiffuseMethod::Reblur &&
+                                 settings.nrd.checkerboardEnabled;
+    const uint32_t nrdFrameIndex = static_cast<uint32_t>(ctx.frameIndex);
     if (rtgiEnabled) {
         const RhiCapabilities& capabilities = rhiDevice.capabilities();
         if (rhiDevice.backend() != RhiBackend::Vulkan || !capabilities.accelerationStructure ||
@@ -1129,9 +1177,12 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
         !targets.ensureNrdReprojectionCoverageTextureViews(rhiDevice) ||
         !targets.ensureTemporalCurrentTextureView(rhiDevice) || !targets.ensureHalfResTextureView(rhiDevice) ||
         !targets.ensureHistoryVolumetricTextureViews(rhiDevice) || !targets.ensureHistoryDepthTextureViews(rhiDevice) ||
-        !targets.ensureSsgiTextureView(rhiDevice) || !targets.ensureSsgiHalfResTextureView(rhiDevice) ||
-        !targets.ensureSsgiDenoiseTextureView(rhiDevice, 0) || !targets.ensureSsgiDenoiseTextureView(rhiDevice, 1) ||
-        !targets.ensureSsgiTemporalTextureViews(rhiDevice) || !targets.ensureWeatherMaskTextureView(rhiDevice) ||
+        (ssgiEnabled && (!targets.ensureSsgiTextureView(rhiDevice) ||
+                         !targets.ensureSsgiHalfResTextureView(rhiDevice) ||
+                         !targets.ensureSsgiDenoiseTextureView(rhiDevice, 0) ||
+                         !targets.ensureSsgiDenoiseTextureView(rhiDevice, 1) ||
+                         !targets.ensureSsgiTemporalTextureViews(rhiDevice))) ||
+        !targets.ensureWeatherMaskTextureView(rhiDevice) ||
         !targets.ensureReactiveMaskTextureView(rhiDevice) || !targets.ensureTransparencyMaskTextureView(rhiDevice) ||
         !targets.ensureSkyCaptureTextureView(rhiDevice) || !targets.ensureVolumetricFogTextureViews(rhiDevice) ||
         !targets.ensureSsaoFilteredTextureView(rhiDevice) ||
@@ -1747,18 +1798,6 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
                        RhiResourceState::ShaderRead, historyScenePrevious) ||
         !importTexture(targets.halfResTextureHandle(), targets.halfResTextureViewHandle(), RhiResourceState::ShaderRead,
                        halfRes) ||
-        !importTexture(targets.ssgiHalfResTextureHandle(), targets.ssgiHalfResTextureViewHandle(),
-                       RhiResourceState::ShaderRead, ssgiHalfRes) ||
-        !importTexture(targets.ssgiTextureHandle(), targets.ssgiTextureViewHandle(), RhiResourceState::ShaderRead,
-                       ssgi) ||
-        !importTexture(targets.ssgiDenoiseTextureHandle(0), targets.ssgiDenoiseTextureViewHandle(0),
-                       RhiResourceState::ShaderRead, ssgiDenoise0) ||
-        !importTexture(targets.ssgiDenoiseTextureHandle(1), targets.ssgiDenoiseTextureViewHandle(1),
-                       RhiResourceState::ShaderRead, ssgiDenoise1) ||
-        !importTexture(targets.ssgiTemporalTextureHandle(), targets.ssgiTemporalTextureViewHandle(),
-                       RhiResourceState::ShaderRead, ssgiTemporal) ||
-        !importTexture(targets.ssgiTemporalMomentsTextureHandle(), targets.ssgiTemporalMomentsTextureViewHandle(),
-                       RhiResourceState::ShaderRead, ssgiTemporalMoments) ||
         !importTexture(targets.weatherMaskTextureHandle(), targets.weatherMaskTextureViewHandle(),
                        RhiResourceState::ShaderRead, weatherMask) ||
         !importTexture(targets.reactiveMaskTextureHandle(), targets.reactiveMaskTextureViewHandle(),
@@ -1777,6 +1816,21 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
         !importTexture(lightmapDayTexture, {}, RhiResourceState::ShaderRead, lightmapDay) ||
         !importTexture(lightmapNightTexture, {}, RhiResourceState::ShaderRead, lightmapNight) ||
         !importTexture(rippleNormalTexture, {}, RhiResourceState::ShaderRead, rippleNormal)) {
+        return failGraphSetup(__LINE__);
+    }
+    if (ssgiEnabled &&
+        (!importTexture(targets.ssgiHalfResTextureHandle(), targets.ssgiHalfResTextureViewHandle(),
+                        RhiResourceState::ShaderRead, ssgiHalfRes) ||
+         !importTexture(targets.ssgiTextureHandle(), targets.ssgiTextureViewHandle(), RhiResourceState::ShaderRead,
+                        ssgi) ||
+         !importTexture(targets.ssgiDenoiseTextureHandle(0), targets.ssgiDenoiseTextureViewHandle(0),
+                        RhiResourceState::ShaderRead, ssgiDenoise0) ||
+         !importTexture(targets.ssgiDenoiseTextureHandle(1), targets.ssgiDenoiseTextureViewHandle(1),
+                        RhiResourceState::ShaderRead, ssgiDenoise1) ||
+         !importTexture(targets.ssgiTemporalTextureHandle(), targets.ssgiTemporalTextureViewHandle(),
+                        RhiResourceState::ShaderRead, ssgiTemporal) ||
+         !importTexture(targets.ssgiTemporalMomentsTextureHandle(), targets.ssgiTemporalMomentsTextureViewHandle(),
+                        RhiResourceState::ShaderRead, ssgiTemporalMoments))) {
         return failGraphSetup(__LINE__);
     }
     if (!importTexture(targets.historyDepthTextureHandle(), {}, RhiResourceState::DepthRead, historyDepthCurrent) ||
@@ -1848,6 +1902,7 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
     const bool auxClearSceneComposite = !sceneCompositePassAdded;
     const bool auxClearCloud = !cloudPassAdded;
     const bool auxClearSsaoFiltered = !ssaoEnabled;
+    const bool auxClearSsgi = ssgiEnabled;
     RenderGraphPassBuilder auxiliaryClear =
         m_renderGraph.addPass({"Deferred.AuxiliaryClear", RgPassType::Graphics, RhiQueueType::Graphics});
     if (auxClearReflection) {
@@ -1862,21 +1917,24 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
     if (auxClearSsaoFiltered) {
         auxiliaryClear.writeTexture(ssaoResources.filtered, RhiResourceState::RenderTarget);
     }
-    auxiliaryClear.writeTexture(sceneResolved, RhiResourceState::RenderTarget)
-        .writeTexture(ssgiHalfRes, RhiResourceState::RenderTarget)
-        .writeTexture(ssgi, RhiResourceState::RenderTarget)
-        .writeTexture(ssgiDenoise0, RhiResourceState::RenderTarget)
-        .writeTexture(ssgiDenoise1, RhiResourceState::RenderTarget)
-        .writeTexture(ssgiTemporal, RhiResourceState::RenderTarget)
-        .writeTexture(ssgiTemporalMoments, RhiResourceState::RenderTarget)
-        .writeTexture(weatherMask, RhiResourceState::RenderTarget)
+    auxiliaryClear.writeTexture(sceneResolved, RhiResourceState::RenderTarget);
+    if (auxClearSsgi) {
+        auxiliaryClear.writeTexture(ssgiHalfRes, RhiResourceState::RenderTarget)
+            .writeTexture(ssgi, RhiResourceState::RenderTarget)
+            .writeTexture(ssgiDenoise0, RhiResourceState::RenderTarget)
+            .writeTexture(ssgiDenoise1, RhiResourceState::RenderTarget)
+            .writeTexture(ssgiTemporal, RhiResourceState::RenderTarget)
+            .writeTexture(ssgiTemporalMoments, RhiResourceState::RenderTarget);
+    }
+    auxiliaryClear.writeTexture(weatherMask, RhiResourceState::RenderTarget)
         .writeTexture(reactiveMask, RhiResourceState::RenderTarget)
         .writeTexture(transparencyMask, RhiResourceState::RenderTarget)
-        .setExecute(
-            [&, auxClearReflection, auxClearSceneComposite, auxClearCloud, auxClearSsaoFiltered](RgPassContext& pass) {
-                return recordDeferredAuxiliaryClear(pass.commandList(), targets, auxClearReflection,
-                                                    auxClearSceneComposite, auxClearCloud, auxClearSsaoFiltered);
-            });
+        .setExecute([&, auxClearReflection, auxClearSceneComposite, auxClearCloud, auxClearSsaoFiltered,
+                     auxClearSsgi](RgPassContext& pass) {
+            return recordDeferredAuxiliaryClear(pass.commandList(), targets, auxClearReflection,
+                                                auxClearSceneComposite, auxClearCloud, auxClearSsaoFiltered,
+                                                auxClearSsgi);
+        });
     RgPassHandle graphTail = auxiliaryClear.handle();
 
     RenderGraphPassBuilder skyCapturePass =
@@ -2183,6 +2241,9 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
         traceSettings.temporalSamplingEnabled = (nrdEnabled || rtgiReferenceSampling) && !rtgiTraceInspection;
         traceSettings.temporalSampleIndex = m_rtgiTemporalSampleIndex;
         traceSettings.referenceSamplingEnabled = rtgiReferenceSampling;
+        traceSettings.checkerboardEnabled = nrdCheckerboard;
+        traceSettings.checkerboardMode = renderer::contracts::RtgiCheckerboardMode::Black;
+        traceSettings.checkerboardFrameIndex = nrdFrameIndex;
         traceSettings.useJitteredProjection = usesTemporalProjectionJitter(settings.upscale.type, settings.taa.enabled);
         traceSettings.terrainNormalMapsEnabled =
             settings.blockMaterialMaps.enabled && settings.blockMaterialMaps.normalMapsEnabled;
@@ -2233,6 +2294,9 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
             packSettings.useJitteredProjection = traceSettings.useJitteredProjection;
             packSettings.method = settings.nrd.method == NrdDiffuseMethod::Relax ? RtgiSignalPackPass::Method::Relax
                                                                                  : RtgiSignalPackPass::Method::Reblur;
+            packSettings.checkerboardEnabled = nrdCheckerboard;
+            packSettings.checkerboardMode = renderer::contracts::RtgiCheckerboardMode::Black;
+            packSettings.checkerboardFrameIndex = nrdFrameIndex;
             RtgiSignalPackPass::GraphResources packResources;
             packResources.rawDiffuseRadianceHitDistance = rtgiRawDiffuse;
             packResources.depth = depth;
@@ -2254,6 +2318,7 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
             guideResources.normalAo = normalAo;
             guideResources.material = material;
             guideResources.velocity = velocity;
+            guideResources.perObjectVelocity = perObjectVelocity;
             guideResources.motion = nrdMotion;
             guideResources.normalRoughness = nrdNormalRoughness;
             guideResources.viewZ = nrdViewZ;
@@ -2314,7 +2379,8 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
             commonSettings.motionVectorScale[1] = 1.0f;
             // The guide publishes 2.5D screen-space motion: xy is previous
             // minus current texture UV and z is previous positive view depth
-            // minus current positive view depth.
+            // minus current positive view depth, sourced from per-object
+            // motion for dynamic objects and camera reprojection otherwise.
             commonSettings.motionVectorScale[2] = 1.0f;
             const glm::vec2 cameraJitter = nrdCameraJitterPixels(ctx.jitter);
             const glm::vec2 previousCameraJitter = nrdCameraJitterPixels(ctx.previousJitter);
@@ -2329,7 +2395,7 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
             commonSettings.disocclusionThresholdAlternate = settings.nrd.disocclusionThresholdAlternate;
             commonSettings.isHistoryConfidenceAvailable = false;
             commonSettings.enableValidation = isNrdValidationView(settings.debug.viewMode);
-            commonSettings.frameIndex = static_cast<uint32_t>(ctx.frameIndex);
+            commonSettings.frameIndex = nrdFrameIndex;
             commonSettings.accumulationMode = m_nrdClearHistory  ? ::nrd::AccumulationMode::CLEAR_AND_RESTART
                                               : nrdTemporalReset ? ::nrd::AccumulationMode::RESTART
                                                                  : ::nrd::AccumulationMode::CONTINUE;
@@ -2362,6 +2428,10 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
                     ::nrd::REBLUR_DEFAULT_ACCUMULATION_TIME, ctx.deltaTime, ::nrd::REBLUR_MAX_HISTORY_FRAME_NUM);
                 reblurSettings.maxFastAccumulatedFrameNum =
                     nrdFastAccumulationFrameCount(ctx.deltaTime, reblurSettings.maxAccumulatedFrameNum);
+                // RtgiTracePass and RtgiSignalPackPass pack and trace the same BLACK field
+                // parity as NRD's diffuse checkerboard (CheckerboardMode::BLACK -> field 0).
+                reblurSettings.checkerboardMode =
+                    nrdCheckerboard ? ::nrd::CheckerboardMode::BLACK : ::nrd::CheckerboardMode::OFF;
                 methodSettings = reblurSettings;
             }
             const renderer::nrd::NrdGraphDispatchResult nrdDispatch = m_nrdBridge->addGraphDispatches(
@@ -3045,7 +3115,7 @@ bool DeferredPipeline::executeFrameGraph(const FrameContext& ctx, const RenderSe
                                    debugGraphBinding15,
                                    shadowResources.depthOpaque,
                                    temporalCurrent,
-                                   ssgi,
+                                   ssgi.isValid() ? ssgi : sceneLighting,
                                    shadowResources.color0,
                                    shadowResources.color1,
                                    reactiveMask,

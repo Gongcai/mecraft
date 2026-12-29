@@ -4,6 +4,40 @@
 const float RTGI_NRD_FP16_MAX = 65504.0;
 const float RTGI_NRD_EPSILON = 1.0e-6;
 
+// NRD 4.17.3 checkerboard field orientations for even frames.
+const uint RTGI_CHECKERBOARD_MODE_BLACK = 0u;
+const uint RTGI_CHECKERBOARD_MODE_WHITE = 1u;
+// Material-geometry flags packed into RtgiTracePushConstants::materialGeometryCounts.z.
+const uint RTGI_TRACE_MATERIAL_FLAG_REFERENCE_SAMPLING = 1u << 0u;
+const uint RTGI_TRACE_MATERIAL_FLAG_CHECKERBOARD_ENABLED = 1u << 1u;
+const uint RTGI_TRACE_MATERIAL_FLAG_CHECKERBOARD_WHITE = 1u << 2u;
+
+// Reproduces NRD 4.17.3 Sequence::CheckerBoard for one full-resolution pixel.
+uint rtgiCheckerboardField(uvec2 pixel, uint frameIndex) {
+    return ((pixel.x ^ pixel.y) ^ frameIndex) & 1u;
+}
+
+// Tests whether a full-resolution pixel carries valid diffuse data for this phase.
+bool rtgiCheckerboardPixelValid(uvec2 pixel, uint frameIndex, uint mode) {
+    return rtgiCheckerboardField(pixel, frameIndex) == mode;
+}
+
+// Returns NRD's left-half packed texture width for the logical full width.
+uint rtgiCheckerboardPackedWidth(uint fullWidth) {
+    return (fullWidth + 1u) >> 1u;
+}
+
+// Maps a packed left-half texel to the unique valid full-resolution screen pixel for this frame.
+uvec2 rtgiCheckerboardScreenTexel(uvec2 packedTexel, uint frameIndex, uint mode) {
+    uint parity = (mode ^ (packedTexel.y & 1u) ^ (frameIndex & 1u)) & 1u;
+    return uvec2((packedTexel.x << 1u) | parity, packedTexel.y);
+}
+
+// Maps a full-resolution screen pixel to the packed left-half texel NRD reads via x >> 1.
+uvec2 rtgiCheckerboardPackedTexel(uvec2 screenTexel) {
+    return uvec2(screenTexel.x >> 1u, screenTexel.y);
+}
+
 // Tests whether every component can be represented by finite floating-point arithmetic.
 bool rtgiNrdFinite(float value) {
     return !isnan(value) && !isinf(value);

@@ -661,21 +661,44 @@ bool rtgiTracePrimarySample(vec3 primaryPosition, vec3 geometricNormal, float pi
 }
 
 void main() {
-    ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    uvec2 packedTexel = gl_GlobalInvocationID.xy;
     ivec2 extent = ivec2(pc.renderExtentAndBias.xy);
-    if (texel.x >= extent.x || texel.y >= extent.y) {
+    uint fullWidth = uint(extent.x);
+    uint fullHeight = uint(extent.y);
+    uint materialFlags = pc.materialGeometryCounts.z;
+    bool referenceSampling = (materialFlags & RTGI_TRACE_MATERIAL_FLAG_REFERENCE_SAMPLING) != 0u;
+    bool checkerboard = (materialFlags & RTGI_TRACE_MATERIAL_FLAG_CHECKERBOARD_ENABLED) != 0u;
+    uint checkerboardMode = (materialFlags & RTGI_TRACE_MATERIAL_FLAG_CHECKERBOARD_WHITE) != 0u
+                                ? RTGI_CHECKERBOARD_MODE_WHITE
+                                : RTGI_CHECKERBOARD_MODE_BLACK;
+    uint activeWidth = checkerboard ? rtgiCheckerboardPackedWidth(fullWidth) : fullWidth;
+    if (packedTexel.x >= activeWidth || packedTexel.y >= fullHeight) {
         return;
+    }
+
+    ivec2 writeTexel = ivec2(packedTexel);
+    ivec2 texel = writeTexel;
+    if (checkerboard) {
+        uvec2 screenTexel = rtgiCheckerboardScreenTexel(packedTexel, pc.materialGeometryCounts.w, checkerboardMode);
+        if (screenTexel.x >= fullWidth) {
+            // Odd-width trailing pair: the valid phase falls outside the logical image, so NRD marks the
+            // matching full-resolution column invalid for this frame and ignores the packed sample.
+            // Publish an empty result so active-extent trace counters and signal packing stay complete.
+            rtgiWriteResult(writeTexel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_SKY, 0u, 0u, 0u);
+            return;
+        }
+        texel = ivec2(screenTexel);
     }
 
     float depth = texelFetch(uDepthTexture, texel, 0).r;
     if (depth >= 0.9999) {
-        rtgiWriteResult(texel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_SKY, 0u, 0u, 0u);
+        rtgiWriteResult(writeTexel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_SKY, 0u, 0u, 0u);
         return;
     }
 
     SurfaceMaterialAux materialAux = unpackGBufferMaterialAux(texelFetch(uMaterialAuxTexture, texel, 0));
     if (decodeTranslucentMask(materialAux.materialKind).isTranslucent) {
-        rtgiWriteResult(texel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_TRANSLUCENT, 0u, 0u, 0u);
+        rtgiWriteResult(writeTexel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_TRANSLUCENT, 0u, 0u, 0u);
         return;
     }
 
@@ -697,7 +720,7 @@ void main() {
     if (!rtgiReconstructWorldPosition(screenUv, depth, worldPosition) ||
         !rtgiReconstructWorldPosition(screenUv + vec2(pixelSize.x, 0.0), sampleDepthX, adjacentWorldPositionX) ||
         !rtgiReconstructWorldPosition(screenUv + vec2(0.0, pixelSize.y), sampleDepthY, adjacentWorldPositionY)) {
-        rtgiWriteResult(texel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE, 0u, 0u, 0u);
+        rtgiWriteResult(writeTexel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE, 0u, 0u, 0u);
         return;
     }
     vec3 normal = unpackGBufferNormal(texelFetch(uNormalAoTexture, texel, 0));
@@ -707,7 +730,7 @@ void main() {
                                               adjacentWorldPositionY - worldPosition);
     float geometricNormalLengthSquared = dot(reconstructedGeometricNormal, reconstructedGeometricNormal);
     if (!rtgiFinite(worldPosition) || !rtgiFinite(normal) || !rtgiFinite(reconstructedGeometricNormal)) {
-        rtgiWriteResult(texel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE, 0u, 0u, 0u);
+        rtgiWriteResult(writeTexel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE, 0u, 0u, 0u);
         return;
     }
     normal = normalize(normal);
@@ -726,7 +749,7 @@ void main() {
     float pixelWorldFootprint =
         max(length(adjacentWorldPositionX - worldPosition), length(adjacentWorldPositionY - worldPosition));
     if (!rtgiFinite(pixelWorldFootprint) || pixelWorldFootprint <= 0.0) {
-        rtgiWriteResult(texel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE, 0u, 0u, 0u);
+        rtgiWriteResult(writeTexel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE, 0u, 0u, 0u);
         return;
     }
 
@@ -739,10 +762,9 @@ void main() {
     float originSkyLight = clamp(texelFetch(uVoxelLightTexture, texel, 0).r, 0.0, 1.0);
     float originSkyPrior = originSkyLight * originSkyLight * originSkyLight;
 
-    vec2 sampleValue = pc.materialGeometryCounts.z != 0u
-                           ? rtgiReferenceR2Sample(pc.frameMaskAndFlags.x, uvec2(texel))
-                           : fract(blueNoise + rtgiPixelScrambledCranleyPattersonRotation(
-                                                   pc.frameMaskAndFlags.x, uvec2(texel)));
+    vec2 sampleValue = referenceSampling ? rtgiReferenceR2Sample(pc.frameMaskAndFlags.x, uvec2(texel))
+                                         : fract(blueNoise + rtgiPixelScrambledCranleyPattersonRotation(
+                                                                 pc.frameMaskAndFlags.x, uvec2(texel)));
     vec3 rayDirection = rtgiCosineHemisphereDirection(sampleValue, samplingNormal);
     if (dot(rayDirection, geometricNormal) < 0.0) {
         rayDirection = normalize(reflect(rayDirection, geometricNormal));
@@ -751,10 +773,10 @@ void main() {
     RtgiPrimaryTraceSample primarySample;
     if (!rtgiTracePrimarySample(worldPosition, geometricNormal, pixelWorldFootprint, primarySurfaceDistance,
                                 originSkyPrior, texel, rayDirection, primarySample)) {
-        rtgiWriteResult(texel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE,
+        rtgiWriteResult(writeTexel, vec3(0.0), 0.0, RTGI_TRACE_CLASS_NON_FINITE,
                         primarySample.candidateCount, primarySample.confirmedCount, 0u);
         return;
     }
-    rtgiWriteResult(texel, primarySample.radiance, primarySample.hitDistance, primarySample.classification,
+    rtgiWriteResult(writeTexel, primarySample.radiance, primarySample.hitDistance, primarySample.classification,
                     primarySample.candidateCount, primarySample.confirmedCount, primarySample.hitIdentityHash);
 }

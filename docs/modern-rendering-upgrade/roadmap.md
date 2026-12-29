@@ -16,10 +16,10 @@
 
 ```text
 M0 契约与测量基线 [已完成]
- ├──► M1 统一材质 / Clustered Lighting / PBR IBL / Reflection Probe [主体完成]
+ ├──► M1 统一材质 / Clustered Lighting / PBR IBL / Reflection Probe [已完成]
  └──► M2 Bindless GPU Scene 底层 / AS RHI / BLAS / TLAS [已完成]
           │
-M1 + M2 ──┼──► M3 RTGI / NRD 闭环与冗余清理 [收口中]
+M1 + M2 ──┼──► M3 RTGI / NRD 实机门禁收口 [代码已完成，实机验收中]
           └──► M4a 核心 GPU Scene / 修复 Hi-Z 与阴影剔除 / GPU Culling
                     └──► M4b 离线 LOD / Meshlet / Compute Skinning & Morph (不阻塞 M5/M6)
 
@@ -38,22 +38,18 @@ M0..M6 (+已交付的 M4b/M5b) ──► M7 双场景发布验收
 - 彻底删除 `VoxelGiClipmap` 实现、CMake 项、Pass、3D 纹理、Shader Variant、设置与 UI 控件，由 `renderer_removed_feature_test` 拒绝回归。
 - 建立版本化体素与模型测试场景、Camera Path、Reference Capture、Render Graph 大阶段 Timestamp 与显存分类。
 
-## 4. M1：统一灯光、PBR IBL 与 Reflection Probe【主体完成】
+## 4. M1：统一灯光、PBR IBL 与 Reflection Probe【已完成】
 
 ### 任务与状态
 
 1. 256 字节 `GpuMaterial` 与 glTF/LabPBR 1.3 规范化【已完成】。
 2. 主光栅与次级命中共享材质与 BRDF Include【已完成】。
-3. 升级 GBuffer 的 RGB F0、Stable Object ID 与 Material ID【已完成；彩色 HDR Emissive 缺口与按需 SSGI 历史分配记入后续优化】。
+3. 升级 GBuffer 的 RGB F0、Stable Object ID 与 Material ID【已完成；彩色 HDR Emissive 缺口记入后续优化，按需 SSGI 历史分配已在 M3 完成】。
 4. `GpuLight`、View-space Clustered Lighting、Camera-relative `WorldLightGrid` 与双路径读取【已完成】。
 5. 体素发光方块解析光代理（含 `analyticLightOwnsEmission` 归属）与 glTF `KHR_lights_punctual` / 场景格式 v4 手工 Point Light 实体【已完成】。
 6. 局部灯阴影（Spot Atlas / Point Cube Array / 缓存失效修订）【已完成】。
 7. Sky IBL（128×128 HDR Cubemap、8 级 GGX Prefilter、256×256 DFG LUT、双代分帧更新）【已完成】。
-8. Reflection Probe Grid（96B GPU 布局、16 米网格、Top-4 Box Projection）与双场景 128×128 RGBA16F 六面异步捕获【已完成，并锁定 18 项 OpenGL/Vulkan 参考图清单】。
-
-### 剩余收尾项
-
-- 在 `src/renderer/contracts/RenderFeatureContract.cpp` 中将 `ReflectionProbeGrid` 加入 `currentImplementedRenderFeatureMask()` 并同步单元测试。
+8. Reflection Probe Grid（96B GPU 布局、16 米网格、Top-4 Box Projection）、双场景 128×128 RGBA16F 六面异步捕获与 `RenderFeatureContract` 实现掩码同步【已完成，并锁定 18 项 OpenGL/Vulkan 参考图清单】。
 
 ## 5. M2：Bindless GPU Scene 底层与 AS 基础【已完成】
 
@@ -68,7 +64,7 @@ M0..M6 (+已交付的 M4b/M5b) ──► M7 双场景发布验收
 7. `StaticMeshBlasCache`（多资产共享压缩 BLAS）与 `SceneTlasCache`（代际快照、24-bit Custom Index、固定 Mask）【已完成】。
 8. 全套 RHI / AS / Cutout Candidate / OMM Vulkan Smoke 与 Validation 验收【已完成】。
 
-## 6. M3：RTGI 与 NRD【收口中】
+## 6. M3：RTGI 与 NRD【代码收口完成，实机门禁验收中】
 
 ### 已完成任务
 
@@ -79,23 +75,16 @@ M0..M6 (+已交付的 M4b/M5b) ──► M7 双场景发布验收
 5. 按 NRD Method 独立编译的 `RtgiSignalPackPass`（线性 RGB / 真实距离 与 YCoCg / 归一化距离）。
 6. NRD 4.17.3 离线源码/SPIR-V/License 集成与 `NrdRenderGraphBridge`。
 7. Pre-exposure 异步读回闭环、按 `TemporalHistoryOwner` 细分的历史重置、`complete_gpu_frame_ms` 跨图计时、AS 分项遥测、RTGI Counter 归约、Deferred Debug View 89–92/98–101 与 Linear EXR 捕获基础链。
+8. **冗余代码清理与按需资源分配**：已移除 `RtgiEmissiveTemporalPass`、`RtgiValidationComposePass`、`rtgiEmissiveGeometryBuffer` 及辅助估算器死链路；4 张全分辨率验证纹理与 Leakage Guide 写入已按需门控；`DeferredRenderTargets` 的 10 张 SSGI 纹理已改为按需创建与释放（并补齐 `deferred_render_targets_test`）。
+9. **静态画质验证契约代码升级**：无周期上限 R2 采样序列、v3 Profile（1024/2048 spp 及更新后的 V02 ROI）、v6 报告的两半收敛自检、曝光归一化 11×11 局部 SSIM、均值锚定误差与修复后的 Leakage BFS 已落地并通过单测。
+10. **动态物体真实 2.5D Z Motion**：`PerObjectVelocity` GBuffer 附件升级为 `Rgba16Float`（`.rg` UV 速度、`.b` `previousPositiveViewZ - currentPositiveViewZ`、`.a` 动态标志），统一更新动态 GBuffer 管线/着色器、`velocity_resolve.frag`（修复纯 Z 运动漏检）及 `NrdGuidePrepPass`/`nrd_guide_prep.comp` 并通过单测与 Vulkan Smoke Test。
+11. **Performance 模式 `REBLUR_DIFFUSE` + Checkerboard 1 spp**：完成 NRD 4.17.3 左半区紧凑排布与帧奇偶契约、`RtgiTracePass`/`RtgiSignalPackPass`/`DeferredPipeline` 半宽追踪与打包、历史重置及设置校验并通过单测与着色器编译验收。
 
-### M3 剩余收口任务（按执行顺序）
+### M3 剩余实机门禁任务（按执行顺序）
 
-1. **清理旧门禁遗留的错误/冗余代码（先止血降噪、释放显存与 GPU 时间）**：
-   - 移除编译期已禁用的辅助估算器死链路：`RtgiEmissiveTemporalPass`（含 2×RGBA32F + 2×RGBA16F 全零历史与每帧 Compute Pass）、`RTGI.EmissiveDirectRadiance`、`deferred_lighting.frag` 的 `uRtgiEmissiveDirectTex`、`SceneTlasCache` 的 `rtgiEmissiveGeometryBuffer`、`rtgi_trace.comp` 中 `#if RTGI_ENABLE_AUXILIARY_LIGHTING` 下约 680 行死代码及 `rtgi_trace_counter_reduce.comp` 中 12 个恒为 Inactive 的 Emissive 计数器 word。
-   - 将 4 张全分辨率验证纹理（`RTGI.RawDiffuseValidationOutput`、`NRD.DiffuseValidationOutput`、`RTGI.LeakageNormalValidationOutput`、`RTGI.LeakageViewZValidationOutput`）、`RtgiValidationComposePass` 及 `rtgi_trace`/`nrd_guide_prep` 的额外验证写入改为**仅在显式 HDR 验证捕获激活时创建和执行**；`DeferredPipeline` 仅按当前 Method 创建单张 Signal Pack 目标。
-   - `DeferredRenderTargets` 按需分配 SSGI 历史纹理（RTGI 启用且 SSGI 关闭时不常驻）。
-2. **修复静态画质验证契约并通过 V01/V02/M03 静态门禁**：
-   - 将离线 Reference 采样序列解除 64 帧周期上限，升级为 **1024–4096 spp 收敛 Reference** 并先执行两半收敛自检（局部 SSIM ≥ 0.99、均值锚定 p95 ≤ 3%）。
-   - 重写 `RtgiQualityValidationContract`：改为曝光归一化 11×11 局部滑窗 SSIM（≥ 0.95）、稳态均值能量偏差（≤ 5%）、均值锚定相对误差（p50 ≤ 8%、p95 ≤ 25%）；修复 `calculateRtgiLeakageBand` 起点未泄漏仍扩张的 BFS Bug，改用 `p99 ≤ 2 px` 且泄漏占比 ≤ 5%；调整 V02 ROI 至真实包含几何不连续边界的区域。
-3. **补齐动态 2.5D Z Motion 并闭环动态门禁**：
-   - 补齐 `nrd_guide_prep.comp` 对动态物体的真实 `previousPositiveViewZ - currentPositiveViewZ` 计算（不再仅靠静态 `currentClipToPreviousView`）。
-   - 为 V03/V06/M06 接入受控残影（8 帧 < 2%）、风动拖尾与 Camera Cut 历史重置自动验收。
-4. **补齐 Performance 模式 `REBLUR_DIFFUSE` + Checkerboard 1 spp**：
-   - 在 `RtgiSettings`、`RtgiTracePass`、`RtgiSignalPackPass` 与 `NrdRenderGraphBridge` 接通 Checkerboard 1 spp 追踪与 NRD Checkerboard Mode，独立完成 REBLUR 质量与成本验证。
-5. **M3 分项性能与 384 高度区块基线验收**：
-   - 在 RTX 4060 Laptop 8GB 的 **720p Render Extent（产品性能基准 Profile）** 上，以 300 帧预热 + 1000 帧采样验收 `RTGI + NRD` 合计 GPU p95 ≤ `5.50 ms`（Quality）/ ≤ `3.80 ms`（Performance）；同步复测 384 高度区块（24 SubChunk）下的 `TerrainBlasCache` 驻留与构建峰值，并定位体素 `update+render` 墙钟热点。
+1. **执行 V01/V02/M03 静态画质门禁跑测与归档**：基于 v3 Profile 在 RTX 4060 Laptop 采集 1024/2048 spp 收敛 Reference EXR，通过两半收敛自检及 S1–S6 静态门禁并归档报告。
+2. **补齐 V03/V06/M06 动态画面验收**：建立 V06/M06 动态验收场景契约，执行受控残影（8 帧 < 2%）、风动拖尾与 Camera Cut 历史重置自动验收。
+3. **M3 分项性能与 384 高度区块基线验收**：在 RTX 4060 Laptop 8GB 的 **720p Render Extent（产品性能基准 Profile）** 上，以 300 帧预热 + 1000 帧采样分别验收 Quality（`RELAX_DIFFUSE` ≤ `5.50 ms`）与 Performance（`REBLUR_DIFFUSE` + Checkerboard 1 spp ≤ `3.80 ms`）；同步复测 384 高度区块（24 SubChunk）下的 `TerrainBlasCache` 驻留与构建峰值。
 
 ### 完成条件
 

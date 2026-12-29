@@ -32,6 +32,11 @@ public:
         float diffuseRoughness = 1.0f;
         bool useJitteredProjection = false;
         Method method = Method::Relax;
+        // NRD checkerboard 1 spp signal packing (REBLUR only).
+        bool checkerboardEnabled = false;
+        renderer::contracts::RtgiCheckerboardMode checkerboardMode = renderer::contracts::RtgiCheckerboardMode::Black;
+        // Must equal NRD CommonSettings::frameIndex and RtgiTracePass::checkerboardFrameIndex.
+        uint32_t checkerboardFrameIndex = 0u;
     };
 
     /// Latest successfully recorded signal-pack dispatch diagnostics.
@@ -39,6 +44,9 @@ public:
         bool dispatched = false;
         uint32_t width = 0u;
         uint32_t height = 0u;
+        uint32_t activeWidth = 0u;
+        bool checkerboardEnabled = false;
+        uint32_t checkerboardFrameIndex = 0u;
         renderer::contracts::RtgiReblurHitDistanceParameters reblurHitDistance;
         float diffuseRoughness = 0.0f;
         float preExposure = 1.0f;

@@ -60,8 +60,8 @@ RgPassHandle NrdGuidePrepPass::addGraphPass(RenderGraph& graph, const FrameConte
         ctx.shared->rhiDevice->backend() != RhiBackend::Vulkan || !ctx.temporalExtents.renderExtent.isValid() ||
         !ctx.shared->rhiDevice->capabilities().storageImageExtendedFormats || !std::isfinite(settings.denoisingRange) ||
         settings.denoisingRange <= 0.0f || !resources.depth.isValid() || !resources.normalAo.isValid() ||
-        !resources.material.isValid() || !resources.velocity.isValid() || !resources.motion.isValid() ||
-        !resources.normalRoughness.isValid() || !resources.viewZ.isValid() ||
+        !resources.material.isValid() || !resources.velocity.isValid() || !resources.perObjectVelocity.isValid() ||
+        !resources.motion.isValid() || !resources.normalRoughness.isValid() || !resources.viewZ.isValid() ||
         !resources.reprojectionCoverage.isValid() ||
         (settings.writeLeakageGuides && (!resources.leakageNormal.isValid() || !resources.leakageViewZ.isValid()))) {
         return {};
@@ -75,6 +75,7 @@ RgPassHandle NrdGuidePrepPass::addGraphPass(RenderGraph& graph, const FrameConte
         .readTexture(resources.normalAo, RhiResourceState::ShaderRead)
         .readTexture(resources.material, RhiResourceState::ShaderRead)
         .readTexture(resources.velocity, RhiResourceState::ShaderRead)
+        .readTexture(resources.perObjectVelocity, RhiResourceState::ShaderRead)
         .writeTexture(resources.motion, RhiResourceState::ShaderWrite)
         .writeTexture(resources.normalRoughness, RhiResourceState::ShaderWrite)
         .writeTexture(resources.viewZ, RhiResourceState::ShaderWrite)
@@ -89,6 +90,7 @@ RgPassHandle NrdGuidePrepPass::addGraphPass(RenderGraph& graph, const FrameConte
             pass.textureView(frameResources.normalAo),
             pass.textureView(frameResources.material),
             pass.textureView(frameResources.velocity),
+            pass.textureView(frameResources.perObjectVelocity),
             pass.textureView(frameResources.motion),
             pass.textureView(frameResources.normalRoughness),
             pass.textureView(frameResources.viewZ),
@@ -199,14 +201,14 @@ bool NrdGuidePrepPass::ensurePipeline(RhiDevice& rhiDevice, const bool writeLeak
         return false;
     }
 
-    const uint32_t bindingCount = writeLeakageGuides ? 10u : 8u;
+    const uint32_t bindingCount = writeLeakageGuides ? 11u : 9u;
     RhiBindGroupLayoutDesc layoutDesc;
     layoutDesc.debugName = writeLeakageGuides ? "NRD.GuidePrep.Leakage.BindGroupLayout" : "NRD.GuidePrep.BindGroupLayout";
-    for (uint32_t binding = 0u; binding < 4u; ++binding) {
+    for (uint32_t binding = 0u; binding < 5u; ++binding) {
         layoutDesc.entries.push_back(
             {binding, RhiBindingType::CombinedTextureSampler, rhiFlag(RhiShaderStage::Compute), 1u});
     }
-    for (uint32_t binding = 4u; binding < bindingCount; ++binding) {
+    for (uint32_t binding = 5u; binding < bindingCount; ++binding) {
         layoutDesc.entries.push_back({binding, RhiBindingType::StorageTexture, rhiFlag(RhiShaderStage::Compute), 1u});
     }
     variant.bindGroupLayout = rhiDevice.createBindGroupLayout(layoutDesc);
@@ -242,18 +244,18 @@ bool NrdGuidePrepPass::ensurePipeline(RhiDevice& rhiDevice, const bool writeLeak
 bool NrdGuidePrepPass::ensureBindGroup(RhiDevice& rhiDevice, const bool writeLeakageGuides, const GuideViews& views,
                                        const uint32_t width, const uint32_t height) {
     PipelineVariant& variant = writeLeakageGuides ? m_leakageVariant : m_standardVariant;
-    const uint32_t bindingCount = writeLeakageGuides ? 10u : 8u;
-    const std::array<RhiTextureViewHandle, 10u> boundViews{
+    const uint32_t bindingCount = writeLeakageGuides ? 11u : 9u;
+    const std::array<RhiTextureViewHandle, 11u> boundViews{
         views.depth,  views.normalAo,        views.material, views.velocity,
-        views.motion, views.normalRoughness, views.viewZ,    views.reprojectionCoverage,
-        views.leakageNormal, views.leakageViewZ};
-    const std::array<RhiTextureFormat, 10u> formats{
+        views.perObjectVelocity, views.motion, views.normalRoughness, views.viewZ,
+        views.reprojectionCoverage, views.leakageNormal, views.leakageViewZ};
+    const std::array<RhiTextureFormat, 11u> formats{
         RhiTextureFormat::Depth32Float, RhiTextureFormat::Rgb10A2Unorm, RhiTextureFormat::Rgba8Unorm,
-        RhiTextureFormat::Rg16Float, RhiTextureFormat::Rgba16Float, RhiTextureFormat::Rgb10A2Unorm,
-        RhiTextureFormat::R32Float, RhiTextureFormat::R8Unorm, RhiTextureFormat::Rgba16Float,
-        RhiTextureFormat::Rgba16Float};
+        RhiTextureFormat::Rg16Float, RhiTextureFormat::Rgba16Float, RhiTextureFormat::Rgba16Float,
+        RhiTextureFormat::Rgb10A2Unorm, RhiTextureFormat::R32Float, RhiTextureFormat::R8Unorm,
+        RhiTextureFormat::Rgba16Float, RhiTextureFormat::Rgba16Float};
     for (uint32_t index = 0u; index < bindingCount; ++index) {
-        const RhiTextureUsage usage = index < 4u ? RhiTextureUsage::Sampled : RhiTextureUsage::Storage;
+        const RhiTextureUsage usage = index < 5u ? RhiTextureUsage::Sampled : RhiTextureUsage::Storage;
         if (!textureViewMatches(rhiDevice, boundViews[index], formats[index], usage, width, height)) {
             return false;
         }
@@ -273,13 +275,13 @@ bool NrdGuidePrepPass::ensureBindGroup(RhiDevice& rhiDevice, const bool writeLea
 
     RhiBindGroupDesc bindGroupDesc;
     bindGroupDesc.layout = variant.bindGroupLayout;
-    for (uint32_t binding = 0u; binding < 4u; ++binding) {
+    for (uint32_t binding = 0u; binding < 5u; ++binding) {
         RhiBindGroupEntry entry;
         entry.binding = binding;
         entry.resource.combinedTextureSampler = {boundViews[binding], m_sampler};
         bindGroupDesc.entries.push_back(entry);
     }
-    for (uint32_t binding = 4u; binding < bindingCount; ++binding) {
+    for (uint32_t binding = 5u; binding < bindingCount; ++binding) {
         RhiBindGroupEntry entry;
         entry.binding = binding;
         entry.resource.textureView = boundViews[binding];

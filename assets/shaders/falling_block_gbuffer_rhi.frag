@@ -7,7 +7,7 @@ layout(location = 3) out vec4 gMaterial;
 layout(location = 4) out vec4 gMaterialAux;
 layout(location = 5) out vec4 gF0Metallic;
 layout(location = 6) out uvec2 gObjectMaterialId;
-layout(location = 7) out vec2 gVelocity;
+layout(location = 7) out vec4 gVelocity;
 layout(location = 8) in vec3 vNormal;
 layout(location = 0) in vec2 vUv;
 layout(location = 1) in vec4 vVertexData;
@@ -15,7 +15,7 @@ layout(location = 2) in vec4 vAnimationData;
 layout(location = 3) flat in uvec2 vMaterialTint;
 layout(location = 4) in vec2 vTintUv;
 layout(location = 5) in vec3 vWorldPosition;
-layout(location = 6) in vec2 vVelocity;
+layout(location = 6) in vec4 vVelocity;
 layout(location = 7) flat in uvec2 vIdentity;
 layout(binding = 0) uniform sampler2DArray uTextureArray;
 layout(binding = 1) uniform sampler2D uGrassColormap;
@@ -93,5 +93,5 @@ void main() {
     gF0Metallic = packGBufferF0Metallic(
         decodeLabPbrF0(material.encodedF0OrMetalId, albedo), aux.metalness);
     gObjectMaterialId = vIdentity;
-    gVelocity = vVelocity;
+    gVelocity = packGBufferPerObjectVelocity(vVelocity.xy, vVelocity.z, vVelocity.w);
 }

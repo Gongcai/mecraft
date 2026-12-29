@@ -100,7 +100,10 @@ RgPassHandle RtgiTracePass::addGraphPass(RenderGraph& graph, const FrameContext&
         !lighting.localShadowPointCubeArray.isValid() || !validDirection(ctx.skyColors.sunDirection) ||
         !validDirection(ctx.skyColors.moonDirection) || !validRadiance(ctx.skyIlluminance.sunIlluminance) ||
         !validRadiance(ctx.skyIlluminance.moonIlluminance) || !validRadiance(ctx.skyIlluminance.skyIlluminance) ||
-        !unitInterval(ctx.skyColors.sunVisibility) || !unitInterval(ctx.skyColors.moonVisibility)) {
+        !unitInterval(ctx.skyColors.sunVisibility) || !unitInterval(ctx.skyColors.moonVisibility) ||
+        (settings.checkerboardEnabled &&
+         (!renderer::contracts::rtgiCheckerboardModeValid(settings.checkerboardMode) ||
+          settings.referenceSamplingEnabled))) {
         return {};
     }
 
@@ -246,14 +249,18 @@ RgPassHandle RtgiTracePass::addGraphPass(RenderGraph& graph, const FrameContext&
 
     const TemporalExtent counterExtent = ctx.temporalExtents.renderExtent;
     const uint64_t counterFrameIndex = ctx.frameIndex;
+    const uint32_t counterActiveWidth =
+        renderer::contracts::rtgiActiveTraceWidth(counterExtent.width, settings.checkerboardEnabled);
     RenderGraphPassBuilder counters =
         graph.addPass({"RTGI.TraceCounters", RgPassType::Compute, RhiQueueType::Graphics});
     counters.dependsOn(trace.handle())
         .readWriteTexture(resources.validation, RhiResourceState::ShaderWrite)
         .readWriteBuffer(counterBuffer, RhiResourceState::StorageBuffer)
-        .setExecute([this, frameResources, counterFrameIndex, counterExtent](RgPassContext& pass) {
+        .setExecute([this, frameResources, counterFrameIndex, counterExtent,
+                     counterActiveWidth](RgPassContext& pass) {
             return recordCounterReduction(pass.commandList(), pass.textureView(frameResources.validation),
-                                          counterFrameIndex, counterExtent.width, counterExtent.height);
+                                          counterFrameIndex, counterExtent.width, counterExtent.height,
+                                          counterActiveWidth);
         });
     return counters.handle();
 }
@@ -361,9 +368,11 @@ bool RtgiTracePass::ensureCounterBindGroup(RhiDevice& rhiDevice, const RhiTextur
 }
 
 bool RtgiTracePass::recordCounterReduction(RhiCommandList& commandList, const RhiTextureViewHandle validationView,
-                                           const uint64_t frameIndex, const uint32_t width, const uint32_t height) {
+                                           const uint64_t frameIndex, const uint32_t logicalWidth,
+                                           const uint32_t logicalHeight, const uint32_t activeWidth) {
     if (m_rhiDevice == nullptr || !m_counterHealthy || m_counterReadbackPending || !m_counterReadbackSlotAvailable ||
-        width == 0u || height == 0u || !m_counterPipeline.isValid() || !m_counterBuffer.isValid() ||
+        logicalWidth == 0u || logicalHeight == 0u || activeWidth == 0u || activeWidth > logicalWidth ||
+        !m_counterPipeline.isValid() || !m_counterBuffer.isValid() ||
         !m_counterReadbackBuffers[m_counterReadbackWriteIndex].isValid() ||
         !ensureCounterBindGroup(*m_rhiDevice, validationView)) {
         return false;
@@ -377,11 +386,11 @@ bool RtgiTracePass::recordCounterReduction(RhiCommandList& commandList, const Rh
 
     renderer::contracts::RtgiTraceCounterPushConstants pushConstants;
     pushConstants.renderExtentAndContract =
-        glm::uvec4(width, height, renderer::contracts::kRtgiTraceCounterContractVersion, 0u);
+        glm::uvec4(logicalWidth, logicalHeight, renderer::contracts::kRtgiTraceCounterContractVersion, activeWidth);
     commandList.setComputePipeline(m_counterPipeline);
     commandList.setBindGroup(0u, m_counterBindGroup);
     commandList.pushConstants(&pushConstants, sizeof(pushConstants), rhiFlag(RhiShaderStage::Compute));
-    commandList.dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+    commandList.dispatch((activeWidth + 7u) / 8u, (logicalHeight + 7u) / 8u, 1u);
 
     const uint32_t ringIndex = m_counterReadbackWriteIndex;
     commandList.bufferBarrier({m_counterBuffer, RhiResourceState::StorageBuffer, RhiResourceState::TransferSrc});
@@ -398,7 +407,7 @@ bool RtgiTracePass::recordCounterReduction(RhiCommandList& commandList, const Rh
         {m_counterReadbackBuffers[ringIndex], RhiResourceState::TransferDst, RhiResourceState::HostRead});
     commandList.bufferBarrier({m_counterBuffer, RhiResourceState::TransferSrc, RhiResourceState::StorageBuffer});
 
-    m_counterReadbackMetadata[ringIndex] = {frameIndex, width, height};
+    m_counterReadbackMetadata[ringIndex] = {frameIndex, activeWidth, logicalHeight};
     m_pendingCounterReadbackIndex = ringIndex;
     m_counterReadbackPending = true;
     return true;
@@ -436,6 +445,11 @@ bool RtgiTracePass::recordTrace(RhiCommandList& commandList, const FrameContext&
     if (!std::isfinite(settings.celestialRadianceScale) || settings.celestialRadianceScale < 0.0f) {
         return reject("celestial radiance scale is not finite and non-negative");
     }
+    if (settings.checkerboardEnabled &&
+        (!renderer::contracts::rtgiCheckerboardModeValid(settings.checkerboardMode) ||
+         settings.referenceSamplingEnabled)) {
+        return reject("checkerboard tracing requires a valid mode and disabled reference sampling");
+    }
     if (sceneBuffers.sceneInstanceCount == 0u) {
         return reject("active Scene TLAS has no instances");
     }
@@ -450,6 +464,8 @@ bool RtgiTracePass::recordTrace(RhiCommandList& commandList, const FrameContext&
     }
 
     const TemporalExtent extent = ctx.temporalExtents.renderExtent;
+    const uint32_t activeWidth =
+        renderer::contracts::rtgiActiveTraceWidth(extent.width, settings.checkerboardEnabled);
     renderer::contracts::RtgiTracePushConstants pushConstants;
     pushConstants.inverseViewProjection = inverseViewProjection;
     pushConstants.cameraPositionAndMaxDistance =
@@ -462,7 +478,10 @@ bool RtgiTracePass::recordTrace(RhiCommandList& commandList, const FrameContext&
                    static_cast<uint32_t>(settings.shadowInstanceMask));
     pushConstants.materialGeometryCounts =
         glm::uvec4(sceneBuffers.gpuSceneMaterialCount, sceneBuffers.gpuSceneGeometryCount,
-                   settings.referenceSamplingEnabled ? 1u : 0u, 0u);
+                   renderer::contracts::rtgiTraceMaterialFlags(settings.referenceSamplingEnabled,
+                                                               settings.checkerboardEnabled,
+                                                               settings.checkerboardMode),
+                   settings.checkerboardFrameIndex);
 
     renderer::contracts::RtgiSecondaryLightingParams lightingParams;
     lightingParams.sunDirectionAndVisibility = glm::vec4(ctx.skyColors.sunDirection, ctx.skyColors.sunVisibility);
@@ -490,7 +509,7 @@ bool RtgiTracePass::recordTrace(RhiCommandList& commandList, const FrameContext&
     commandList.setBindGroup(1u, m_traceBindGroup);
     commandList.setBindGroup(2u, lightingBindGroup);
     commandList.pushConstants(&pushConstants, sizeof(pushConstants), rhiFlag(RhiShaderStage::Compute));
-    commandList.dispatch((extent.width + 7u) / 8u, (extent.height + 7u) / 8u, 1u);
+    commandList.dispatch((activeWidth + 7u) / 8u, (extent.height + 7u) / 8u, 1u);
     if (ctx.debugService != nullptr) {
         ctx.debugService->endGpuTimer(commandList, gpuTimer);
     }
@@ -500,6 +519,9 @@ bool RtgiTracePass::recordTrace(RhiCommandList& commandList, const FrameContext&
     m_stats.sceneTlasRevision = sceneTlasRevision;
     m_stats.width = extent.width;
     m_stats.height = extent.height;
+    m_stats.activeWidth = activeWidth;
+    m_stats.checkerboardEnabled = settings.checkerboardEnabled;
+    m_stats.checkerboardFrameIndex = settings.checkerboardFrameIndex;
     m_stats.instanceMask = settings.instanceMask;
     m_stats.terrainHitDataBytes = sceneBuffers.terrainHitDataBytes;
     m_stats.gpuSceneMaterialBytes = sceneBuffers.gpuSceneMaterialBytes;

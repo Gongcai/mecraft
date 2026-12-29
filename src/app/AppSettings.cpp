@@ -233,6 +233,7 @@ void applyNrdSettings(const json& j, NrdSettings& s) {
     readFloat(j, "reblurHitDistanceConstantScale", s.reblurHitDistanceConstantScale);
     readFloat(j, "reblurHitDistanceViewZScale", s.reblurHitDistanceViewZScale);
     readFloat(j, "reblurHitDistanceRoughnessScale", s.reblurHitDistanceRoughnessScale);
+    readBool(j, "checkerboardEnabled", s.checkerboardEnabled);
 }
 
 json toJson(const NrdSettings& s) {
@@ -246,6 +247,7 @@ json toJson(const NrdSettings& s) {
         {"reblurHitDistanceConstantScale", s.reblurHitDistanceConstantScale},
         {"reblurHitDistanceViewZScale", s.reblurHitDistanceViewZScale},
         {"reblurHitDistanceRoughnessScale", s.reblurHitDistanceRoughnessScale},
+        {"checkerboardEnabled", s.checkerboardEnabled},
     };
 }
 

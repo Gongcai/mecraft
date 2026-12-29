@@ -23,13 +23,13 @@ OpenGL 保持独立的基础功能集。Vulkan 现代功能未满足设备、驱
 已落地进展：
 
 - **M0（完成）**：`VoxelGiClipmap` 运行时链路已删除，`renderer_removed_feature_test` 扫描拒绝遗留引用；后端能力契约与版本化参考图框架已建立。
-- **M1（主体完成）**：统一 256 字节 `GpuMaterial`、Clustered Lighting、局部灯阴影（Spot Atlas / Point Cube Array）、Sky IBL（128×128 HDR Cubemap + 8 级 GGX Prefilter + 256×256 DFG LUT）、Reflection Probe Grid 与双场景 Capture 已完成并锁定 18 项参考图清单。待收尾：`RenderFeatureContract` 中 `ReflectionProbeGrid` 实现掩码同步。
+- **M1（完成）**：统一 256 字节 `GpuMaterial`、Clustered Lighting、局部灯阴影（Spot Atlas / Point Cube Array）、Sky IBL（128×128 HDR Cubemap + 8 级 GGX Prefilter + 256×256 DFG LUT）、Reflection Probe Grid、`RenderFeatureContract` 实现掩码同步与双场景 Capture 已完成并锁定 18 项参考图清单。
 - **M2（完成）**：Vulkan 1.3 / SPIR-V 1.6、Global Bindless Set、192B/128B GPU Scene 底层表、`TerrainBlasCache`（共形单位面 + OMM）、`StaticMeshBlasCache` 与 `SceneTlasCache` 已落地。
-- **M3（主链路接通，收口中）**：RTGI Compute Ray Query、次级命中完整材质/光照（太阳/局部灯/Emissive/Sky）、NRD 4.17.3 `RELAX_DIFFUSE`/`REBLUR_DIFFUSE` Bridge、Pre-exposure、细分 History Reset、V03 Opacity Micromap A/B、跨图 GPU Span 与 Linear EXR 验证链已接通。历史实验与旧 64 spp 门禁缺陷复盘归档在 [experiment-log.md](experiment-log.md)。
+- **M3（主链路与代码收口完成，实机门禁验收中）**：RTGI Compute Ray Query、次级命中完整材质/光照（太阳/局部灯/Emissive/Sky）、NRD 4.17.3 `RELAX_DIFFUSE`/`REBLUR_DIFFUSE` Bridge、Pre-exposure、细分 History Reset、V03 Opacity Micromap A/B、跨图 GPU Span 与 Linear EXR 验证链已接通；废弃辅助估算器/僵尸 Pass 清理、验证纹理按需门控、SSGI 目标按需分配/释放、静态画质验证契约（v3/v6 收敛自检/11×11 局部 SSIM/修复 Leakage BFS）、动态物体 2.5D Z Motion（`PerObjectVelocity` RGBA16F + `nrd_guide_prep.comp`）以及 `REBLUR_DIFFUSE` Checkerboard 1 spp 代码均已落地。历史实验与旧 64 spp 门禁缺陷复盘归档在 [experiment-log.md](experiment-log.md)。
 
 当前剩余关键缺口：
 
-1. **M3 冗余代码清理与门禁闭环**：清理因追逐旧 64 spp 门禁遗留的编译禁用辅助估算器死链路（`RtgiEmissiveTemporalPass`、`RtgiValidationComposePass`、`Scene.TLAS.RtgiEmissiveGeometry`、无条件分配的 4 张全分辨率验证纹理）；按修订后的收敛离线 Reference（1024–4096 spp）、曝光归一化局部 SSIM、均值锚定误差和修复后的 Leakage 指标完成静态门禁；补齐动态物体 2.5D Z Motion、Ghost/Disocclusion 门禁、REBLUR Checkerboard 1 spp 与 720p Render Extent 下的 RTGI+NRD 分项性能门禁；按 2026-10 已合入的 **384 高度区块（24 SubChunk）** 复核 BLAS 预算与 720p 下 `gbuffer_history` 显存优化。
+1. **M3 实机画质与性能门禁闭环**：在 RTX 4060 Laptop 上按 v3 Profile 采集收敛离线 Reference（1024–2048 spp）并完成 V01/V02/M03 静态门禁归档；补齐 V03/V06/M06 受控残影（8 帧 < 2%）、风动拖尾与 Camera Cut 动态验收；完成 REBLUR Checkerboard 1 spp 与 Quality RELAX 在 720p Render Extent 下的 RTGI+NRD 分项性能门禁，以及 384 高度区块（24 SubChunk）下的 BLAS 预算复核。
 2. **M4a / M4b**：先修复体素现有 Hi-Z 与 GPU Cascade Culling 错误剔除缺陷，并将 `GpuSceneBufferSet` 接入体素区块与模型实例、消除模型逐实例 CPU 提交（M4a）；离线 LOD、Meshlet 与 Compute Skinning/Morph + 动态 BLAS Update 独立拆分为 M4b。
 3. **M5a / M5b**：先完成 Vulkan PPLL 多层透明与真实厚度/粗糙折射并实测 RTX 4060 Laptop 耗时与显存（M5a）；再独立交付 RT Reflection + NRD Specular（M5b）。
 4. **M6**：Extent 分离、GPU 时间驱动动态分辨率、完整 Temporal History Registry、基于 Linear Rec.709 工作色域的 SDR/HDR10 PQ/scRGB 交换链与 DLSS-G 契约，以及 1080p Output（Quality 超分 Render Extent）产品配置下的 16.67 ms 全管线达标。

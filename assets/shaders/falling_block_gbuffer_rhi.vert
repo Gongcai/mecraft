@@ -19,7 +19,9 @@ layout(location = 2) out vec4 vAnimationData;
 layout(location = 3) flat out uvec2 vMaterialTint;
 layout(location = 4) out vec2 vTintUv;
 layout(location = 5) out vec3 vWorldPosition;
-layout(location = 6) out vec2 vVelocity;
+// xy: current minus previous native texture UV velocity.
+// z: current positive view-space depth, w: previous positive view-space depth.
+layout(location = 6) out vec4 vVelocity;
 layout(location = 7) flat out uvec2 vIdentity;
 layout(location = 8) out vec3 vNormal;
 
@@ -50,7 +52,8 @@ vec3 decodeFaceNormal(float face) {
 
 void main() {
     vec4 worldPosition = uModel * vec4(aPosition, 1.0);
-    gl_Position = uModelViewProj * vec4(aPosition, 1.0);
+    vec4 currentClip = uModelViewProj * vec4(aPosition, 1.0);
+    gl_Position = currentClip;
     vUv = aUv;
     vVertexData = vec4(aSunlight, aBlockLight, float(aAo), float(aNormal));
     vAnimationData = vec4(float(aLayer), float(aAnimationFrameCount),
@@ -63,13 +66,15 @@ void main() {
     vTintUv = (vec2(float((aTintPacked >> 4u) & 15u), float(aTintPacked & 15u)) + 0.5) / 16.0;
     vWorldPosition = worldPosition.xyz;
     vec4 previousClip = uPreviousModelViewProj * vec4(aPosition, 1.0);
-    vec2 currentNdc = gl_Position.xy / max(gl_Position.w, 0.00001);
+    vec2 currentNdc = currentClip.xy / max(currentClip.w, 0.00001);
     vec2 previousNdc = previousClip.xy / max(previousClip.w, 0.00001);
     vec2 currentClipUv = currentNdc * 0.5 + 0.5;
     vec2 previousClipUv = previousNdc * 0.5 + 0.5;
     vec2 currentTextureUv = rhiScreenUvToTextureUv(rhiScreenUvToClipUv(currentClipUv));
     vec2 previousTextureUv = rhiScreenUvToTextureUv(rhiScreenUvToClipUv(previousClipUv));
-    vVelocity = currentTextureUv - previousTextureUv;
+    // Clip W equals -viewPos.z under the right-handed perspective projection,
+    // so it is the positive view-space depth for both frames.
+    vVelocity = vec4(currentTextureUv - previousTextureUv, currentClip.w, previousClip.w);
 #ifdef RHI_DROP_BLOCK
     vIdentity = uIdentity;
 #else

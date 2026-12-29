@@ -290,6 +290,22 @@ vec4 packGBufferF0Metallic(vec3 specularF0, float metalness) {
                 clamp(metalness, 0.0, 1.0));
 }
 
+// PerObjectVelocity (MRT location 7, Rgba16Float) 4-channel contract:
+// .rg = currentTextureUv - previousTextureUv (native texture UV velocity)
+// .b  = previousPositiveViewZ - currentPositiveViewZ (2.5D view-Z motion)
+// .a  = 1.0 when valid dynamic 2.5D motion was written, 0.0 otherwise.
+// Non-positive or non-finite clip-space W values mean the vertex has no valid
+// positive view-space depth, so the pixel falls back to camera reprojection.
+vec4 packGBufferPerObjectVelocity(vec2 textureUvVelocity, float currentPositiveViewZ,
+                                  float previousPositiveViewZ) {
+    vec4 motion = vec4(textureUvVelocity, currentPositiveViewZ, previousPositiveViewZ);
+    if (any(isnan(motion)) || any(isinf(motion)) ||
+        currentPositiveViewZ <= 1.0e-5 || previousPositiveViewZ <= 1.0e-5) {
+        return vec4(0.0);
+    }
+    return vec4(textureUvVelocity, previousPositiveViewZ - currentPositiveViewZ, 1.0);
+}
+
 vec4 packGBufferMaterialAux(SurfaceMaterialAux aux) {
     return vec4(clamp(aux.materialKind / MATERIAL_ID_MAX, 0.0, 1.0),
                 clamp(aux.wetnessMask, 0.0, 1.0),

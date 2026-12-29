@@ -176,6 +176,7 @@ bool DebugPass::recordGraphPass(const FrameContext& ctx, const RenderSettings& s
 
     RhiDevice& rhiDevice = *ctx.shared->rhiDevice;
     const int debugViewMode = settings.debug.viewMode;
+    const bool ssgiEnabled = settings.ssgi.enabled && targets.isSsgiEnabled();
     if (!ensureRhiPipeline(rhiDevice) || !targets.ensureGBufferTextureViews(rhiDevice) ||
         !targets.ensureVolumetricFogTextureViews(rhiDevice) || !targets.ensureSsaoFilteredTextureView(rhiDevice) ||
         !targets.ensureSceneLightingTextureView(rhiDevice) || !targets.ensureSceneCompositeTextureView(rhiDevice) ||
@@ -185,7 +186,8 @@ bool DebugPass::recordGraphPass(const FrameContext& ctx, const RenderSettings& s
         !targets.ensureHistorySceneTextureViews(rhiDevice) || !targets.ensureHistoryDepthTextureViews(rhiDevice) ||
         !targets.ensureReflectionTextureView(rhiDevice) || !targets.ensureHistoryReflectionTextureViews(rhiDevice) ||
         !targets.ensureCloudTextureView(rhiDevice) || !targets.ensureHistoryCloudTextureViews(rhiDevice) ||
-        !targets.ensureTemporalCurrentTextureView(rhiDevice) || !targets.ensureSsgiTextureView(rhiDevice) ||
+        !targets.ensureTemporalCurrentTextureView(rhiDevice) ||
+        (ssgiEnabled && !targets.ensureSsgiTextureView(rhiDevice)) ||
         !targets.ensureReactiveMaskTextureView(rhiDevice) || !targets.ensureTransparencyMaskTextureView(rhiDevice) ||
         !ensureNoiseTextureView(rhiDevice)) {
         return false;
@@ -213,6 +215,11 @@ bool DebugPass::recordGraphPass(const FrameContext& ctx, const RenderSettings& s
         binding15 = targets.historyCloudTexturePrevViewHandle();
     }
 
+    // The debug shader masks SSGI view modes through uSsgiEnabled when the
+    // persistent SSGI target set is released, so the unused descriptor can
+    // safely reference an already-bound scene target.
+    const RhiTextureViewHandle ssgiView =
+        ssgiEnabled ? targets.ssgiTextureViewHandle() : targets.sceneLightingTextureViewHandle();
     const std::array<RhiTextureViewHandle, kDebugTextureCount> views = {
         targets.albedoTextureViewHandle(), targets.normalAoTextureViewHandle(), targets.voxelLightTextureViewHandle(),
         targets.materialTextureViewHandle(), targets.depthTextureViewHandle(),
@@ -220,8 +227,8 @@ bool DebugPass::recordGraphPass(const FrameContext& ctx, const RenderSettings& s
         targets.sceneLightingTextureViewHandle(), targets.transparentCompositeTextureViewHandle(),
         targets.transparentCompositeDepthTextureViewHandle(), targets.halfResTextureViewHandle(),
         targets.skyCaptureTextureViewHandle(), targets.velocityTextureViewHandle(), binding13, binding14, binding15,
-        targets.csmShadowDepthArrayTextureViewHandle(), targets.temporalCurrentTextureViewHandle(),
-        targets.ssgiTextureViewHandle(), targets.csmShadowColor0ArrayTextureViewHandle(),
+        targets.csmShadowDepthArrayTextureViewHandle(), targets.temporalCurrentTextureViewHandle(), ssgiView,
+        targets.csmShadowColor0ArrayTextureViewHandle(),
         targets.csmShadowColor1ArrayTextureViewHandle(), targets.reactiveMaskTextureViewHandle(),
         targets.transparencyMaskTextureViewHandle(), targets.f0MetallicTextureViewHandle(),
         targets.objectMaterialIdTextureViewHandle(),
@@ -265,7 +272,7 @@ bool DebugPass::recordGraphPass(const FrameContext& ctx, const RenderSettings& s
     params.shadowParams = glm::vec4(settings.shadow.normalOffset, ctx.volumetric.maxDistance, 0.0f, 0.0f);
     params.flags0 = glm::ivec4(ctx.moonShadowActive ? 1 : 0, shadow::ShadowRenderer::CASCADE_COUNT, debugViewMode,
                                static_cast<int>(ctx.frameIndex & 0x7fffffffULL));
-    params.flags1 = glm::ivec4(settings.volumetric.freezeBias ? 1 : 0, 0, 0, 0);
+    params.flags1 = glm::ivec4(settings.volumetric.freezeBias ? 1 : 0, ssgiEnabled ? 1 : 0, 0, 0);
     const bool nrdDiffuseAvailable = settings.rtgi.enabled && settings.nrd.enabled;
     const float nrdEncoding =
         nrdDiffuseAvailable ? (settings.nrd.method == NrdDiffuseMethod::Reblur ? 2.0f : 1.0f) : 0.0f;

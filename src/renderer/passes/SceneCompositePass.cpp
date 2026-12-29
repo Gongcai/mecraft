@@ -50,10 +50,11 @@ void SceneCompositePass::shutdown() {
 RgPassHandle SceneCompositePass::addGraphPasses(RenderGraph& graph, const FrameContext& ctx,
                                                 const RenderSettings& settings, DeferredRenderTargets& targets,
                                                 const GraphResources& resources, const RgPassHandle dependency) {
+    const bool ssgiEnabled = settings.ssgi.enabled && targets.isSsgiEnabled();
     if (!dependency.isValid() || !resources.sceneLighting.isValid() || !resources.reflection.isValid() ||
         !resources.cloud.isValid() || !resources.depth.isValid() || !resources.normalAo.isValid() ||
         !resources.material.isValid() || !resources.materialAux.isValid() || !resources.skyCapture.isValid() ||
-        !resources.albedo.isValid() || !resources.ssgi.isValid() || !resources.output.isValid() ||
+        !resources.albedo.isValid() || (ssgiEnabled && !resources.ssgi.isValid()) || !resources.output.isValid() ||
         !resources.reactiveMask.isValid() || !resources.transparencyMask.isValid()) {
         return {};
     }
@@ -69,9 +70,11 @@ RgPassHandle SceneCompositePass::addGraphPasses(RenderGraph& graph, const FrameC
         .readTexture(resources.material, RhiResourceState::ShaderRead)
         .readTexture(resources.materialAux, RhiResourceState::ShaderRead)
         .readTexture(resources.skyCapture, RhiResourceState::ShaderRead)
-        .readTexture(resources.albedo, RhiResourceState::ShaderRead)
-        .readTexture(resources.ssgi, RhiResourceState::ShaderRead)
-        .writeTexture(resources.output, RhiResourceState::RenderTarget)
+        .readTexture(resources.albedo, RhiResourceState::ShaderRead);
+    if (ssgiEnabled) {
+        composite.readTexture(resources.ssgi, RhiResourceState::ShaderRead);
+    }
+    composite.writeTexture(resources.output, RhiResourceState::RenderTarget)
         .writeTexture(resources.reactiveMask, RhiResourceState::RenderTarget)
         .writeTexture(resources.transparencyMask, RhiResourceState::RenderTarget)
         .setExecute([this, frame = &ctx, frameTargets = &targets, frameSettings = settings](RgPassContext& pass) {
@@ -82,6 +85,7 @@ RgPassHandle SceneCompositePass::addGraphPasses(RenderGraph& graph, const FrameC
 
 bool SceneCompositePass::recordGraphPass(RhiCommandList& commandList, const FrameContext& ctx,
                                          const RenderSettings& settings, DeferredRenderTargets& targets) {
+    const bool ssgiEnabled = settings.ssgi.enabled && targets.isSsgiEnabled();
     if (ctx.shared == nullptr || ctx.shared->rhiDevice == nullptr ||
         !targets.ensureSceneCompositeTextureView(*ctx.shared->rhiDevice) ||
         !targets.ensureSceneLightingTextureView(*ctx.shared->rhiDevice) ||
@@ -89,7 +93,7 @@ bool SceneCompositePass::recordGraphPass(RhiCommandList& commandList, const Fram
         !targets.ensureCloudTextureView(*ctx.shared->rhiDevice) ||
         !targets.ensureGBufferTextureViews(*ctx.shared->rhiDevice) ||
         !targets.ensureSkyCaptureTextureView(*ctx.shared->rhiDevice) ||
-        !targets.ensureSsgiTextureView(*ctx.shared->rhiDevice) ||
+        (ssgiEnabled && !targets.ensureSsgiTextureView(*ctx.shared->rhiDevice)) ||
         !targets.ensureReactiveMaskTextureView(*ctx.shared->rhiDevice) ||
         !targets.ensureTransparencyMaskTextureView(*ctx.shared->rhiDevice)) {
         return false;
@@ -99,12 +103,16 @@ bool SceneCompositePass::recordGraphPass(RhiCommandList& commandList, const Fram
     if (!ensureRhiPipelines(rhiDevice)) {
         return false;
     }
+    // The shader explicitly skips SSGI sampling while uSsgiEnabled is zero,
+    // so a valid already-bound scene target occupies the unused descriptor.
+    const RhiTextureViewHandle ssgiView =
+        ssgiEnabled ? targets.ssgiTextureViewHandle() : targets.sceneLightingTextureViewHandle();
     const std::array<RhiTextureViewHandle, 10> views = {
         targets.sceneLightingTextureViewHandle(), targets.reflectionTextureViewHandle(),
         targets.cloudTextureViewHandle(),         targets.depthTextureViewHandle(),
         targets.normalAoTextureViewHandle(),      targets.materialTextureViewHandle(),
         targets.materialAuxTextureViewHandle(),   targets.skyCaptureTextureViewHandle(),
-        targets.albedoTextureViewHandle(),        targets.ssgiTextureViewHandle()};
+        targets.albedoTextureViewHandle(),        ssgiView};
     if (!ensureBindGroup(rhiDevice, views)) {
         return false;
     }
@@ -121,7 +129,7 @@ bool SceneCompositePass::recordGraphPass(RhiCommandList& commandList, const Fram
     params.reflectionWater = glm::vec4(settings.reflection.sceneReflectionCompositeStrength,
                                        settings.transparent.underwaterFogDensity, 0.0f, 0.0f);
     params.status = glm::vec4(0.0f, 0.0f, ctx.preExposure, 0.0f);
-    params.flags0 = glm::ivec4(settings.ssgi.enabled ? 1 : 0, 0, 0, 0);
+    params.flags0 = glm::ivec4(ssgiEnabled ? 1 : 0, 0, 0, 0);
     params.flags1 = glm::ivec4(settings.debug.reflectionDebugMode, ctx.eyeInWater ? 1 : 0, 0, 0);
 
     RhiColorAttachment colorAttachments[3];

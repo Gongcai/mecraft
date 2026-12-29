@@ -10,13 +10,13 @@ layout(location = 3) out vec4 gMaterial;
 layout(location = 4) out vec4 gMaterialAux;
 layout(location = 5) out vec4 gF0Metallic;
 layout(location = 6) out uvec2 gObjectMaterialId;
-layout(location = 7) out vec2 gVelocity;
+layout(location = 7) out vec4 gVelocity;
 
 layout(location = 0) in vec2 vUv;
 layout(location = 1) in vec3 vNormal;
 layout(location = 2) in vec3 vTangent;
 layout(location = 3) in float vTangentSign;
-layout(location = 4) in vec2 vVelocity;
+layout(location = 4) in vec4 vVelocity;
 layout(location = 5) flat in uint vObjectId;
 
 layout(binding = 0) uniform sampler2D uBaseColorTexture;
@@ -89,5 +89,5 @@ void main() {
             sampledMaterial.dielectricF0, baseColor.rgb, metalness),
         metalness);
     gObjectMaterialId = uvec2(vObjectId, uMaterialIdentity.x);
-    gVelocity = vVelocity;
+    gVelocity = packGBufferPerObjectVelocity(vVelocity.xy, vVelocity.z, vVelocity.w);
 }

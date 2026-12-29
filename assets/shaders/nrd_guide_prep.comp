@@ -9,13 +9,14 @@ layout(binding = 0) uniform sampler2D uDepthTexture;
 layout(binding = 1) uniform sampler2D uNormalAoTexture;
 layout(binding = 2) uniform sampler2D uMaterialTexture;
 layout(binding = 3) uniform sampler2D uVelocityTexture;
-layout(binding = 4, rgba16f) uniform writeonly image2D uMotion;
-layout(binding = 5, rgb10_a2) uniform writeonly image2D uNormalRoughness;
-layout(binding = 6, r32f) uniform writeonly image2D uViewZ;
-layout(binding = 7, r8) uniform writeonly image2D uReprojectionCoverage;
+layout(binding = 4) uniform sampler2D uPerObjectVelocityTexture;
+layout(binding = 5, rgba16f) uniform writeonly image2D uMotion;
+layout(binding = 6, rgb10_a2) uniform writeonly image2D uNormalRoughness;
+layout(binding = 7, r32f) uniform writeonly image2D uViewZ;
+layout(binding = 8, r8) uniform writeonly image2D uReprojectionCoverage;
 #ifdef MECRAFT_NRD_GUIDE_PREP_LEAKAGE_GUIDES
-layout(binding = 8, rgba16f) uniform writeonly image2D uLeakageNormal;
-layout(binding = 9, rgba16f) uniform writeonly image2D uLeakageViewZ;
+layout(binding = 9, rgba16f) uniform writeonly image2D uLeakageNormal;
+layout(binding = 10, rgba16f) uniform writeonly image2D uLeakageViewZ;
 #endif
 
 layout(push_constant) uniform NrdGuidePrepPushConstants {
@@ -113,20 +114,40 @@ void main() {
     float roughness = linearMaterialRoughness(material);
     float materialId = nrdGuideMaterialId(material, roughness);
     vec2 motion = -texelFetch(uVelocityTexture, texel, 0).rg;
+    // Per-object 2.5D motion written by dynamic object GBuffer shaders:
+    // .rg = current minus previous native texture UV velocity,
+    // .b  = previous minus current positive view-space Z motion,
+    // .a  = 1.0 when the pixel belongs to a valid dynamic object.
+    vec4 perObjectVelocity = texelFetch(uPerObjectVelocityTexture, texel, 0);
     float motionViewZ = 0.0;
     float reprojectionCoverage = 0.0;
     const bool historyValid = pc.renderExtentInvalidViewZAndHistory.w > 0.5;
-    if (historyValid && currentPositiveViewZ < invalidViewZ && nrdGuideFinite(vec4(motion, 0.0, 0.0))) {
-        float previousPositiveViewZ;
-        if (nrdGuideReconstructPositiveViewZ(pc.currentClipToPreviousView, screenUv, depth,
-                                              previousPositiveViewZ) && previousPositiveViewZ < invalidViewZ) {
-            // The current depth sample identifies the current world point. Projecting that same point into the
-            // previous view avoids sampling an unrelated surface at a disoccluded or newly visible history pixel.
-            motionViewZ = previousPositiveViewZ - currentPositiveViewZ;
+    if (historyValid && currentPositiveViewZ < invalidViewZ) {
+        const bool dynamicMotion =
+            perObjectVelocity.a > 0.5 && nrdGuideFinite(perObjectVelocity);
+        if (dynamicMotion) {
+            // NRD expects previous-minus-current XY motion in top-left UV space,
+            // while PerObjectVelocity.rg stores current-minus-previous texture UV.
+            // Its .b channel already matches NRD's 2.5D IN_MV.z convention:
+            // previousViewZ = currentViewZ + mv.z with motionVectorScale.z = 1.0.
+            motion = -perObjectVelocity.rg;
+            motionViewZ = perObjectVelocity.b;
             const vec2 previousUv = screenUv + motion;
             const bool previousUvInside = all(greaterThanEqual(previousUv, vec2(0.0))) &&
                                           all(lessThan(previousUv, vec2(1.0)));
             reprojectionCoverage = previousUvInside ? 1.0 : 0.0;
+        } else if (nrdGuideFinite(vec4(motion, 0.0, 0.0))) {
+            float previousPositiveViewZ;
+            if (nrdGuideReconstructPositiveViewZ(pc.currentClipToPreviousView, screenUv, depth,
+                                                  previousPositiveViewZ) && previousPositiveViewZ < invalidViewZ) {
+                // The current depth sample identifies the current world point. Projecting that same point into the
+                // previous view avoids sampling an unrelated surface at a disoccluded or newly visible history pixel.
+                motionViewZ = previousPositiveViewZ - currentPositiveViewZ;
+                const vec2 previousUv = screenUv + motion;
+                const bool previousUvInside = all(greaterThanEqual(previousUv, vec2(0.0))) &&
+                                              all(lessThan(previousUv, vec2(1.0)));
+                reprojectionCoverage = previousUvInside ? 1.0 : 0.0;
+            }
         }
     }
 

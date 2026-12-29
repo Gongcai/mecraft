@@ -21,6 +21,7 @@ public:
         RgTextureHandle normalAo;
         RgTextureHandle material;
         RgTextureHandle velocity;
+        RgTextureHandle perObjectVelocity;
         RgTextureHandle motion;
         RgTextureHandle normalRoughness;
         RgTextureHandle viewZ;
@@ -75,6 +76,7 @@ private:
         RhiTextureViewHandle normalAo;
         RhiTextureViewHandle material;
         RhiTextureViewHandle velocity;
+        RhiTextureViewHandle perObjectVelocity;
         RhiTextureViewHandle motion;
         RhiTextureViewHandle normalRoughness;
         RhiTextureViewHandle viewZ;
@@ -89,7 +91,7 @@ private:
         RhiPipelineLayoutHandle pipelineLayout;
         RhiPipelineHandle pipeline;
         RhiBindGroupHandle bindGroup;
-        std::array<RhiTextureViewHandle, 10u> boundViews{};
+        std::array<RhiTextureViewHandle, 11u> boundViews{};
     };
 
     [[nodiscard]] bool recordGuide(RhiCommandList& commandList, const FrameContext& ctx, const Settings& settings,

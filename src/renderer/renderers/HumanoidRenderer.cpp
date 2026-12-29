@@ -476,7 +476,7 @@ void HumanoidRenderer::createGBufferRhiResources() {
     pipelineDesc.colorFormats = {RhiTextureFormat::Rgba8Unorm, RhiTextureFormat::Rgb10A2Unorm,
                                  RhiTextureFormat::Rg8Unorm,   RhiTextureFormat::Rgba8Unorm,
                                  RhiTextureFormat::Rgba8Unorm, RhiTextureFormat::Rgba8Unorm,
-                                 RhiTextureFormat::Rg32Uint,   RhiTextureFormat::Rg16Float};
+                                 RhiTextureFormat::Rg32Uint,   RhiTextureFormat::Rgba16Float};
     pipelineDesc.depthFormat = RhiTextureFormat::Depth32Float;
     pipelineDesc.blend.attachments.resize(8u);
     m_gbufferRhiPipeline = m_rhiDevice->createGraphicsPipeline(pipelineDesc);

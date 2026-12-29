@@ -312,8 +312,8 @@ void main() {
                 normalized, {"layout(location=0)outvec4gAlbedoMaterial;", "layout(location=1)outvec4gNormalAo;",
                              "layout(location=2)outvec4gVoxelLight;", "layout(location=3)outvec4gMaterial;",
                              "layout(location=4)outvec4gMaterialAux;", "layout(location=5)outvec4gF0Metallic;",
-                             "layout(location=6)outuvec2gObjectMaterialId;", "layout(location=7)outvec2gVelocity;"})) {
-            std::cerr << "Object GBuffer writer must expose eight outputs with integer identity: " << path << '\n';
+                             "layout(location=6)outuvec2gObjectMaterialId;", "layout(location=7)outvec4gVelocity;"})) {
+            std::cerr << "Object GBuffer writer must expose eight outputs with RGBA16F 2.5D velocity: " << path << '\n';
             return false;
         }
     }
@@ -356,10 +356,11 @@ void main() {
                             "vec2currentClipUv=rhiScreenUvToClipUv(currentScreenUv);", "vec4uSkyClipToPrevClipRows[3];",
                             "constfloatkSkyDepth=1.0;",
                             "depth==kSkyDepth?reprojectSky(currentClip.xy):uClipToPrevClip*currentClip;",
-                            "texelFetch(uPerObjectVelocityTex,texel,0).rg;"}) ||
+                            "vec4perObjectVel=texelFetch(uPerObjectVelocityTex,texel,0);",
+                            "(!badVec4(perObjectVel)&&perObjectVel.a>0.5)?perObjectVel.rg:cameraVelocity;"}) ||
         normalizedOpaque.find("rhiNativeFragCoordToScreenUv(closestFragment.xy") != std::string::npos ||
         normalizedOpaque.find("closestFragment.xy/uScreenParams.xy") != std::string::npos) {
-        std::cerr << "Opaque velocity reprojection must use the fetched depth texel center\n";
+        std::cerr << "Opaque velocity reprojection must use the fetched depth texel center and the alpha validity flag\n";
         return false;
     }
 
@@ -368,6 +369,82 @@ void main() {
                            {"vec4uSkyClipToPrevClipRows[3];",
                             "rhiNativeFragCoordToScreenUv(vec2(gl_FragCoord.xy),uScreenParams.xy)"})) {
         std::cerr << "Transparent velocity reprojection must use the fragment sample center\n";
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool validatePerObject25DMotionContracts() {
+    constexpr std::array<const char*, 4> kDynamicVertexShaders{
+        {"assets/shaders/entity_gbuffer_rhi.vert", "assets/shaders/item_drop_gbuffer_rhi.vert",
+         "assets/shaders/falling_block_gbuffer_rhi.vert", "assets/shaders/static_mesh_gbuffer_rhi.vert"}};
+    for (const char* path : kDynamicVertexShaders) {
+        const auto source = renderer::rhi::loadShaderSource(path);
+        if (!source.has_value()) {
+            std::cerr << "Dynamic object GBuffer vertex source failed to load: " << path << '\n';
+            return false;
+        }
+        const std::string normalized = normalizedShaderSource(*source);
+        if (!sourceContainsAll(normalized, {"outvec4vVelocity;", "currentClip.w", "previousClip.w"})) {
+            std::cerr << "Dynamic object vertex shader must pass current and previous positive view-space Z: " << path
+                      << '\n';
+            return false;
+        }
+    }
+
+    constexpr std::array<const char*, 4> kDynamicFragmentShaders{
+        {"assets/shaders/entity_gbuffer_rhi.frag", "assets/shaders/item_drop_gbuffer_rhi.frag",
+         "assets/shaders/falling_block_gbuffer_rhi.frag", "assets/shaders/static_mesh_gbuffer_rhi.frag"}};
+    for (const char* path : kDynamicFragmentShaders) {
+        const auto source = renderer::rhi::loadShaderSource(path);
+        if (!source.has_value()) {
+            std::cerr << "Dynamic object GBuffer fragment source failed to load: " << path << '\n';
+            return false;
+        }
+        const std::string normalized = normalizedShaderSource(*source);
+        if (!sourceContainsAll(normalized,
+                               {"layout(location=7)outvec4gVelocity;",
+                                "packGBufferPerObjectVelocity(vVelocity.xy,vVelocity.z,vVelocity.w);"})) {
+            std::cerr << "Dynamic object fragment shader must pack 2.5D PerObjectVelocity: " << path << '\n';
+            return false;
+        }
+    }
+
+    const auto blockEntitySource = renderer::rhi::loadShaderSource("assets/shaders/block_entity_gbuffer_rhi.frag");
+    if (!blockEntitySource.has_value()) {
+        std::cerr << "Block entity GBuffer fragment source failed to load\n";
+        return false;
+    }
+    const std::string normalizedBlockEntity = normalizedShaderSource(*blockEntitySource);
+    if (!sourceContainsAll(normalizedBlockEntity,
+                           {"layout(location=7)outvec4gVelocity;", "gVelocity=vec4(0.0);"})) {
+        std::cerr << "Static block entities must publish invalid per-object motion (alpha 0)\n";
+        return false;
+    }
+
+    const auto guideSource = renderer::rhi::loadShaderSource("assets/shaders/nrd_guide_prep.comp");
+    if (!guideSource.has_value()) {
+        std::cerr << "NRD guide prep source failed to load\n";
+        return false;
+    }
+    const std::string normalizedGuide = normalizedShaderSource(*guideSource);
+    if (!sourceContainsAll(normalizedGuide,
+                           {"layout(binding=4)uniformsampler2DuPerObjectVelocityTexture;",
+                            "perObjectVelocity.a>0.5&&nrdGuideFinite(perObjectVelocity);",
+                            "motion=-perObjectVelocity.rg;", "motionViewZ=perObjectVelocity.b;"})) {
+        std::cerr << "NRD guide prep must consume valid per-object 2.5D motion before static reprojection\n";
+        return false;
+    }
+
+    const auto contractSource = renderer::rhi::loadShaderSource("assets/shaders/gbuffer_contract.glsl");
+    if (!contractSource.has_value()) {
+        std::cerr << "GBuffer contract include failed to load\n";
+        return false;
+    }
+    const std::string normalizedContract = normalizedShaderSource(*contractSource);
+    if (!sourceContainsAll(normalizedContract,
+                           {"packGBufferPerObjectVelocity(", "previousPositiveViewZ-currentPositiveViewZ,1.0"})) {
+        std::cerr << "GBuffer contract must define the 4-channel PerObjectVelocity packing\n";
         return false;
     }
     return true;
@@ -535,5 +612,6 @@ int main() {
     success = validateGBufferWriterContracts() && success;
     success = validateObjectNormalTransformContracts() && success;
     success = validateVelocityPixelCenterContracts() && success;
+    success = validatePerObject25DMotionContracts() && success;
     return success ? 0 : 1;
 }

@@ -86,12 +86,13 @@ void main() {
 
     vec2 cameraVelocity = currentTextureUv - previousTextureUv;
 
-    // Per-object velocity: entity/drop GBuffer shaders write texture UV velocity to a separate
-    // MRT attachment. Use it when non-zero to
-    // override camera-only reprojection for moving objects.
-    vec2 perObjectVel = texelFetch(uPerObjectVelocityTex, texel, 0).rg;
-    vec2 velocity = (!badVec2(perObjectVel) && dot(perObjectVel, perObjectVel) > 1e-10)
-        ? perObjectVel
+    // Per-object velocity: dynamic object GBuffer shaders write a 4-channel
+    // Rgba16Float attachment. The alpha channel marks valid dynamic 2.5D motion,
+    // so pure view-space Z motion (rg == 0) still overrides camera reprojection
+    // instead of being mistaken for a static surface by a magnitude threshold.
+    vec4 perObjectVel = texelFetch(uPerObjectVelocityTex, texel, 0);
+    vec2 velocity = (!badVec4(perObjectVel) && perObjectVel.a > 0.5)
+        ? perObjectVel.rg
         : cameraVelocity;
     FragVelocity = sanitizeVelocity(velocity);
 }

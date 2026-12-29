@@ -481,7 +481,7 @@ namespace {
 constexpr std::array<RhiTextureFormat, 8> kGBufferColorFormats = {
     RhiTextureFormat::Rgba8Unorm, RhiTextureFormat::Rgb10A2Unorm, RhiTextureFormat::Rg8Unorm,
     RhiTextureFormat::Rgba8Unorm, RhiTextureFormat::Rgba8Unorm,   RhiTextureFormat::Rgba8Unorm,
-    RhiTextureFormat::Rg32Uint,   RhiTextureFormat::Rg16Float};
+    RhiTextureFormat::Rg32Uint,   RhiTextureFormat::Rgba16Float};
 } // namespace
 
 void FirstPersonHeldItemRenderer::createArmRhiResources() {

@@ -97,7 +97,19 @@ struct NrdSettings {
     float reblurHitDistanceConstantScale = 3.0f;
     float reblurHitDistanceViewZScale = 0.1f;
     float reblurHitDistanceRoughnessScale = 20.0f;
+    // REBLUR checkerboard 1 spp tracing with the noisy input packed into the left half.
+    // Valid only when method is Reblur and reference sampling is disabled.
+    bool checkerboardEnabled = false;
 };
+
+/// Validates the explicit NRD checkerboard setting against the selected denoiser and RTGI sampling mode.
+/// @param nrd NRD diffuse denoiser settings.
+/// @param rtgi RTGI diffuse controls that feed the denoiser.
+/// @return True when checkerboard is disabled or uses REBLUR without reference sampling.
+[[nodiscard]] constexpr bool nrdCheckerboardConfigurationValid(const NrdSettings& nrd, const RtgiSettings& rtgi) {
+    return !nrd.checkerboardEnabled ||
+           (nrd.method == NrdDiffuseMethod::Reblur && !rtgi.referenceSamplingEnabled);
+}
 
 /// Volumetric fog/light settings
 struct VolumetricSettings {

@@ -62,6 +62,9 @@ RgPassHandle RtgiSignalPackPass::addGraphPass(RenderGraph& graph, const FrameCon
         !resources.rawDiffuseRadianceHitDistance.isValid() || !resources.depth.isValid() ||
         !resources.packedDiffuseRadianceHitDistance.isValid() || !resources.validation.isValid() ||
         (settings.method != Method::Relax && settings.method != Method::Reblur) ||
+        (settings.checkerboardEnabled &&
+         (settings.method != Method::Reblur ||
+          !renderer::contracts::rtgiCheckerboardModeValid(settings.checkerboardMode))) ||
         sameHandle(resources.rawDiffuseRadianceHitDistance, resources.packedDiffuseRadianceHitDistance)) {
         return {};
     }
@@ -98,11 +101,15 @@ bool RtgiSignalPackPass::recordPack(RhiCommandList& commandList, const FrameCont
     if (ctx.shared == nullptr || ctx.shared->rhiDevice == nullptr || !finiteMatrix(inverseProjection) ||
         !std::isfinite(ctx.preExposure) ||
         ctx.preExposure <= 0.0f || !std::isfinite(ctx.previousPreExposure) || ctx.previousPreExposure <= 0.0f ||
+        (settings.checkerboardEnabled &&
+         (settings.method != Method::Reblur ||
+          !renderer::contracts::rtgiCheckerboardModeValid(settings.checkerboardMode))) ||
         !ensurePipeline(*ctx.shared->rhiDevice, settings.method) ||
         !ensureBindGroup(*ctx.shared->rhiDevice, views, extent.width, extent.height)) {
         return false;
     }
 
+    const uint32_t activeWidth = renderer::contracts::rtgiActiveTraceWidth(extent.width, settings.checkerboardEnabled);
     renderer::contracts::RtgiSignalPackPushConstants pushConstants;
     pushConstants.inverseProjection = inverseProjection;
     pushConstants.renderExtentAndInverse =
@@ -113,6 +120,9 @@ bool RtgiSignalPackPass::recordPack(RhiCommandList& commandList, const FrameCont
                   settings.reblurHitDistance.roughnessScale, settings.diffuseRoughness);
     pushConstants.preExposureAndInverse = glm::vec4(ctx.preExposure, 1.0f / ctx.preExposure, ctx.previousPreExposure,
                                                     ctx.previousPreExposure / ctx.preExposure);
+    pushConstants.checkerboardState =
+        glm::uvec4(settings.checkerboardEnabled ? 1u : 0u, static_cast<uint32_t>(settings.checkerboardMode),
+                   activeWidth, settings.checkerboardFrameIndex);
 
     const GpuTimerSegmentToken gpuTimer = ctx.debugService != nullptr
                                               ? ctx.debugService->beginGpuTimer(commandList, GpuTimerPass::RtgiSignalPack)
@@ -120,7 +130,7 @@ bool RtgiSignalPackPass::recordPack(RhiCommandList& commandList, const FrameCont
     commandList.setComputePipeline(m_pipeline);
     commandList.setBindGroup(0u, m_bindGroup);
     commandList.pushConstants(&pushConstants, sizeof(pushConstants), rhiFlag(RhiShaderStage::Compute));
-    commandList.dispatch((extent.width + 7u) / 8u, (extent.height + 7u) / 8u, 1u);
+    commandList.dispatch((activeWidth + 7u) / 8u, (extent.height + 7u) / 8u, 1u);
     if (ctx.debugService != nullptr) {
         ctx.debugService->endGpuTimer(commandList, gpuTimer);
     }
@@ -128,6 +138,9 @@ bool RtgiSignalPackPass::recordPack(RhiCommandList& commandList, const FrameCont
     m_stats.dispatched = true;
     m_stats.width = extent.width;
     m_stats.height = extent.height;
+    m_stats.activeWidth = activeWidth;
+    m_stats.checkerboardEnabled = settings.checkerboardEnabled;
+    m_stats.checkerboardFrameIndex = settings.checkerboardFrameIndex;
     m_stats.reblurHitDistance = settings.reblurHitDistance;
     m_stats.diffuseRoughness = settings.diffuseRoughness;
     m_stats.preExposure = ctx.preExposure;

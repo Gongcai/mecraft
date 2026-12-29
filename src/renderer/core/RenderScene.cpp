@@ -773,7 +773,8 @@ void RenderScene::setSettings(const RenderSettings& settings) {
     if (normalizedSettings.rtgi.enabled != m_settings.rtgi.enabled ||
         normalizedSettings.rtgi.cutoutTraversal != m_settings.rtgi.cutoutTraversal ||
         normalizedSettings.nrd.enabled != m_settings.nrd.enabled ||
-        normalizedSettings.nrd.method != m_settings.nrd.method) {
+        normalizedSettings.nrd.method != m_settings.nrd.method ||
+        normalizedSettings.nrd.checkerboardEnabled != m_settings.nrd.checkerboardEnabled) {
         // NRD reconfiguration changes both its history and the radiance signal
         // consumed by the temporal upscaler; scene-domain histories remain valid.
         resetReasons = resetReasons | TemporalResetReason::DenoiserMethod;
@@ -1154,7 +1155,8 @@ bool RenderScene::prepareFrameResources(const glm::ivec2& frameRenderSize) {
     }
 
     DeferredRenderTargets& targets = *m_shared.deferredTargets;
-    return targets.ensureSize(frameRenderSize.x, frameRenderSize.y, m_settings.shadow.resolution);
+    const bool ssgiActive = m_settings.ssgi.enabled && m_settings.debug.deferredLightDebugMode <= 0;
+    return targets.ensureSize(frameRenderSize.x, frameRenderSize.y, m_settings.shadow.resolution, ssgiActive);
 }
 
 PostProcessEffects RenderScene::buildPostProcessEffects(const IWorldView& worldView, const Camera& camera,

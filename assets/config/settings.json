@@ -58,6 +58,7 @@
       "startDistance": 140.0
     },
     "nrd": {
+      "checkerboardEnabled": false,
       "denoisingRange": 500.0,
       "disocclusionThreshold": 0.017000000923871994,
       "disocclusionThresholdAlternate": 0.05000000074505806,

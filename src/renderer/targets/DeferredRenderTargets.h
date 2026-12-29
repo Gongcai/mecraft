@@ -34,7 +34,15 @@ public:
     bool init(RhiDevice& rhiDevice, RhiCommandListPool& commandListPool);
     void shutdown();
 
-    bool ensureSize(int width, int height, int shadowResolution);
+    /// Ensures every persistent deferred target matches the requested extent.
+    /// SSGI textures are allocated only when `ssgiEnabled` is true and are
+    /// released as soon as it becomes false.
+    /// @param width Render width in texels.
+    /// @param height Render height in texels.
+    /// @param shadowResolution CSM cascade resolution in texels.
+    /// @param ssgiEnabled True when the SSGI pass consumes its persistent targets.
+    /// @return True when all required targets are allocated and registered.
+    bool ensureSize(int width, int height, int shadowResolution, bool ssgiEnabled);
 
     /// Publishes the render-graph resolved texture and default view for a
     /// frame-scoped transient target so the existing handle/view accessors
@@ -144,6 +152,12 @@ public:
     [[nodiscard]] RhiTextureViewHandle ssgiDenoiseTextureViewHandle(int slot) const;
     bool ensureSsgiDenoiseTextureView(RhiDevice& rhiDevice, int slot);
     void swapSsgiHistory() { m_ssgiHistoryIndex = 1 - m_ssgiHistoryIndex; }
+    /// Returns true while the persistent SSGI target set is allocated.
+    [[nodiscard]] bool isSsgiEnabled() const { return m_ssgiEnabled; }
+    /// Returns the active SSGI history ping-pong slot index.
+    [[nodiscard]] int ssgiHistoryIndex() const { return m_ssgiHistoryIndex; }
+    /// Returns the number of live entries in the persistent texture-state map.
+    [[nodiscard]] size_t trackedTextureStateCount() const { return m_textureStates.size(); }
     [[nodiscard]] RhiTextureHandle sceneLightingTextureHandle() const { return m_sceneLightingHandle; }
     [[nodiscard]] RhiTextureViewHandle sceneLightingTextureViewHandle() const { return m_sceneLightingView; }
     bool ensureSceneLightingTextureView(RhiDevice& rhiDevice);
@@ -394,6 +408,10 @@ private:
     void destroySsaoTextures();
     bool createSsgiTextures();
     void destroySsgiTextures();
+    bool syncSsgiTextures(bool enabled);
+    bool initializeSsgiTextureStates();
+    void destroySsgiTextureViews();
+    void eraseSsgiTextureStates();
     bool registerRhiTextures();
     void destroyAtmosphereLutTexture();
     void unregisterRhiTextures();
@@ -474,6 +492,7 @@ private:
     RhiTextureHandle m_ssgiTemporalMomentsHandle;
     RhiTextureViewHandle m_ssgiTemporalView;
     RhiTextureViewHandle m_ssgiTemporalMomentsView;
+    bool m_ssgiEnabled = false;
 
     // SceneLighting is a render-graph transient published per frame via
     // publishTransientTarget; the handle and view are non-owning.
@@ -553,8 +572,11 @@ private:
     /// Recursive because some ensure functions delegate to others.
     mutable std::recursive_mutex m_rhiViewMutex;
 
-    // Per-object velocity (RG16F): written by entity/drop GBuffer shaders as an MRT color attachment.
-    // Consumed by velocity_resolve.fs.
+    // Per-object 2.5D velocity (RGBA16F): written by dynamic object GBuffer
+    // shaders as MRT location 7. Contract: rg = current minus previous native
+    // texture UV velocity; b = previous minus current positive view-space Z
+    // motion; a = 1.0 when valid dynamic motion was written, 0.0 otherwise.
+    // Consumed by velocity_resolve.frag and nrd_guide_prep.comp.
     RhiTextureHandle m_perObjectVelocityHandle;
     RhiTextureViewHandle m_perObjectVelocityView;
 
