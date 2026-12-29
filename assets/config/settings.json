@@ -146,7 +146,7 @@
       "cutoutTraversal": 0,
       "enabled": false,
       "intensity": 1.0,
-      "maxRayDistance": 64.0,
+      "maxRayDistance": 222.1999969482422,
       "maxShadowRayDistance": 49.599998474121094,
       "minimumRayOriginBias": 0.0009765625
     },
@@ -154,7 +154,7 @@
       "constantBias": 0.000699999975040555,
       "contactShadowStrength": 0.11999999731779099,
       "contactShadowsEnabled": false,
-      "distance": 64.0,
+      "distance": 192.0,
       "enabled": true,
       "farCascadeInterleaved": true,
       "gpuCascadeCullEnabled": true,
@@ -205,9 +205,9 @@
       "underwaterScatterAnisotropySecondary": -0.05700000002980232,
       "underwaterScatterStrength": 17.770000457763672,
       "waterAbsorption": [
-        0.193,
-        0.132,
-        0.193
+        0.19300000369548798,
+        0.13199999928474426,
+        0.19300000369548798
       ],
       "waterEffectsEnabled": true,
       "waterFogDensity": 2.0399999618530273,
