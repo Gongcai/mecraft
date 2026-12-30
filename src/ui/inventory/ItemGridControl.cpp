@@ -3,6 +3,7 @@
 #include "../../resource/GameResources.h"
 
 void ItemGridControl::init(GameResources& resources, RhiDevice& rhiDevice) {
+    (void)rhiDevice;
     m_resources = &resources;
 }
 

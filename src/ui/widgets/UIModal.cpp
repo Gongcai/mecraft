@@ -21,6 +21,8 @@ UIModal::~UIModal() {
 }
 
 void UIModal::init(GameResources& resources, RhiDevice& rhiDevice) {
+    m_resources = &resources;
+    m_rhiDevice = &rhiDevice;
     const UIResolvedModalStyle style = fallbackStyle();
 
     // Overlay panel (full screen dim).
@@ -47,6 +49,10 @@ void UIModal::init(GameResources& resources, RhiDevice& rhiDevice) {
     m_overlayAlpha.start(0.0f, 0.0f, 0.3f, EasingType::EaseOut);
     m_panelScale.start(0.8f, 0.8f, 0.3f, EasingType::EaseOut);
 
+    for (auto& btn : m_buttons) {
+        btn->init(resources, rhiDevice);
+    }
+
     UIWidget::init(resources, rhiDevice);
 }
 
@@ -59,6 +65,8 @@ void UIModal::shutdown() {
     }
     m_buttons.clear();
     m_buttonCallbacks.clear();
+    m_resources = nullptr;
+    m_rhiDevice = nullptr;
     UIWidget::shutdown();
 }
 
@@ -83,6 +91,9 @@ int UIModal::addButton(const std::string& text, std::function<void()> onClick) {
     btn->setText(text);
     btn->width = style.buttonWidth;
     btn->height = style.buttonHeight;
+    if (m_resources != nullptr && m_rhiDevice != nullptr) {
+        btn->init(*m_resources, *m_rhiDevice);
+    }
     const int index = static_cast<int>(m_buttons.size());
     m_buttons.push_back(std::move(btn));
     m_buttonCallbacks.push_back(std::move(onClick));
@@ -124,10 +135,18 @@ void UIModal::layoutButtons() {
 void UIModal::updateAnimations(float dt) {
     m_overlayAlpha.tick(dt);
     m_panelScale.tick(dt);
+    m_contentPanel.updateAnimations(dt);
     for (auto& btn : m_buttons) {
         btn->updateAnimations(dt);
     }
     UIWidget::updateAnimations(dt);
+}
+
+void UIModal::onUpdate(float dt) {
+    m_contentPanel.update(dt);
+    for (auto& btn : m_buttons) {
+        btn->update(dt);
+    }
 }
 
 void UIModal::render(const UIRenderContext& ctx) const {

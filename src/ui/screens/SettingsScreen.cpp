@@ -31,7 +31,11 @@
 // Helper: get locale string with fallback
 // ---------------------------------------------------------------------------
 static std::string loc(const LocaleManager* lm, const char* key, const char* fallback) {
-    return lm ? std::string(lm->tr(key)) : fallback;
+    if (!lm) {
+        return fallback;
+    }
+    const std::string& value = lm->tr(key);
+    return value == key ? std::string(fallback) : value;
 }
 
 static std::string formatSliderValue(float value, float step) {
@@ -547,6 +551,57 @@ void SettingsScreen::buildGeneralTab(UIWidget* contentPanel, GameResources& reso
         },
         presentation->fullscreenControlAvailable());
 
+    GUIScale currentGuiScale = app::loadGuiScale().scale.value_or(GUIScale::Auto);
+    if (m_guiScaleGetter) {
+        currentGuiScale = m_guiScaleGetter();
+    }
+    const std::array<GUIScale, 5> guiScales = {
+        GUIScale::Auto, GUIScale::Small, GUIScale::Normal, GUIScale::Large, GUIScale::ExtraLarge,
+    };
+    int selectedGuiScaleIndex = 0;
+    for (size_t i = 0; i < guiScales.size(); ++i) {
+        if (guiScales[i] == currentGuiScale) {
+            selectedGuiScaleIndex = static_cast<int>(i);
+            break;
+        }
+    }
+    addDropdownRow(
+        stack, resources, loc(getLocaleManager(), "setting_gui_scale", "GUI Scale"),
+        {loc(getLocaleManager(), "gui_scale_auto", "Auto"), loc(getLocaleManager(), "gui_scale_small", "Small"),
+         loc(getLocaleManager(), "gui_scale_normal", "Normal"), loc(getLocaleManager(), "gui_scale_large", "Large"),
+         loc(getLocaleManager(), "gui_scale_extra_large", "Extra Large")},
+        selectedGuiScaleIndex,
+        [this, guiScales](const int index, const std::string&) {
+            if (index < 0 || index >= static_cast<int>(guiScales.size())) {
+                return;
+            }
+            const GUIScale scale = guiScales[static_cast<size_t>(index)];
+            if (m_guiScaleSetter) {
+                m_guiScaleSetter(scale);
+            }
+            app::saveGuiScale(scale);
+        });
+
+    std::string currentUiTheme = app::loadUiTheme().theme.value_or("dark");
+    if (m_uiThemeGetter) {
+        currentUiTheme = m_uiThemeGetter();
+    }
+    const int selectedThemeIndex = currentUiTheme == "light" ? 1 : 0;
+    addDropdownRow(
+        stack, resources, loc(getLocaleManager(), "setting_ui_theme", "UI Theme"),
+        {loc(getLocaleManager(), "ui_theme_dark", "Dark"), loc(getLocaleManager(), "ui_theme_light", "Light")},
+        selectedThemeIndex,
+        [this](const int index, const std::string&) {
+            if (index != 0 && index != 1) {
+                return;
+            }
+            const std::string themeName = index == 1 ? "light" : "dark";
+            if (m_uiThemeSetter) {
+                m_uiThemeSetter(themeName);
+            }
+            app::saveUiTheme(themeName);
+        });
+
     addSectionHeader(stack, resources, loc(getLocaleManager(), "setting_controls", "Controls"));
     m_controlSettings = app::loadControlSettings();
     addSliderRow(stack, resources, loc(getLocaleManager(), "setting_mouse_sensitivity", "Mouse Sensitivity"), 0.02f,
@@ -591,6 +646,17 @@ void SettingsScreen::applyControlSettingsAndSave() {
     }
 }
 
+template <typename Fn>
+void SettingsScreen::updateRenderSettings(Fn&& mutator) {
+    if (!m_renderScene) {
+        return;
+    }
+    RenderSettings settings = m_renderScene->getSettings();
+    mutator(settings);
+    m_renderScene->setSettings(settings);
+    app::saveRenderSettings(settings);
+}
+
 void SettingsScreen::buildShadowsTab(UIWidget* contentPanel, GameResources& resources) {
     constexpr float tabContentH = 420.0f;
     const SettingsTabLayout tabLayout = setupScrollableTab(contentPanel, resources, 700.0f, tabContentH);
@@ -602,93 +668,77 @@ void SettingsScreen::buildShadowsTab(UIWidget* contentPanel, GameResources& reso
         return;
     }
     RenderSettings s = m_renderScene->getSettings();
+    const LocaleManager* lm = getLocaleManager();
 
-    addSectionHeader(stack, resources, "Shadows");
+    addSectionHeader(stack, resources, loc(lm, "setting_shadows", "Shadows"));
 
-    addToggle(stack, resources, "Sun Shadows", s.shadow.enabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.shadow.enabled = v;
-        m_renderScene->setSettings(s);
+    addToggle(stack, resources, loc(lm, "setting_sun_shadows", "Sun Shadows"), s.shadow.enabled, [this](bool v) {
+        updateRenderSettings([v](RenderSettings& settings) { settings.shadow.enabled = v; });
     });
-    addToggle(stack, resources, "Soft Shadows", s.shadow.softShadowsEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.shadow.softShadowsEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "PCSS Shadows", s.shadow.pcssShadowsEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.shadow.pcssShadowsEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "Contact Shadows", s.shadow.contactShadowsEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.shadow.contactShadowsEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "Cloud Shadows", s.cloud.shadowsEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.cloud.shadowsEnabled = v;
-        m_renderScene->setSettings(s);
-    });
+    addToggle(stack, resources, loc(lm, "setting_soft_shadows", "Soft Shadows"), s.shadow.softShadowsEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.shadow.softShadowsEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_pcss_shadows", "PCSS Shadows"), s.shadow.pcssShadowsEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.shadow.pcssShadowsEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_contact_shadows", "Contact Shadows"), s.shadow.contactShadowsEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.shadow.contactShadowsEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_cloud_shadows", "Cloud Shadows"), s.cloud.shadowsEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.cloud.shadowsEnabled = v; });
+              });
 
-    addSliderRow(stack, resources, "Shadow Resolution", 512.0f, 4096.0f, static_cast<float>(s.shadow.resolution),
-                 256.0f, [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.shadow.resolution = static_cast<int>(v);
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_shadow_resolution", "Shadow Resolution"), 512.0f, 4096.0f,
+                 static_cast<float>(s.shadow.resolution), 256.0f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.shadow.resolution = static_cast<int>(v);
+                     });
                  });
-    addSliderRow(stack, resources, "Shadow Distance", 64.0f, 192.0f, s.shadow.distance, 1.0f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.shadow.distance = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Shadow Softness", 0.1f, 4.0f, s.shadow.softness, 0.1f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.shadow.softness = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "PCSS Strength", 0.0f, 1.5f, s.shadow.pcssStrength, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.shadow.pcssStrength = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Const Bias", 0.0f, 0.004f, s.shadow.constantBias, 0.0001f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.shadow.constantBias = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Slope Bias", 0.0f, 0.012f, s.shadow.slopeBias, 0.0001f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.shadow.slopeBias = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Normal Offset", 0.0f, 0.12f, s.shadow.normalOffset, 0.001f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.shadow.normalOffset = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Contact Shadow Strength", 0.0f, 0.6f, s.shadow.contactShadowStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.shadow.contactShadowStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_shadow_distance", "Shadow Distance"), 64.0f, 192.0f,
+                 s.shadow.distance, 1.0f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.shadow.distance = v; });
                  });
-    addSliderRow(stack, resources, "Cloud Shadow Strength", 0.0f, 0.8f, s.cloud.shadowStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.cloud.shadowStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_shadow_softness", "Shadow Softness"), 0.1f, 4.0f,
+                 s.shadow.softness, 0.1f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.shadow.softness = v; });
                  });
-    addSliderRow(stack, resources, "Cloud Shadow Scale", 0.001f, 0.02f, s.cloud.shadowScale, 0.001f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.cloud.shadowScale = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Cloud Shadow Speed", 0.0f, 0.08f, s.cloud.shadowSpeed, 0.001f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.cloud.shadowSpeed = v;
-        m_renderScene->setSettings(s);
-    });
+    addSliderRow(stack, resources, loc(lm, "setting_pcss_strength", "PCSS Strength"), 0.0f, 1.5f,
+                 s.shadow.pcssStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.shadow.pcssStrength = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_shadow_constant_bias", "Const Bias"), 0.0f, 0.004f,
+                 s.shadow.constantBias, 0.0001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.shadow.constantBias = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_shadow_slope_bias", "Slope Bias"), 0.0f, 0.012f,
+                 s.shadow.slopeBias, 0.0001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.shadow.slopeBias = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_shadow_normal_offset", "Normal Offset"), 0.0f, 0.12f,
+                 s.shadow.normalOffset, 0.001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.shadow.normalOffset = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_contact_shadow_strength", "Contact Shadow Strength"), 0.0f, 0.6f,
+                 s.shadow.contactShadowStrength, 0.01f, [this](float v) {
+                     updateRenderSettings(
+                         [v](RenderSettings& settings) { settings.shadow.contactShadowStrength = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_cloud_shadow_strength", "Cloud Shadow Strength"), 0.0f, 0.8f,
+                 s.cloud.shadowStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.cloud.shadowStrength = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_cloud_shadow_scale", "Cloud Shadow Scale"), 0.001f, 0.02f,
+                 s.cloud.shadowScale, 0.001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.cloud.shadowScale = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_cloud_shadow_speed", "Cloud Shadow Speed"), 0.0f, 0.08f,
+                 s.cloud.shadowSpeed, 0.001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.cloud.shadowSpeed = v; });
+                 });
 
     finalizeScrollTab(tabLayout.scroll, stack);
 }
@@ -704,320 +754,282 @@ void SettingsScreen::buildLightingTab(UIWidget* contentPanel, GameResources& res
         return;
     }
     RenderSettings s = m_renderScene->getSettings();
+    const LocaleManager* lm = getLocaleManager();
 
-    addSectionHeader(stack, resources, "RTGI");
+    addSectionHeader(stack, resources, loc(lm, "setting_rtgi", "RTGI"));
 
-    addToggle(stack, resources, "RTGI", s.rtgi.enabled, [this](bool v) {
-        auto settings = m_renderScene->getSettings();
-        settings.rtgi.enabled = v;
-        m_renderScene->setSettings(settings);
-    });
-
-    addSectionHeader(stack, resources, "SSGI");
-
-    addToggle(stack, resources, "SSGI", s.ssgi.enabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.ssgi.enabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "SSGI Temporal", s.ssgi.temporalEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.ssgi.temporalEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "SSGI Denoise", s.ssgi.denoiseEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.ssgi.denoiseEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "SSGI Radius", 0.5f, 24.0f, s.ssgi.radius, 0.05f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.ssgi.radius = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "SSGI Strength", 0.0f, 4.0f, s.ssgi.strength, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.ssgi.strength = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "SSGI Samples", 1.0f, 32.0f, static_cast<float>(s.ssgi.samples), 1.0f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.ssgi.samples = static_cast<int>(v);
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "SSGI Max Distance", 1.0f, 48.0f, s.ssgi.maxDistance, 0.5f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.ssgi.maxDistance = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "SSGI Thickness", 0.1f, 8.0f, s.ssgi.thickness, 0.05f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.ssgi.thickness = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "SSGI Denoise Passes", 0.0f, 4.0f, static_cast<float>(s.ssgi.denoiseIterations),
-                 1.0f, [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.ssgi.denoiseIterations = static_cast<int>(v);
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "SSGI Denoise Strength", 0.0f, 1.0f, s.ssgi.denoiseStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.ssgi.denoiseStrength = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "SSGI Radiance Filter", 0.0f, 1.0f, s.ssgi.radianceFilterStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.ssgi.radianceFilterStrength = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "SSGI Color Bleed", 0.0f, 1.0f, s.ssgi.colorBleedStrength, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.ssgi.colorBleedStrength = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "SSGI History Weight", 0.0f, 0.98f, s.ssgi.historyWeight, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.ssgi.historyWeight = v;
-        m_renderScene->setSettings(s);
+    addToggle(stack, resources, loc(lm, "setting_rtgi", "RTGI"), s.rtgi.enabled, [this](bool v) {
+        updateRenderSettings([v](RenderSettings& settings) { settings.rtgi.enabled = v; });
     });
 
-    addSectionHeader(stack, resources, "SSAO");
+    addSectionHeader(stack, resources, loc(lm, "setting_ssgi", "SSGI"));
 
-    addToggle(stack, resources, "SSAO", s.ssao.enabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.ssao.enabled = v;
-        m_renderScene->setSettings(s);
+    addToggle(stack, resources, loc(lm, "setting_ssgi", "SSGI"), s.ssgi.enabled, [this](bool v) {
+        updateRenderSettings([v](RenderSettings& settings) { settings.ssgi.enabled = v; });
     });
-    addToggle(stack, resources, "SSAO Temporal", s.ssao.temporalEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.ssao.temporalEnabled = v;
-        m_renderScene->setSettings(s);
+    addToggle(stack, resources, loc(lm, "setting_ssgi_temporal", "SSGI Temporal"), s.ssgi.temporalEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.ssgi.temporalEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_ssgi_denoise", "SSGI Denoise"), s.ssgi.denoiseEnabled, [this](bool v) {
+        updateRenderSettings([v](RenderSettings& settings) { settings.ssgi.denoiseEnabled = v; });
     });
-    addSliderRow(stack, resources, "SSAO Radius", 0.25f, 8.0f, s.ssao.radius, 0.05f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.ssao.radius = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "SSAO Strength", 0.0f, 2.0f, s.ssao.strength, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.ssao.strength = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "SSAO Samples", 1.0f, 64.0f, static_cast<float>(s.ssao.samples), 1.0f,
+    addSliderRow(stack, resources, loc(lm, "setting_ssgi_radius", "SSGI Radius"), 0.5f, 24.0f, s.ssgi.radius, 0.05f,
                  [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.ssao.samples = static_cast<int>(v);
-                     m_renderScene->setSettings(s);
+                     updateRenderSettings([v](RenderSettings& settings) { settings.ssgi.radius = v; });
                  });
-    addSliderRow(stack, resources, "SSAO History Weight", 0.0f, 0.98f, s.ssao.historyWeight, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.ssao.historyWeight = v;
-        m_renderScene->setSettings(s);
-    });
-
-    addSectionHeader(stack, resources, "Lighting");
-
-    addSliderRow(stack, resources, "Direct Sun Strength", 0.0f, 3.0f, s.postProcess.directSunStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.directSunStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_ssgi_strength", "SSGI Strength"), 0.0f, 4.0f, s.ssgi.strength,
+                 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.ssgi.strength = v; });
                  });
-    addSliderRow(stack, resources, "Sky Ambient", 0.0f, 1.5f, s.postProcess.skyAmbientStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.skyAmbientStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_ssgi_samples", "SSGI Samples"), 1.0f, 32.0f,
+                 static_cast<float>(s.ssgi.samples), 1.0f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.ssgi.samples = static_cast<int>(v);
+                     });
                  });
-    addSliderRow(stack, resources, "Minimum Ambient", 0.0f, 0.4f, s.postProcess.minimumAmbient, 0.005f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.minimumAmbient = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_ssgi_max_distance", "SSGI Max Distance"), 1.0f, 48.0f,
+                 s.ssgi.maxDistance, 0.5f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.ssgi.maxDistance = v; });
                  });
-    addSliderRow(stack, resources, "Shadow Min Light", 0.0f, 0.5f, s.postProcess.shadowMinLight, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.shadowMinLight = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_ssgi_thickness", "SSGI Thickness"), 0.1f, 8.0f, s.ssgi.thickness,
+                 0.05f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.ssgi.thickness = v; });
                  });
-    addSliderRow(stack, resources, "Shadow Contrast", 0.5f, 2.5f, s.postProcess.shadowContrast, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.shadowContrast = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_ssgi_denoise_passes", "SSGI Denoise Passes"), 0.0f, 4.0f,
+                 static_cast<float>(s.ssgi.denoiseIterations), 1.0f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.ssgi.denoiseIterations = static_cast<int>(v);
+                     });
                  });
-    addSliderRow(stack, resources, "Block Light", 0.0f, 2.5f, s.postProcess.blockLightStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.blockLightStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_ssgi_denoise_strength", "SSGI Denoise Strength"), 0.0f, 1.0f,
+                 s.ssgi.denoiseStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.ssgi.denoiseStrength = v; });
                  });
-    addSliderRow(stack, resources, "Fake Bounce", 0.0f, 0.3f, s.postProcess.fakeBounceStrength, 0.005f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.fakeBounceStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_ssgi_radiance_filter", "SSGI Radiance Filter"), 0.0f, 1.0f,
+                 s.ssgi.radianceFilterStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.ssgi.radianceFilterStrength = v;
+                     });
                  });
-    addSliderRow(stack, resources, "Sun Warmth", 0.0f, 1.5f, s.postProcess.sunWarmth, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.sunWarmth = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Sky Coolness", 0.0f, 1.0f, s.postProcess.skyCoolness, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.skyCoolness = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Shadow Desaturation", 0.0f, 1.0f, s.postProcess.shadowDesaturation, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.shadowDesaturation = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_ssgi_color_bleed", "SSGI Color Bleed"), 0.0f, 1.0f,
+                 s.ssgi.colorBleedStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.ssgi.colorBleedStrength = v; });
                  });
-    addSliderRow(stack, resources, "Shadow Tint Strength", 0.0f, 0.8f, s.postProcess.shadowTintStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.shadowTintStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_ssgi_history_weight", "SSGI History Weight"), 0.0f, 0.98f,
+                 s.ssgi.historyWeight, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.ssgi.historyWeight = v; });
                  });
 
-    addSectionHeader(stack, resources, "Block Materials");
+    addSectionHeader(stack, resources, loc(lm, "setting_ssao", "SSAO"));
 
-    addToggle(stack, resources, "Block PBR Maps", s.blockMaterialMaps.enabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.blockMaterialMaps.enabled = v;
-        m_renderScene->setSettings(s);
+    addToggle(stack, resources, loc(lm, "setting_ssao", "SSAO"), s.ssao.enabled, [this](bool v) {
+        updateRenderSettings([v](RenderSettings& settings) { settings.ssao.enabled = v; });
     });
-    addToggle(stack, resources, "Block Normal Maps", s.blockMaterialMaps.normalMapsEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.blockMaterialMaps.normalMapsEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "Block Specular Maps", s.blockMaterialMaps.specularMapsEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.blockMaterialMaps.specularMapsEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "Block Parallax Maps", s.blockMaterialMaps.parallaxMapsEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.blockMaterialMaps.parallaxMapsEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Block Parallax Depth", 0.0f, 0.12f, s.blockMaterialMaps.parallaxDepth, 0.001f,
+    addToggle(stack, resources, loc(lm, "setting_ssao_temporal", "SSAO Temporal"), s.ssao.temporalEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.ssao.temporalEnabled = v; });
+              });
+    addSliderRow(stack, resources, loc(lm, "setting_ssao_radius", "SSAO Radius"), 0.25f, 8.0f, s.ssao.radius, 0.05f,
                  [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.blockMaterialMaps.parallaxDepth = v;
-                     m_renderScene->setSettings(s);
+                     updateRenderSettings([v](RenderSettings& settings) { settings.ssao.radius = v; });
                  });
-
-    addSectionHeader(stack, resources, "Transparent");
-
-    addToggle(stack, resources, "Water Effects", s.transparent.waterEffectsEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.transparent.waterEffectsEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "Transparent Composite", s.transparent.compositeEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.transparent.compositeEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addSectionHeader(stack, resources, "Water Optical");
-    addSliderRow(stack, resources, "Water Absorption R", 0.0f, 2.0f, s.transparent.waterAbsorption.r, 0.001f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.transparent.waterAbsorption.r = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_ssao_strength", "SSAO Strength"), 0.0f, 2.0f, s.ssao.strength,
+                 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.ssao.strength = v; });
                  });
-    addSliderRow(stack, resources, "Water Absorption G", 0.0f, 2.0f, s.transparent.waterAbsorption.g, 0.001f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.transparent.waterAbsorption.g = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_ssao_samples", "SSAO Samples"), 1.0f, 64.0f,
+                 static_cast<float>(s.ssao.samples), 1.0f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.ssao.samples = static_cast<int>(v);
+                     });
                  });
-    addSliderRow(stack, resources, "Water Absorption B", 0.0f, 2.0f, s.transparent.waterAbsorption.b, 0.001f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.transparent.waterAbsorption.b = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "Water IOR", 1.0f, 2.0f, s.transparent.waterIOR, 0.001f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.transparent.waterIOR = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Water Wave Height", 0.0f, 4.0f, s.transparent.waterWaveHeight, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.transparent.waterWaveHeight = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "Water Wave Speed", 0.0f, 4.0f, s.transparent.waterWaveSpeed, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.transparent.waterWaveSpeed = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "Water Fog Density", 0.0f, 4.0f, s.transparent.waterFogDensity, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.transparent.waterFogDensity = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "Water Scatter Strength", 0.0f, 64.0f, s.transparent.waterScatterStrength, 0.1f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.transparent.waterScatterStrength = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "Water Scatter Anisotropy", -0.99f, 0.99f,
-                 s.transparent.waterScatterAnisotropy, 0.001f, [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.transparent.waterScatterAnisotropy = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "Underwater Fog Density", 0.001f, 1.0f, s.transparent.underwaterFogDensity, 0.001f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.transparent.underwaterFogDensity = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "Underwater Scatter Strength", 0.0f, 32.0f,
-                 s.transparent.underwaterScatterStrength, 0.1f, [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.transparent.underwaterScatterStrength = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "Underwater Scatter Anisotropy", -0.99f, 0.99f,
-                 s.transparent.underwaterScatterAnisotropy, 0.001f, [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.transparent.underwaterScatterAnisotropy = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "Underwater Scatter Anisotropy 2", -0.99f, 0.99f,
-                 s.transparent.underwaterScatterAnisotropySecondary, 0.001f, [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.transparent.underwaterScatterAnisotropySecondary = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_ssao_history_weight", "SSAO History Weight"), 0.0f, 0.98f,
+                 s.ssao.historyWeight, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.ssao.historyWeight = v; });
                  });
 
-    addSectionHeader(stack, resources, "Rain Surfaces");
+    addSectionHeader(stack, resources, loc(lm, "setting_lighting", "Lighting"));
 
-    addToggle(stack, resources, "Wet Surfaces", s.weather.wetSurfacesEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.weather.wetSurfacesEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "Surface Ripples", s.weather.surfaceRipplesEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.weather.surfaceRipplesEnabled = v;
-        m_renderScene->setSettings(s);
-    });
+    addSliderRow(stack, resources, loc(lm, "setting_direct_sun_strength", "Direct Sun Strength"), 0.0f, 3.0f,
+                 s.postProcess.directSunStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.directSunStrength = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_sky_ambient", "Sky Ambient"), 0.0f, 1.5f,
+                 s.postProcess.skyAmbientStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.skyAmbientStrength = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_minimum_ambient", "Minimum Ambient"), 0.0f, 0.4f,
+                 s.postProcess.minimumAmbient, 0.005f, [this](float v) {
+                     updateRenderSettings(
+                         [v](RenderSettings& settings) { settings.postProcess.minimumAmbient = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_shadow_min_light", "Shadow Min Light"), 0.0f, 0.5f,
+                 s.postProcess.shadowMinLight, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.shadowMinLight = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_shadow_contrast", "Shadow Contrast"), 0.5f, 2.5f,
+                 s.postProcess.shadowContrast, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.shadowContrast = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_block_light", "Block Light"), 0.0f, 2.5f,
+                 s.postProcess.blockLightStrength, 0.01f, [this](float v) {
+                     updateRenderSettings(
+                         [v](RenderSettings& settings) { settings.postProcess.blockLightStrength = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_fake_bounce", "Fake Bounce"), 0.0f, 0.3f,
+                 s.postProcess.fakeBounceStrength, 0.005f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.fakeBounceStrength = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_sun_warmth", "Sun Warmth"), 0.0f, 1.5f, s.postProcess.sunWarmth,
+                 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.sunWarmth = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_sky_coolness", "Sky Coolness"), 0.0f, 1.0f,
+                 s.postProcess.skyCoolness, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.skyCoolness = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_shadow_desaturation", "Shadow Desaturation"), 0.0f, 1.0f,
+                 s.postProcess.shadowDesaturation, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.shadowDesaturation = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_shadow_tint_strength", "Shadow Tint Strength"), 0.0f, 0.8f,
+                 s.postProcess.shadowTintStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.shadowTintStrength = v;
+                     });
+                 });
+
+    addSectionHeader(stack, resources, loc(lm, "setting_block_materials", "Block Materials"));
+
+    addToggle(stack, resources, loc(lm, "setting_block_pbr_maps", "Block PBR Maps"), s.blockMaterialMaps.enabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.blockMaterialMaps.enabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_block_normal_maps", "Block Normal Maps"),
+              s.blockMaterialMaps.normalMapsEnabled, [this](bool v) {
+                  updateRenderSettings(
+                      [v](RenderSettings& settings) { settings.blockMaterialMaps.normalMapsEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_block_specular_maps", "Block Specular Maps"),
+              s.blockMaterialMaps.specularMapsEnabled, [this](bool v) {
+                  updateRenderSettings(
+                      [v](RenderSettings& settings) { settings.blockMaterialMaps.specularMapsEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_block_parallax_maps", "Block Parallax Maps"),
+              s.blockMaterialMaps.parallaxMapsEnabled, [this](bool v) {
+                  updateRenderSettings(
+                      [v](RenderSettings& settings) { settings.blockMaterialMaps.parallaxMapsEnabled = v; });
+              });
+    addSliderRow(stack, resources, loc(lm, "setting_block_parallax_depth", "Block Parallax Depth"), 0.0f, 0.12f,
+                 s.blockMaterialMaps.parallaxDepth, 0.001f, [this](float v) {
+                     updateRenderSettings(
+                         [v](RenderSettings& settings) { settings.blockMaterialMaps.parallaxDepth = v; });
+                 });
+
+    addSectionHeader(stack, resources, loc(lm, "setting_transparent", "Transparent"));
+
+    addToggle(stack, resources, loc(lm, "setting_water_effects", "Water Effects"), s.transparent.waterEffectsEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.transparent.waterEffectsEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_transparent_composite", "Transparent Composite"),
+              s.transparent.compositeEnabled, [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.transparent.compositeEnabled = v; });
+              });
+    addSectionHeader(stack, resources, loc(lm, "setting_water_optical", "Water Optical"));
+    addSliderRow(stack, resources, loc(lm, "setting_water_absorption_r", "Water Absorption R"), 0.0f, 2.0f,
+                 s.transparent.waterAbsorption.r, 0.001f, [this](float v) {
+                     updateRenderSettings(
+                         [v](RenderSettings& settings) { settings.transparent.waterAbsorption.r = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_water_absorption_g", "Water Absorption G"), 0.0f, 2.0f,
+                 s.transparent.waterAbsorption.g, 0.001f, [this](float v) {
+                     updateRenderSettings(
+                         [v](RenderSettings& settings) { settings.transparent.waterAbsorption.g = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_water_absorption_b", "Water Absorption B"), 0.0f, 2.0f,
+                 s.transparent.waterAbsorption.b, 0.001f, [this](float v) {
+                     updateRenderSettings(
+                         [v](RenderSettings& settings) { settings.transparent.waterAbsorption.b = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_water_ior", "Water IOR"), 1.0f, 2.0f, s.transparent.waterIOR,
+                 0.001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.transparent.waterIOR = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_water_wave_height", "Water Wave Height"), 0.0f, 4.0f,
+                 s.transparent.waterWaveHeight, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.transparent.waterWaveHeight = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_water_wave_speed", "Water Wave Speed"), 0.0f, 4.0f,
+                 s.transparent.waterWaveSpeed, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.transparent.waterWaveSpeed = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_water_fog_density", "Water Fog Density"), 0.0f, 4.0f,
+                 s.transparent.waterFogDensity, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.transparent.waterFogDensity = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_water_scatter_strength", "Water Scatter Strength"), 0.0f, 64.0f,
+                 s.transparent.waterScatterStrength, 0.1f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.transparent.waterScatterStrength = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_water_scatter_anisotropy", "Water Scatter Anisotropy"), -0.99f,
+                 0.99f, s.transparent.waterScatterAnisotropy, 0.001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.transparent.waterScatterAnisotropy = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_underwater_fog_density", "Underwater Fog Density"), 0.001f, 1.0f,
+                 s.transparent.underwaterFogDensity, 0.001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.transparent.underwaterFogDensity = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_underwater_scatter_strength", "Underwater Scatter Strength"), 0.0f,
+                 32.0f, s.transparent.underwaterScatterStrength, 0.1f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.transparent.underwaterScatterStrength = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_underwater_scatter_anisotropy", "Underwater Scatter Anisotropy"),
+                 -0.99f, 0.99f, s.transparent.underwaterScatterAnisotropy, 0.001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.transparent.underwaterScatterAnisotropy = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_underwater_scatter_anisotropy_2", "Underwater Scatter Anisotropy 2"),
+                 -0.99f, 0.99f, s.transparent.underwaterScatterAnisotropySecondary, 0.001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.transparent.underwaterScatterAnisotropySecondary = v;
+                     });
+                 });
+
+    addSectionHeader(stack, resources, loc(lm, "setting_rain_surfaces", "Rain Surfaces"));
+
+    addToggle(stack, resources, loc(lm, "setting_wet_surfaces", "Wet Surfaces"), s.weather.wetSurfacesEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.weather.wetSurfacesEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_surface_ripples", "Surface Ripples"),
+              s.weather.surfaceRipplesEnabled, [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.weather.surfaceRipplesEnabled = v; });
+              });
 
     finalizeScrollTab(tabLayout.scroll, stack);
 }
@@ -1033,189 +1045,180 @@ void SettingsScreen::buildPostProcessTab(UIWidget* contentPanel, GameResources& 
         return;
     }
     RenderSettings s = m_renderScene->getSettings();
+    const LocaleManager* lm = getLocaleManager();
 
-    addSectionHeader(stack, resources, "Bloom");
+    addSectionHeader(stack, resources, loc(lm, "setting_bloom", "Bloom"));
 
-    addToggle(stack, resources, "Bloom", s.postProcess.bloomEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.bloomEnabled = v;
-        m_renderScene->setSettings(s);
+    addToggle(stack, resources, loc(lm, "setting_bloom", "Bloom"), s.postProcess.bloomEnabled, [this](bool v) {
+        updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.bloomEnabled = v; });
     });
-    addSliderRow(stack, resources, "Bloom Threshold", 0.0f, 3.0f, s.postProcess.bloomThreshold, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.bloomThreshold = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_bloom_threshold", "Bloom Threshold"), 0.0f, 3.0f,
+                 s.postProcess.bloomThreshold, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.bloomThreshold = v;
+                     });
                  });
-    addSliderRow(stack, resources, "Bloom Strength", 0.0f, 20.0f, s.postProcess.bloomStrength, 0.1f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.bloomStrength = v;
-        m_renderScene->setSettings(s);
-    });
-
-    addSectionHeader(stack, resources, "Exposure");
-
-    addToggle(stack, resources, "Auto Exposure", s.postProcess.autoExposureEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.autoExposureEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Auto Exp Min", 0.001f, 1.0f, s.postProcess.autoExposureMin, 0.001f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.autoExposureMin = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_bloom_strength", "Bloom Strength"), 0.0f, 20.0f,
+                 s.postProcess.bloomStrength, 0.1f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.bloomStrength = v; });
                  });
-    addSliderRow(stack, resources, "Auto Exp Max", 1.0f, 64.0f, s.postProcess.autoExposureMax, 0.1f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.autoExposureMax = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Auto Exp Speed", 0.1f, 6.0f, s.postProcess.autoExposureSpeed, 0.1f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.autoExposureSpeed = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "Auto Exp Bias", -2.0f, 2.0f, s.postProcess.autoExposureBias, 0.05f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.autoExposureBias = v;
-                     m_renderScene->setSettings(s);
-                 });
-    addSliderRow(stack, resources, "Manual Exposure", 0.1f, 50.0f, s.postProcess.exposure, 0.1f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.exposure = v;
-        m_renderScene->setSettings(s);
-    });
 
-    addSectionHeader(stack, resources, "Tonemap & Color");
+    addSectionHeader(stack, resources, loc(lm, "setting_exposure", "Exposure"));
 
-    addDropdownRow(stack, resources, "Tonemap Mode",
-                   {"Reinhard", "AcademyFit", "Filmic", "AgX Minimal", "AcademyFull", "AgX Full"},
+    addToggle(stack, resources, loc(lm, "setting_auto_exposure", "Auto Exposure"), s.postProcess.autoExposureEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) {
+                      settings.postProcess.autoExposureEnabled = v;
+                  });
+              });
+    addSliderRow(stack, resources, loc(lm, "setting_auto_exposure_min", "Auto Exp Min"), 0.001f, 1.0f,
+                 s.postProcess.autoExposureMin, 0.001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.autoExposureMin = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_auto_exposure_max", "Auto Exp Max"), 1.0f, 64.0f,
+                 s.postProcess.autoExposureMax, 0.1f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.autoExposureMax = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_auto_exposure_speed", "Auto Exp Speed"), 0.1f, 6.0f,
+                 s.postProcess.autoExposureSpeed, 0.1f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.autoExposureSpeed = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_auto_exposure_bias", "Auto Exp Bias"), -2.0f, 2.0f,
+                 s.postProcess.autoExposureBias, 0.05f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.autoExposureBias = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_manual_exposure", "Manual Exposure"), 0.1f, 50.0f,
+                 s.postProcess.exposure, 0.1f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.exposure = v; });
+                 });
+
+    addSectionHeader(stack, resources, loc(lm, "setting_tonemap_color", "Tonemap & Color"));
+
+    addDropdownRow(stack, resources, loc(lm, "setting_tonemap_mode", "Tonemap Mode"),
+                   {loc(lm, "setting_tonemap_reinhard", "Reinhard"),
+                    loc(lm, "setting_tonemap_academy_fit", "AcademyFit"),
+                    loc(lm, "setting_tonemap_filmic", "Filmic"),
+                    loc(lm, "setting_tonemap_agx_minimal", "AgX Minimal"),
+                    loc(lm, "setting_tonemap_academy_full", "AcademyFull"),
+                    loc(lm, "setting_tonemap_agx_full", "AgX Full")},
                    s.postProcess.tonemapMode, [this](int idx, const std::string&) {
-                       auto s = m_renderScene->getSettings();
-                       s.postProcess.tonemapMode = idx;
-                       m_renderScene->setSettings(s);
+                       updateRenderSettings([idx](RenderSettings& settings) {
+                           settings.postProcess.tonemapMode = idx;
+                       });
                    });
-    addSliderRow(stack, resources, "Gamma", 1.0f, 3.0f, s.postProcess.gamma, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.gamma = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Saturation", 0.0f, 2.0f, s.postProcess.saturation, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.saturation = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Contrast", 0.5f, 2.0f, s.postProcess.contrast, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.contrast = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Color Temperature", 0.0f, 2.0f, s.postProcess.colorTemperature, 0.01f,
+    addSliderRow(stack, resources, loc(lm, "setting_gamma", "Gamma"), 1.0f, 3.0f, s.postProcess.gamma, 0.01f,
                  [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.colorTemperature = v;
-                     m_renderScene->setSettings(s);
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.gamma = v; });
                  });
-    addSliderRow(stack, resources, "Vibrance", -0.5f, 0.8f, s.postProcess.vibrance, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.vibrance = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Highlight Compression", 0.0f, 1.5f, s.postProcess.highlightCompression, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.highlightCompression = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_saturation", "Saturation"), 0.0f, 2.0f, s.postProcess.saturation,
+                 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.saturation = v; });
                  });
-    addSliderRow(stack, resources, "Vignette", 0.0f, 0.5f, s.postProcess.vignetteStrength, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.vignetteStrength = v;
-        m_renderScene->setSettings(s);
-    });
-
-    addSectionHeader(stack, resources, "Effects");
-
-    addToggle(stack, resources, "Sun Rays", s.postProcess.sunRaysEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.sunRaysEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Sun Ray Strength", 0.0f, 0.6f, s.postProcess.sunRayStrength, 0.01f,
+    addSliderRow(stack, resources, loc(lm, "setting_contrast", "Contrast"), 0.5f, 2.0f, s.postProcess.contrast, 0.01f,
                  [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.sunRayStrength = v;
-                     m_renderScene->setSettings(s);
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.contrast = v; });
                  });
-    addToggle(stack, resources, "Aerial Perspective", s.postProcess.aerialPerspectiveEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.aerialPerspectiveEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Aerial Strength", 0.0f, 1.5f, s.postProcess.aerialStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.aerialStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_color_temperature", "Color Temperature"), 0.0f, 2.0f,
+                 s.postProcess.colorTemperature, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.colorTemperature = v;
+                     });
                  });
-    addSliderRow(stack, resources, "Horizon Scatter", 0.0f, 1.5f, s.postProcess.horizonScatterStrength, 0.01f,
+    addSliderRow(stack, resources, loc(lm, "setting_vibrance", "Vibrance"), -0.5f, 0.8f, s.postProcess.vibrance, 0.01f,
                  [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.horizonScatterStrength = v;
-                     m_renderScene->setSettings(s);
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.vibrance = v; });
                  });
-    addToggle(stack, resources, "Bloomy Fog", s.postProcess.bloomyFogEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.bloomyFogEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "Purkinje Shift", s.postProcess.purkinjeShiftEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.purkinjeShiftEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "Shaderpack Grading", s.postProcess.shaderpackGradingEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.shaderpackGradingEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "CAS Sharpen", 0.0f, 0.5f, s.postProcess.sharpenStrength, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.sharpenStrength = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Noise Dither", 0.0f, 0.05f, s.postProcess.noiseDitherStrength, 0.001f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.noiseDitherStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_highlight_compression", "Highlight Compression"), 0.0f, 1.5f,
+                 s.postProcess.highlightCompression, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.highlightCompression = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_vignette", "Vignette"), 0.0f, 0.5f, s.postProcess.vignetteStrength,
+                 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.vignetteStrength = v; });
                  });
 
-    addSectionHeader(stack, resources, "Depth of Field");
+    addSectionHeader(stack, resources, loc(lm, "setting_effects", "Effects"));
 
-    addToggle(stack, resources, "Depth of Field", s.postProcess.dofEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.dofEnabled = v;
-        m_renderScene->setSettings(s);
+    addToggle(stack, resources, loc(lm, "setting_sun_rays", "Sun Rays"), s.postProcess.sunRaysEnabled, [this](bool v) {
+        updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.sunRaysEnabled = v; });
     });
-    addSliderRow(stack, resources, "DoF Focus Distance", 0.5f, 50.0f, s.postProcess.dofFocusDistance, 0.5f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.dofFocusDistance = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_sun_ray_strength", "Sun Ray Strength"), 0.0f, 0.6f,
+                 s.postProcess.sunRayStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.sunRayStrength = v; });
                  });
-    addSliderRow(stack, resources, "DoF Aperture", 0.8f, 22.0f, s.postProcess.dofAperture, 0.1f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.dofAperture = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "DoF Intensity", 0.0f, 1.0f, s.postProcess.dofIntensity, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.dofIntensity = v;
-        m_renderScene->setSettings(s);
-    });
+    addToggle(stack, resources, loc(lm, "setting_aerial_perspective", "Aerial Perspective"),
+              s.postProcess.aerialPerspectiveEnabled, [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) {
+                      settings.postProcess.aerialPerspectiveEnabled = v;
+                  });
+              });
+    addSliderRow(stack, resources, loc(lm, "setting_aerial_strength", "Aerial Strength"), 0.0f, 1.5f,
+                 s.postProcess.aerialStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.aerialStrength = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_horizon_scatter", "Horizon Scatter"), 0.0f, 1.5f,
+                 s.postProcess.horizonScatterStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.horizonScatterStrength = v;
+                     });
+                 });
+    addToggle(stack, resources, loc(lm, "setting_bloomy_fog", "Bloomy Fog"), s.postProcess.bloomyFogEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.bloomyFogEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_purkinje_shift", "Purkinje Shift"),
+              s.postProcess.purkinjeShiftEnabled, [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) {
+                      settings.postProcess.purkinjeShiftEnabled = v;
+                  });
+              });
+    addToggle(stack, resources, loc(lm, "setting_shaderpack_grading", "Shaderpack Grading"),
+              s.postProcess.shaderpackGradingEnabled, [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) {
+                      settings.postProcess.shaderpackGradingEnabled = v;
+                  });
+              });
+    addSliderRow(stack, resources, loc(lm, "setting_cas_sharpen", "CAS Sharpen"), 0.0f, 0.5f,
+                 s.postProcess.sharpenStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.sharpenStrength = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_noise_dither", "Noise Dither"), 0.0f, 0.05f,
+                 s.postProcess.noiseDitherStrength, 0.001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.noiseDitherStrength = v;
+                     });
+                 });
+
+    addSectionHeader(stack, resources, loc(lm, "setting_depth_of_field", "Depth of Field"));
+
+    addToggle(stack, resources, loc(lm, "setting_depth_of_field", "Depth of Field"), s.postProcess.dofEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.dofEnabled = v; });
+              });
+    addSliderRow(stack, resources, loc(lm, "setting_dof_focus_distance", "DoF Focus Distance"), 0.5f, 50.0f,
+                 s.postProcess.dofFocusDistance, 0.5f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.dofFocusDistance = v;
+                     });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_dof_aperture", "DoF Aperture"), 0.8f, 22.0f,
+                 s.postProcess.dofAperture, 0.1f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.dofAperture = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_dof_intensity", "DoF Intensity"), 0.0f, 1.0f,
+                 s.postProcess.dofIntensity, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.dofIntensity = v; });
+                 });
 
     finalizeScrollTab(tabLayout.scroll, stack);
 }
@@ -1231,147 +1234,133 @@ void SettingsScreen::buildVolumetricTab(UIWidget* contentPanel, GameResources& r
         return;
     }
     RenderSettings s = m_renderScene->getSettings();
+    const LocaleManager* lm = getLocaleManager();
 
-    addSectionHeader(stack, resources, "Volumetric Light & Fog");
+    addSectionHeader(stack, resources, loc(lm, "setting_volumetric_light_fog", "Volumetric Light & Fog"));
 
-    addToggle(stack, resources, "Volumetric Light", s.volumetric.lightEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.volumetric.lightEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "Volumetric Fog", s.volumetric.fogEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.volumetric.fogEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "VFog Sky Ray March", s.volumetric.skyRayEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.volumetric.skyRayEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "VFog Time Fade", s.volumetric.timeFadeEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.volumetric.timeFadeEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "VFog Temporal", s.volumetric.temporalEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.volumetric.temporalEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addDropdownRow(stack, resources, "VFog Quality", {"Low", "Medium", "High", "Ultra"}, s.volumetric.qualityTier,
-                   [this](int idx, const std::string&) {
-                       auto s = m_renderScene->getSettings();
-                       s.volumetric.qualityTier = idx;
-                       m_renderScene->setSettings(s);
+    addToggle(stack, resources, loc(lm, "setting_volumetric_light", "Volumetric Light"), s.volumetric.lightEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.volumetric.lightEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_volumetric_fog", "Volumetric Fog"), s.volumetric.fogEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.volumetric.fogEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_vfog_sky_ray_march", "VFog Sky Ray March"), s.volumetric.skyRayEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.volumetric.skyRayEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_vfog_time_fade", "VFog Time Fade"), s.volumetric.timeFadeEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.volumetric.timeFadeEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_vfog_temporal", "VFog Temporal"), s.volumetric.temporalEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.volumetric.temporalEnabled = v; });
+              });
+    addDropdownRow(stack, resources, loc(lm, "setting_vfog_quality", "VFog Quality"),
+                   {loc(lm, "setting_quality_low", "Low"), loc(lm, "setting_quality_medium", "Medium"),
+                    loc(lm, "setting_quality_high", "High"), loc(lm, "setting_quality_ultra", "Ultra")},
+                   s.volumetric.qualityTier, [this](int idx, const std::string&) {
+                       updateRenderSettings(
+                           [idx](RenderSettings& settings) { settings.volumetric.qualityTier = idx; });
                    });
-    addSliderRow(stack, resources, "VFog Samples", 2.0f, 50.0f, static_cast<float>(s.volumetric.fogSamples), 1.0f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.volumetric.fogSamples = static_cast<int>(v);
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_vfog_samples", "VFog Samples"), 2.0f, 50.0f,
+                 static_cast<float>(s.volumetric.fogSamples), 1.0f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.volumetric.fogSamples = static_cast<int>(v);
+                     });
                  });
-    addSliderRow(stack, resources, "VFog Temporal Weight", 0.0f, 0.99f, s.volumetric.temporalWeight, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.volumetric.temporalWeight = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_vfog_temporal_weight", "VFog Temporal Weight"), 0.0f, 0.99f,
+                 s.volumetric.temporalWeight, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.volumetric.temporalWeight = v;
+                     });
                  });
-    addSliderRow(stack, resources, "VFog Center Height", 0.0f, 255.0f, s.volumetric.fogCenterHeight, 1.0f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.volumetric.fogCenterHeight = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_vfog_center_height", "VFog Center Height"), 0.0f, 255.0f,
+                 s.volumetric.fogCenterHeight, 1.0f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.volumetric.fogCenterHeight = v;
+                     });
                  });
-    addSliderRow(stack, resources, "VFog Height Spread", 1.0f, 200.0f, s.volumetric.fogHeightSpread, 1.0f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.volumetric.fogHeightSpread = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_vfog_height_spread", "VFog Height Spread"), 1.0f, 200.0f,
+                 s.volumetric.fogHeightSpread, 1.0f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.volumetric.fogHeightSpread = v;
+                     });
                  });
-    addSliderRow(stack, resources, "VFog Noise Scale", 0.001f, 0.200f, s.volumetric.fogNoiseScale, 0.001f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.volumetric.fogNoiseScale = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_vfog_noise_scale", "VFog Noise Scale"), 0.001f, 0.200f,
+                 s.volumetric.fogNoiseScale, 0.001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.volumetric.fogNoiseScale = v;
+                     });
                  });
-    addSliderRow(stack, resources, "VFog Light Strength", 0.0f, 1.0f, s.volumetric.fogLightStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.volumetric.fogLightStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_vfog_light_strength", "VFog Light Strength"), 0.0f, 1.0f,
+                 s.volumetric.fogLightStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.volumetric.fogLightStrength = v;
+                     });
                  });
-    addSliderRow(stack, resources, "VFog Density Scale", 0.0f, 10.0f, s.volumetric.fogDensityScale, 0.1f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.volumetric.fogDensityScale = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_vfog_density_scale", "VFog Density Scale"), 0.0f, 10.0f,
+                 s.volumetric.fogDensityScale, 0.1f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.volumetric.fogDensityScale = v;
+                     });
                  });
-    addSliderRow(stack, resources, "VFog Strength", 0.0f, 2.0f, s.volumetric.fogStrength, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.volumetric.fogStrength = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "UW Volumetric Light", s.volumetric.uwLightEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.volumetric.uwLightEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "UW VL Strength", 0.0f, 2.0f, s.volumetric.underwaterLightStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.volumetric.underwaterLightStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_vfog_strength", "VFog Strength"), 0.0f, 2.0f,
+                 s.volumetric.fogStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.volumetric.fogStrength = v; });
+                 });
+    addToggle(stack, resources, loc(lm, "setting_uw_volumetric_light", "UW Volumetric Light"),
+              s.volumetric.uwLightEnabled, [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.volumetric.uwLightEnabled = v; });
+              });
+    addSliderRow(stack, resources, loc(lm, "setting_uw_vl_strength", "UW VL Strength"), 0.0f, 2.0f,
+                 s.volumetric.underwaterLightStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.volumetric.underwaterLightStrength = v;
+                     });
                  });
 
-    addSectionHeader(stack, resources, "Clouds");
+    addSectionHeader(stack, resources, loc(lm, "setting_clouds", "Clouds"));
 
-    addToggle(stack, resources, "Cloud Shadows", s.cloud.shadowsEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.cloud.shadowsEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Cloud Coverage", 0.0f, 1.0f, s.cloud.coverage, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.cloud.coverage = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Cloud Density", 0.0f, 2.5f, s.cloud.density, 0.01f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.cloud.density = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Cloud Height", 300.0f, 9000.0f, s.cloud.height, 50.0f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.cloud.height = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Cloud Thickness", 100.0f, 3000.0f, s.cloud.thickness, 25.0f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.cloud.thickness = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Cloud Shadow Strength", 0.0f, 0.8f, s.cloud.shadowStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.cloud.shadowStrength = v;
-                     m_renderScene->setSettings(s);
+    addToggle(stack, resources, loc(lm, "setting_cloud_shadows", "Cloud Shadows"), s.cloud.shadowsEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.cloud.shadowsEnabled = v; });
+              });
+    addSliderRow(stack, resources, loc(lm, "setting_cloud_coverage", "Cloud Coverage"), 0.0f, 1.0f, s.cloud.coverage,
+                 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.cloud.coverage = v; });
                  });
-    addSliderRow(stack, resources, "Cloud Shadow Scale", 0.001f, 0.02f, s.cloud.shadowScale, 0.001f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.cloud.shadowScale = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Cloud Time Scale", 0.05f, 2.0f, s.cloud.timeScale, 0.05f, [this](float v) {
-        auto s = m_renderScene->getSettings();
-        s.cloud.timeScale = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Cloud Composite", 0.0f, 1.0f, s.cloud.sceneCloudCompositeStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.cloud.sceneCloudCompositeStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_cloud_density", "Cloud Density"), 0.0f, 2.5f, s.cloud.density,
+                 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.cloud.density = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_cloud_height", "Cloud Height"), 300.0f, 9000.0f, s.cloud.height,
+                 50.0f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.cloud.height = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_cloud_thickness", "Cloud Thickness"), 100.0f, 3000.0f,
+                 s.cloud.thickness, 25.0f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.cloud.thickness = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_cloud_shadow_strength", "Cloud Shadow Strength"), 0.0f, 0.8f,
+                 s.cloud.shadowStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.cloud.shadowStrength = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_cloud_shadow_scale", "Cloud Shadow Scale"), 0.001f, 0.02f,
+                 s.cloud.shadowScale, 0.001f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.cloud.shadowScale = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_cloud_time_scale", "Cloud Time Scale"), 0.05f, 2.0f,
+                 s.cloud.timeScale, 0.05f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) { settings.cloud.timeScale = v; });
+                 });
+    addSliderRow(stack, resources, loc(lm, "setting_cloud_composite", "Cloud Composite"), 0.0f, 1.0f,
+                 s.cloud.sceneCloudCompositeStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.cloud.sceneCloudCompositeStrength = v;
+                     });
                  });
 
     finalizeScrollTab(tabLayout.scroll, stack);
@@ -1388,6 +1377,7 @@ void SettingsScreen::buildUpscaleTab(UIWidget* contentPanel, GameResources& reso
         return;
     }
     RenderSettings s = m_renderScene->getSettings();
+    const LocaleManager* lm = getLocaleManager();
     const bool fsr1Supported = m_renderScene->isFsr1Supported();
     const bool fsr31Supported = m_renderScene->isFsr31Supported();
     const bool dlssSupported = m_renderScene->isDlssSupported();
@@ -1396,37 +1386,41 @@ void SettingsScreen::buildUpscaleTab(UIWidget* contentPanel, GameResources& reso
                                               m_presentationController->frameGenerationAvailable() &&
                                               m_renderScene->supportsFrameGenerationInputs();
 
-    addSectionHeader(stack, resources, "NVIDIA Low Latency and Frame Generation");
+    addSectionHeader(stack, resources,
+                     loc(lm, "setting_nvidia_low_latency_fg", "NVIDIA Low Latency and Frame Generation"));
     addDropdownRow(
-        stack, resources, "NVIDIA Reflex", {"Off", "On", "On + Boost"}, static_cast<int>(s.nvidia.reflexMode),
+        stack, resources, loc(lm, "setting_nvidia_reflex", "NVIDIA Reflex"),
+        {loc(lm, "setting_off", "Off"), loc(lm, "setting_on", "On"), loc(lm, "setting_on_boost", "On + Boost")},
+        static_cast<int>(s.nvidia.reflexMode),
         [this](const int index, const std::string&) {
             if (index < static_cast<int>(ReflexLowLatencyMode::Off) ||
                 index > static_cast<int>(ReflexLowLatencyMode::OnWithBoost)) {
                 return;
             }
-            auto settings = m_renderScene->getSettings();
-            settings.nvidia.reflexMode = static_cast<ReflexLowLatencyMode>(index);
-            if (settings.nvidia.reflexMode == ReflexLowLatencyMode::Off) {
-                settings.nvidia.frameGeneration = FrameGenerationType::Disabled;
-            }
-            m_renderScene->setSettings(settings);
+            updateRenderSettings([index](RenderSettings& settings) {
+                settings.nvidia.reflexMode = static_cast<ReflexLowLatencyMode>(index);
+                if (settings.nvidia.reflexMode == ReflexLowLatencyMode::Off) {
+                    settings.nvidia.frameGeneration = FrameGenerationType::Disabled;
+                }
+            });
         },
         reflexSupported);
     addToggle(
-        stack, resources, "DLSS Frame Generation (2x)", s.nvidia.frameGeneration == FrameGenerationType::Dlss,
+        stack, resources, loc(lm, "setting_dlss_frame_generation", "DLSS Frame Generation (2x)"),
+        s.nvidia.frameGeneration == FrameGenerationType::Dlss,
         [this](const bool enabled) {
-            auto settings = m_renderScene->getSettings();
-            settings.nvidia.frameGeneration = enabled ? FrameGenerationType::Dlss : FrameGenerationType::Disabled;
-            if (enabled && settings.nvidia.reflexMode == ReflexLowLatencyMode::Off) {
-                settings.nvidia.reflexMode = ReflexLowLatencyMode::On;
-            }
-            m_renderScene->setSettings(settings);
+            updateRenderSettings([enabled](RenderSettings& settings) {
+                settings.nvidia.frameGeneration = enabled ? FrameGenerationType::Dlss : FrameGenerationType::Disabled;
+                if (enabled && settings.nvidia.reflexMode == ReflexLowLatencyMode::Off) {
+                    settings.nvidia.reflexMode = ReflexLowLatencyMode::On;
+                }
+            });
         },
         dlssFrameGenerationSupported);
 
-    addSectionHeader(stack, resources, "Temporal Upscaling");
+    addSectionHeader(stack, resources, loc(lm, "setting_temporal_upscaling", "Temporal Upscaling"));
 
-    std::vector<std::string> temporalUpscalers{"Native"};
+    std::vector<std::string> temporalUpscalers{loc(lm, "setting_upscaler_native", "Native")};
     std::vector<TemporalUpscalerType> temporalUpscalerTypes{TemporalUpscalerType::Native};
     if (fsr31Supported) {
         temporalUpscalers.emplace_back("AMD FSR 3.1");
@@ -1443,19 +1437,20 @@ void SettingsScreen::buildUpscaleTab(UIWidget* contentPanel, GameResources& reso
             break;
         }
     }
-    addDropdownRow(stack, resources, "Temporal Upscaler", temporalUpscalers, selectedUpscaler,
+    addDropdownRow(stack, resources, loc(lm, "setting_temporal_upscaler", "Temporal Upscaler"), temporalUpscalers,
+                   selectedUpscaler,
                    [this, temporalUpscalerTypes](const int index, const std::string&) {
                        if (index < 0 || static_cast<size_t>(index) >= temporalUpscalerTypes.size()) {
                            return;
                        }
-                       auto settings = m_renderScene->getSettings();
-                       settings.upscale.type = temporalUpscalerTypes[static_cast<size_t>(index)];
-                       if (settings.upscale.type != TemporalUpscalerType::Native &&
-                           (settings.upscale.quality < TemporalUpscaleQuality::Quality ||
-                            settings.upscale.quality > TemporalUpscaleQuality::UltraPerformance)) {
-                           settings.upscale.quality = TemporalUpscaleQuality::Quality;
-                       }
-                       m_renderScene->setSettings(settings);
+                       updateRenderSettings([temporalUpscalerTypes, index](RenderSettings& settings) {
+                           settings.upscale.type = temporalUpscalerTypes[static_cast<size_t>(index)];
+                           if (settings.upscale.type != TemporalUpscalerType::Native &&
+                               (settings.upscale.quality < TemporalUpscaleQuality::Quality ||
+                                settings.upscale.quality > TemporalUpscaleQuality::UltraPerformance)) {
+                               settings.upscale.quality = TemporalUpscaleQuality::Quality;
+                           }
+                       });
                    });
 
     const int selectedQuality =
@@ -1464,124 +1459,117 @@ void SettingsScreen::buildUpscaleTab(UIWidget* contentPanel, GameResources& reso
             ? static_cast<int>(s.upscale.quality) - static_cast<int>(TemporalUpscaleQuality::Quality)
             : 0;
     addDropdownRow(
-        stack, resources, "Temporal Upscale Quality", {"Quality", "Balanced", "Performance", "Ultra Performance"},
+        stack, resources, loc(lm, "setting_temporal_upscale_quality", "Temporal Upscale Quality"),
+        {loc(lm, "setting_upscale_quality_quality", "Quality"),
+         loc(lm, "setting_upscale_quality_balanced", "Balanced"),
+         loc(lm, "setting_upscale_quality_performance", "Performance"),
+         loc(lm, "setting_upscale_quality_ultra_performance", "Ultra Performance")},
         selectedQuality,
         [this](const int index, const std::string&) {
-            auto settings = m_renderScene->getSettings();
-            settings.upscale.quality =
-                static_cast<TemporalUpscaleQuality>(static_cast<int>(TemporalUpscaleQuality::Quality) + index);
-            m_renderScene->setSettings(settings);
+            updateRenderSettings([index](RenderSettings& settings) {
+                settings.upscale.quality =
+                    static_cast<TemporalUpscaleQuality>(static_cast<int>(TemporalUpscaleQuality::Quality) + index);
+            });
         },
         fsr31Supported || dlssSupported);
     addToggle(
-        stack, resources, "FSR 3.1 Sharpening", s.upscale.sharpeningEnabled,
+        stack, resources, loc(lm, "setting_fsr31_sharpening", "FSR 3.1 Sharpening"), s.upscale.sharpeningEnabled,
         [this](const bool enabled) {
-            auto settings = m_renderScene->getSettings();
-            settings.upscale.sharpeningEnabled = enabled;
-            m_renderScene->setSettings(settings);
+            updateRenderSettings([enabled](RenderSettings& settings) { settings.upscale.sharpeningEnabled = enabled; });
         },
         fsr31Supported);
     addSliderRow(
-        stack, resources, "FSR 3.1 Sharpness", 0.0f, 1.0f, s.upscale.sharpeningStrength, 0.01f,
+        stack, resources, loc(lm, "setting_fsr31_sharpness", "FSR 3.1 Sharpness"), 0.0f, 1.0f,
+        s.upscale.sharpeningStrength, 0.01f,
         [this](const float strength) {
-            auto settings = m_renderScene->getSettings();
-            settings.upscale.sharpeningStrength = strength;
-            m_renderScene->setSettings(settings);
+            updateRenderSettings([strength](RenderSettings& settings) {
+                settings.upscale.sharpeningStrength = strength;
+            });
         },
         fsr31Supported);
     addToggle(
-        stack, resources, "FSR 3.1 Debug View", s.upscale.debugVisualizationEnabled,
+        stack, resources, loc(lm, "setting_fsr31_debug_view", "FSR 3.1 Debug View"),
+        s.upscale.debugVisualizationEnabled,
         [this](const bool enabled) {
-            auto settings = m_renderScene->getSettings();
-            settings.upscale.debugVisualizationEnabled = enabled;
-            m_renderScene->setSettings(settings);
+            updateRenderSettings(
+                [enabled](RenderSettings& settings) { settings.upscale.debugVisualizationEnabled = enabled; });
         },
         fsr31Supported);
 
-    addSectionHeader(stack, resources, "Legacy Spatial Upscaling");
+    addSectionHeader(stack, resources, loc(lm, "setting_legacy_spatial_upscaling", "Legacy Spatial Upscaling"));
 
     addToggle(
-        stack, resources, "FSR1 Upscale (OpenGL only)", fsr1Supported && s.upscale.fsr1Enabled,
+        stack, resources, loc(lm, "setting_fsr1_upscale", "FSR1 Upscale (OpenGL only)"),
+        fsr1Supported && s.upscale.fsr1Enabled,
         [this](bool v) {
-            auto s = m_renderScene->getSettings();
-            s.upscale.fsr1Enabled = v;
-            m_renderScene->setSettings(s);
+            updateRenderSettings([v](RenderSettings& settings) { settings.upscale.fsr1Enabled = v; });
         },
         fsr1Supported);
     addSliderRow(
-        stack, resources, "FSR1 Render Scale", 0.50f, 1.0f, s.upscale.fsr1RenderScale, 0.01f,
+        stack, resources, loc(lm, "setting_fsr1_render_scale", "FSR1 Render Scale"), 0.50f, 1.0f,
+        s.upscale.fsr1RenderScale, 0.01f,
         [this](float v) {
-            auto s = m_renderScene->getSettings();
-            s.upscale.fsr1RenderScale = v;
-            m_renderScene->setSettings(s);
+            updateRenderSettings([v](RenderSettings& settings) { settings.upscale.fsr1RenderScale = v; });
         },
         fsr1Supported);
     addSliderRow(
-        stack, resources, "FSR1 Sharpness", 0.0f, 2.0f, s.upscale.fsr1Sharpness, 0.01f,
+        stack, resources, loc(lm, "setting_fsr1_sharpness", "FSR1 Sharpness"), 0.0f, 2.0f, s.upscale.fsr1Sharpness,
+        0.01f,
         [this](float v) {
-            auto s = m_renderScene->getSettings();
-            s.upscale.fsr1Sharpness = v;
-            m_renderScene->setSettings(s);
+            updateRenderSettings([v](RenderSettings& settings) { settings.upscale.fsr1Sharpness = v; });
         },
         fsr1Supported);
 
-    addSectionHeader(stack, resources, "Anti-Aliasing");
+    addSectionHeader(stack, resources, loc(lm, "setting_anti_aliasing", "Anti-Aliasing"));
 
-    addToggle(stack, resources, "TAA", s.taa.enabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.taa.enabled = v;
-        m_renderScene->setSettings(s);
+    addToggle(stack, resources, loc(lm, "setting_taa", "TAA"), s.taa.enabled, [this](bool v) {
+        updateRenderSettings([v](RenderSettings& settings) { settings.taa.enabled = v; });
     });
 
-    addSectionHeader(stack, resources, "Reflection");
+    addSectionHeader(stack, resources, loc(lm, "setting_reflection", "Reflection"));
 
-    addToggle(stack, resources, "Reflection Filter", s.reflection.filterEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.reflection.filterEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addToggle(stack, resources, "Reflection Temporal", s.reflection.temporalEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.reflection.temporalEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Reflection Filter Strength", 0.0f, 2.0f, s.reflection.filterStrength, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.reflection.filterStrength = v;
-                     m_renderScene->setSettings(s);
+    addToggle(stack, resources, loc(lm, "setting_reflection_filter", "Reflection Filter"), s.reflection.filterEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.reflection.filterEnabled = v; });
+              });
+    addToggle(stack, resources, loc(lm, "setting_reflection_temporal", "Reflection Temporal"),
+              s.reflection.temporalEnabled, [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.reflection.temporalEnabled = v; });
+              });
+    addSliderRow(stack, resources, loc(lm, "setting_reflection_filter_strength", "Reflection Filter Strength"), 0.0f,
+                 2.0f, s.reflection.filterStrength, 0.01f, [this](float v) {
+                     updateRenderSettings(
+                         [v](RenderSettings& settings) { settings.reflection.filterStrength = v; });
                  });
-    addSliderRow(stack, resources, "Reflection History Weight", 0.0f, 0.98f, s.reflection.historyWeight, 0.01f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.reflection.historyWeight = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_reflection_history_weight", "Reflection History Weight"), 0.0f,
+                 0.98f, s.reflection.historyWeight, 0.01f, [this](float v) {
+                     updateRenderSettings(
+                         [v](RenderSettings& settings) { settings.reflection.historyWeight = v; });
                  });
-    addSliderRow(stack, resources, "Reflection Composite", 0.0f, 1.0f, s.reflection.sceneReflectionCompositeStrength,
-                 0.01f, [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.reflection.sceneReflectionCompositeStrength = v;
-                     m_renderScene->setSettings(s);
+    addSliderRow(stack, resources, loc(lm, "setting_reflection_composite", "Reflection Composite"), 0.0f, 1.0f,
+                 s.reflection.sceneReflectionCompositeStrength, 0.01f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.reflection.sceneReflectionCompositeStrength = v;
+                     });
                  });
 
-    addSectionHeader(stack, resources, "Motion Blur");
+    addSectionHeader(stack, resources, loc(lm, "setting_motion_blur", "Motion Blur"));
 
-    addToggle(stack, resources, "Motion Blur", s.postProcess.motionBlurEnabled, [this](bool v) {
-        auto s = m_renderScene->getSettings();
-        s.postProcess.motionBlurEnabled = v;
-        m_renderScene->setSettings(s);
-    });
-    addSliderRow(stack, resources, "Motion Blur Strength", 0.0f, 3.0f, s.postProcess.motionBlurStrength, 0.1f,
-                 [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.motionBlurStrength = v;
-                     m_renderScene->setSettings(s);
+    addToggle(stack, resources, loc(lm, "setting_motion_blur", "Motion Blur"), s.postProcess.motionBlurEnabled,
+              [this](bool v) {
+                  updateRenderSettings([v](RenderSettings& settings) { settings.postProcess.motionBlurEnabled = v; });
+              });
+    addSliderRow(stack, resources, loc(lm, "setting_motion_blur_strength", "Motion Blur Strength"), 0.0f, 3.0f,
+                 s.postProcess.motionBlurStrength, 0.1f, [this](float v) {
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.motionBlurStrength = v;
+                     });
                  });
-    addSliderRow(stack, resources, "Motion Blur Samples", 2.0f, 16.0f,
+    addSliderRow(stack, resources, loc(lm, "setting_motion_blur_samples", "Motion Blur Samples"), 2.0f, 16.0f,
                  static_cast<float>(s.postProcess.motionBlurSamples), 1.0f, [this](float v) {
-                     auto s = m_renderScene->getSettings();
-                     s.postProcess.motionBlurSamples = static_cast<int>(v);
-                     m_renderScene->setSettings(s);
+                     updateRenderSettings([v](RenderSettings& settings) {
+                         settings.postProcess.motionBlurSamples = static_cast<int>(v);
+                     });
                  });
 
     finalizeScrollTab(tabLayout.scroll, stack);

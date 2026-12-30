@@ -27,6 +27,9 @@ public:
 
     void updateAnimations(float dt) override;
 
+    /// Re-apply localized texts to all widgets after a language change.
+    void refreshTexts();
+
     /// Generate a unique world name based on existing saves in saveRoot.
     /// Returns "New World", "New World (2)", "New World (3)", etc.
     static std::string generateWorldName(const std::filesystem::path& saveRoot);

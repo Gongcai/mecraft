@@ -10,6 +10,9 @@ namespace ui {
 // Record a bottom-left UI rectangle using the shared solid pipeline; collection is a no-op.
 void drawSolidRect(const UIRenderContext& context, float x, float y, float width, float height,
                    const std::array<float, 4>& color);
+// Record a bottom-left UI rounded rectangle using the shared capsule pipeline; collection is a no-op.
+void drawRoundedRect(const UIRenderContext& context, float x, float y, float width, float height, float radius,
+                     const std::array<float, 4>& color);
 // Record a filled rectangle with an inward border, clamped to half its shortest side.
 void drawFramedRect(const UIRenderContext& context, float x, float y, float width, float height,
                     const std::array<float, 4>& background, const std::array<float, 4>& border, float borderWidth);

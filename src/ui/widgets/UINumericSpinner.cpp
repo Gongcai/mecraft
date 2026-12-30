@@ -8,9 +8,8 @@
 #include <glm/vec4.hpp>
 
 #include "../../renderer/rhi/RhiCommandList.h"
-#include "../../renderer/rhi/RhiDevice.h"
-#include "../../renderer/rhi/RhiShaderSourceLoader.h"
 #include "../../resource/GameResources.h"
+#include "../core/UIPrimitives.h"
 #include "../font/TextRenderer.h"
 
 UINumericSpinner::UINumericSpinner() {
@@ -25,71 +24,10 @@ UINumericSpinner::~UINumericSpinner() {
 }
 
 void UINumericSpinner::init(GameResources& resources, RhiDevice& rhiDevice) {
-    m_rhiDevice = &rhiDevice;
-    const auto vs = renderer::rhi::loadShaderSource("assets/shaders/ui_capsule_rhi.vert");
-    const auto fs = renderer::rhi::loadShaderSource("assets/shaders/ui_capsule_rhi.frag");
-    if (!vs || !fs)
-        std::abort();
-    RhiShaderDesc sd;
-    sd.debugName = "UiNumericSpinner.Vertex";
-    sd.stage = RhiShaderStage::Vertex;
-    sd.source = vs->c_str();
-    sd.sourceSize = vs->size();
-    m_vertexShader = m_rhiDevice->createShader(sd);
-    sd.debugName = "UiNumericSpinner.Fragment";
-    sd.stage = RhiShaderStage::Fragment;
-    sd.source = fs->c_str();
-    sd.sourceSize = fs->size();
-    m_fragmentShader = m_rhiDevice->createShader(sd);
-    RhiPipelineLayoutDesc ld;
-    ld.debugName = "UiNumericSpinner.PipelineLayout";
-    ld.pushConstantBytes = 48;
-    ld.pushConstantStages = rhiFlag(RhiShaderStage::Vertex) | rhiFlag(RhiShaderStage::Fragment);
-    m_pipelineLayout = m_rhiDevice->createPipelineLayout(ld);
-    RhiGraphicsPipelineDesc pd;
-    pd.debugName = "UiNumericSpinner.Pipeline";
-    pd.vertexShader = m_vertexShader;
-    pd.fragmentShader = m_fragmentShader;
-    pd.layout = m_pipelineLayout;
-    pd.vertexInput.bindings.push_back({0, sizeof(float) * 2, RhiVertexInputRate::Vertex});
-    pd.vertexInput.attributes.push_back({0, 0, RhiVertexFormat::Float2, 0});
-    pd.raster.cullMode = RhiCullMode::None;
-    pd.depthStencil.depthTestEnabled = false;
-    pd.depthStencil.depthWriteEnabled = false;
-    pd.colorFormats.push_back(m_rhiDevice->swapchainColorFormat());
-    pd.depthFormat = m_rhiDevice->swapchainDepthStencilFormat();
-    RhiBlendAttachmentState blend;
-    blend.blendEnabled = true;
-    blend.srcColor = RhiBlendFactor::SrcAlpha;
-    blend.dstColor = RhiBlendFactor::OneMinusSrcAlpha;
-    blend.srcAlpha = RhiBlendFactor::One;
-    blend.dstAlpha = RhiBlendFactor::OneMinusSrcAlpha;
-    pd.blend.attachments.push_back(blend);
-    m_pipeline = m_rhiDevice->createGraphicsPipeline(pd);
-    initMesh();
-    if (!m_vertexShader.isValid() || !m_fragmentShader.isValid() || !m_pipelineLayout.isValid() ||
-        !m_pipeline.isValid() || !m_vertexBuffer.isValid())
-        std::abort();
     UIWidget::init(resources, rhiDevice);
 }
 
 void UINumericSpinner::shutdown() {
-    cleanupMesh();
-    if (m_rhiDevice) {
-        if (m_pipeline.isValid())
-            m_rhiDevice->destroyPipeline(m_pipeline);
-        if (m_pipelineLayout.isValid())
-            m_rhiDevice->destroyPipelineLayout(m_pipelineLayout);
-        if (m_fragmentShader.isValid())
-            m_rhiDevice->destroyShader(m_fragmentShader);
-        if (m_vertexShader.isValid())
-            m_rhiDevice->destroyShader(m_vertexShader);
-    }
-    m_pipeline = {};
-    m_pipelineLayout = {};
-    m_fragmentShader = {};
-    m_vertexShader = {};
-    m_rhiDevice = nullptr;
     UIWidget::shutdown();
 }
 
@@ -200,28 +138,10 @@ void UINumericSpinner::onUpdate(float dt) {
     }
 }
 
-void UINumericSpinner::initMesh() {
-    constexpr float vertices[] = {0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1};
-    RhiBufferDesc d;
-    d.debugName = "UiNumericSpinner.VertexBuffer";
-    d.size = sizeof(vertices);
-    d.usage = rhiFlag(RhiBufferUsage::Vertex) | rhiFlag(RhiBufferUsage::TransferDst);
-    d.memoryUsage = RhiMemoryUsage::GpuOnly;
-    d.initialState = RhiResourceState::VertexBuffer;
-    d.memoryCategory = RhiMemoryCategory::Geometry;
-    m_vertexBuffer = m_rhiDevice->createBuffer(d, vertices, sizeof(vertices));
-}
-
-void UINumericSpinner::cleanupMesh() {
-    if (m_rhiDevice != nullptr && m_vertexBuffer.isValid()) {
-        m_rhiDevice->destroyBuffer(m_vertexBuffer);
-    }
-    m_vertexBuffer = {};
-}
-
 void UINumericSpinner::renderSelf(const UIRenderContext& ctx) const {
     const bool record = ctx.phase == UIRenderPhase::Record;
-    if (record && (!ctx.commandList || !m_pipeline.isValid() || !m_vertexBuffer.isValid()))
+    if (record &&
+        (!ctx.commandList || !ctx.panelQuadVertexBuffer.isValid() || !ctx.panelCapsulePipeline.isValid()))
         return;
     const UIResolvedNumericSpinnerStyle resolved = resolveStyle(ctx);
 
@@ -237,18 +157,9 @@ void UINumericSpinner::renderSelf(const UIRenderContext& ctx) const {
     const float brdW = resolved.borderWidth;
 
     if (record) {
-        ctx.commandList->setGraphicsPipeline(m_pipeline);
-        ctx.commandList->setVertexBuffer(0, m_vertexBuffer, 0);
         auto rect = [&](float x, float y, float w, float h, Color c) {
             c[3] *= alpha;
-            struct P {
-                glm::vec4 a, b, c;
-            };
-            P p{glm::vec4(ctx.uiWidth, ctx.uiHeight, x, y), glm::vec4(w, h, 0, 0),
-                glm::vec4(c[0], c[1], c[2], c[3])};
-            ctx.commandList->pushConstants(&p, sizeof(p),
-                                           rhiFlag(RhiShaderStage::Vertex) | rhiFlag(RhiShaderStage::Fragment));
-            ctx.commandList->draw(6, 1, 0, 0);
+            ui::drawRoundedRect(ctx, x, y, w, h, 0.0f, c);
         };
         auto zone = [&](float x, float w, Color bg, Color border) {
             rect(x, ay, w, ah, border);

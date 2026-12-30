@@ -42,12 +42,6 @@ private:
 
     RhiDevice* m_rhiDevice = nullptr;
     RhiBufferHandle m_vertexBuffer;
-    RhiShaderHandle m_vertexShader;
-    RhiShaderHandle m_shapeFragmentShader;
-    RhiShaderHandle m_colorFragmentShader;
-    RhiPipelineLayoutHandle m_pipelineLayout;
-    RhiPipelineHandle m_shapePipeline;
-    RhiPipelineHandle m_colorPipeline;
     UIText m_label;
 
     bool m_checked = false;

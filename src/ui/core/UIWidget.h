@@ -200,6 +200,12 @@ public:
         return aggregate;
     }
 
+    // Scrolls or adjusts container viewports so a newly focused descendant becomes visible.
+    virtual void ensureDescendantVisible(const UIWidget& descendant, const UIRenderContext& ctx) {
+        (void)descendant;
+        (void)ctx;
+    }
+
     // Input
     virtual UIEventResult onInput(const UIInputEvent& event, const UIRenderContext& ctx) {
         if (!visible)

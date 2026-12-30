@@ -38,6 +38,10 @@ int fail(const char* message) {
     return EXIT_FAILURE;
 }
 
+bool nearEqual(float a, float b) {
+    return std::fabs(a - b) <= 0.001f;
+}
+
 UIInputEvent pointerEvent(UIInputEventType type, float x, float y) {
     UIInputEvent event;
     event.type = type;
@@ -137,6 +141,121 @@ int main() {
     if (overlayArea.onOverlayInput(pointerEvent(UIInputEventType::PointerMove, 10.0f, 10.0f), ctx) !=
         UIEventResult::Ignored) {
         return fail("overlay input should not use unscrolled child position");
+    }
+
+    // --- Scrollbar track click pages toward click position outside thumb ---
+    TestScrollArea trackArea;
+    trackArea.anchor = Anchor::BottomLeft;
+    trackArea.width = 100.0f;
+    trackArea.height = 100.0f;
+    trackArea.setContentHeight(300.0f);
+
+    // At offset 0, thumb occupies UI Y [66.67, 100]; clicking below thumb pages down by viewport height (100).
+    if (trackArea.onInput(pointerEvent(UIInputEventType::PointerDown, 96.0f, 20.0f), ctx) !=
+        UIEventResult::Consumed) {
+        return fail("scrollbar track click outside thumb should be consumed");
+    }
+    if (!nearEqual(trackArea.getScrollOffset(), 100.0f)) {
+        return fail("track click below thumb should page scroll offset up by one viewport");
+    }
+
+    // A track click must page once without entering thumb drag mode on subsequent pointer moves.
+    if (trackArea.onInput(pointerEvent(UIInputEventType::PointerMove, 96.0f, 50.0f), ctx) ==
+            UIEventResult::Consumed ||
+        !nearEqual(trackArea.getScrollOffset(), 100.0f)) {
+        return fail("scrollbar track click should not start thumb drag");
+    }
+
+    // At offset 100, thumb spans [33.33, 66.67]; another click at y=20 pages down and clamps to maxScroll (200).
+    trackArea.onInput(pointerEvent(UIInputEventType::PointerDown, 96.0f, 20.0f), ctx);
+    if (!nearEqual(trackArea.getScrollOffset(), 200.0f)) {
+        return fail("track paging should clamp to maxScroll");
+    }
+
+    // At offset 200, thumb is at bottom ([0, 33.33]); clicking above thumb (y=90) pages back up by one page.
+    if (trackArea.onInput(pointerEvent(UIInputEventType::PointerDown, 96.0f, 90.0f), ctx) !=
+        UIEventResult::Consumed) {
+        return fail("track click above thumb should be consumed");
+    }
+    if (!nearEqual(trackArea.getScrollOffset(), 100.0f)) {
+        return fail("track click above thumb should page scroll offset down by one viewport");
+    }
+
+    // Hidden scrollbar ignores track clicks.
+    trackArea.setScrollbarVisible(false);
+    if (trackArea.onInput(pointerEvent(UIInputEventType::PointerDown, 96.0f, 20.0f), ctx) ==
+            UIEventResult::Consumed ||
+        !nearEqual(trackArea.getScrollOffset(), 100.0f)) {
+        return fail("hidden scrollbar must not react to track clicks");
+    }
+    trackArea.setScrollbarVisible(true);
+
+    // --- scrollRangeIntoView ---
+    TestScrollArea rangeArea;
+    rangeArea.anchor = Anchor::BottomLeft;
+    rangeArea.width = 100.0f;
+    rangeArea.height = 100.0f;
+    rangeArea.setContentHeight(300.0f);
+
+    // Range below currently visible local content range brings its bottom into view.
+    rangeArea.scrollRangeIntoView(-180.0f, -160.0f);
+    if (!nearEqual(rangeArea.getScrollOffset(), 180.0f)) {
+        return fail("scrollRangeIntoView should scroll down to reveal range below viewport");
+    }
+
+    // Range above visible local content range brings its top into view.
+    rangeArea.scrollRangeIntoView(60.0f, 80.0f);
+    if (!nearEqual(rangeArea.getScrollOffset(), 20.0f)) {
+        return fail("scrollRangeIntoView should scroll up to reveal range above viewport");
+    }
+
+    // Already visible range leaves scroll offset unchanged.
+    rangeArea.setScrollOffset(50.0f);
+    rangeArea.scrollRangeIntoView(10.0f, 30.0f);
+    if (!nearEqual(rangeArea.getScrollOffset(), 50.0f)) {
+        return fail("scrollRangeIntoView should not change offset when range is already visible");
+    }
+
+    // Far out-of-content range clamps to valid scroll limits, and reversed arguments are equivalent.
+    rangeArea.setScrollOffset(0.0f);
+    rangeArea.scrollRangeIntoView(-500.0f, -480.0f);
+    if (!nearEqual(rangeArea.getScrollOffset(), 200.0f)) {
+        return fail("scrollRangeIntoView should clamp target offset to maxScroll");
+    }
+
+    rangeArea.setScrollOffset(0.0f);
+    rangeArea.scrollRangeIntoView(-160.0f, -180.0f);
+    if (!nearEqual(rangeArea.getScrollOffset(), 180.0f)) {
+        return fail("scrollRangeIntoView should accept minY/maxY in either order");
+    }
+
+    // --- scrollWidgetIntoView ---
+    auto container = std::make_unique<UIWidget>();
+    container->anchor = Anchor::BottomLeft;
+    container->x = 0.0f;
+    container->y = 100.0f - 300.0f; // Same top-aligned layout convention used by UIScrollArea content stacks.
+    container->width = 100.0f;
+    container->height = 300.0f;
+
+    auto item = std::make_unique<UIWidget>();
+    item->anchor = Anchor::BottomLeft;
+    item->x = 0.0f;
+    item->y = 10.0f;
+    item->width = 80.0f;
+    item->height = 20.0f;
+    UIWidget* itemPtr = item.get();
+    container->addChild(std::move(item));
+    rangeArea.addChild(std::move(container));
+
+    rangeArea.setScrollOffset(0.0f);
+    rangeArea.scrollWidgetIntoView(*itemPtr, ctx);
+    if (!nearEqual(rangeArea.getScrollOffset(), 190.0f)) {
+        return fail("scrollWidgetIntoView should bring offscreen bottom item into viewport");
+    }
+
+    rangeArea.scrollWidgetIntoView(*itemPtr, ctx);
+    if (!nearEqual(rangeArea.getScrollOffset(), 190.0f)) {
+        return fail("scrollWidgetIntoView should be idempotent once target is visible");
     }
 
     return EXIT_SUCCESS;

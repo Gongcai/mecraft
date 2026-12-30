@@ -92,9 +92,21 @@ void routeCommand(UIRenderer& renderer, const InputSnapshot& snapshot, UIInputRo
     mergeResult(routeResult.aggregate, result);
 }
 
+UIInputPointerState defaultPointerState;
+
 } // namespace
 
+void UIInputAdapter::resetState() {
+    defaultPointerState = UIInputPointerState{};
+}
+
 UIInputRouteResult UIInputAdapter::routeInput(UIRenderer& renderer, const InputSnapshot& snapshot,
+                                              const InputContextManager& context) {
+    return routeInput(defaultPointerState, renderer, snapshot, context);
+}
+
+UIInputRouteResult UIInputAdapter::routeInput(UIInputPointerState& pointerState, UIRenderer& renderer,
+                                              const InputSnapshot& snapshot,
                                               const InputContextManager& context) {
     UIInputRouteResult routeResult;
 
@@ -111,13 +123,12 @@ UIInputRouteResult UIInputAdapter::routeInput(UIRenderer& renderer, const InputS
 
     // Only send PointerMove when mouse actually moved or a button event needs
     // up-to-date hover state. Skips redundant hit-testing on stationary frames.
-    static float lastX = -1.0f;
-    static float lastY = -1.0f;
     const float curX = snapshot.mousePosition.x;
     const float curY = snapshot.mousePosition.y;
-    const bool pointerMoved = (curX != lastX || curY != lastY);
-    lastX = curX;
-    lastY = curY;
+    const bool pointerMoved = !pointerState.initialized || curX != pointerState.lastX || curY != pointerState.lastY;
+    pointerState.lastX = curX;
+    pointerState.lastY = curY;
+    pointerState.initialized = true;
 
     if (pointerMoved || hasButtonEvent) {
         mergeResult(routeResult.aggregate, renderer.routeUIInput(makePointerEvent(UIInputEventType::PointerMove,
@@ -146,50 +157,58 @@ UIInputRouteResult UIInputAdapter::routeInput(UIRenderer& renderer, const InputS
         mergeResult(routeResult.aggregate, renderer.routeUIInput(makeScrollEvent(snapshot)));
     }
 
+    bool keyInputConsumed = false;
     for (int key = 0; key <= GLFW_KEY_LAST; ++key) {
         if (snapshot.isKeyJustPressed(key)) {
-            mergeResult(routeResult.aggregate,
-                        renderer.routeUIInput(makeKeyEvent(snapshot, UIInputEventType::KeyDown, key)));
+            const UIEventResult keyResult =
+                renderer.routeUIInput(makeKeyEvent(snapshot, UIInputEventType::KeyDown, key));
+            mergeResult(routeResult.aggregate, keyResult);
+            keyInputConsumed = keyInputConsumed || keyResult == UIEventResult::Consumed;
         }
         if (snapshot.isKeyJustReleased(key)) {
-            mergeResult(routeResult.aggregate,
-                        renderer.routeUIInput(makeKeyEvent(snapshot, UIInputEventType::KeyUp, key)));
+            const UIEventResult keyResult =
+                renderer.routeUIInput(makeKeyEvent(snapshot, UIInputEventType::KeyUp, key));
+            mergeResult(routeResult.aggregate, keyResult);
+            keyInputConsumed = keyInputConsumed || keyResult == UIEventResult::Consumed;
         }
     }
-    if (routeResult.aggregate == UIEventResult::Consumed) {
-        return routeResult;
-    }
 
+    // Always deliver typed characters from this frame even when a key event was consumed, so typing
+    // alongside modifier or editing keys is never dropped.
+    bool textInputConsumed = false;
     for (std::size_t i = 0; i < snapshot.typedCharCount; ++i) {
-        mergeResult(routeResult.aggregate, renderer.routeUIInput(makeTextInputEvent(snapshot, snapshot.typedChars[i])));
-    }
-    if (routeResult.aggregate == UIEventResult::Consumed) {
-        return routeResult;
+        const UIEventResult textResult =
+            renderer.routeUIInput(makeTextInputEvent(snapshot, snapshot.typedChars[i]));
+        mergeResult(routeResult.aggregate, textResult);
+        textInputConsumed = textInputConsumed || textResult == UIEventResult::Consumed;
     }
 
-    if (context.isActionTriggered(Action::Up)) {
-        routeCommand(renderer, snapshot, routeResult, UICommand::NavigateUp);
-    }
-    if (context.isActionTriggered(Action::Down)) {
-        routeCommand(renderer, snapshot, routeResult, UICommand::NavigateDown);
-    }
-    if (context.isActionTriggered(Action::Left)) {
-        routeCommand(renderer, snapshot, routeResult, UICommand::NavigateLeft);
-    }
-    if (context.isActionTriggered(Action::Right)) {
-        routeCommand(renderer, snapshot, routeResult, UICommand::NavigateRight);
-    }
-    if (context.isActionTriggered(Action::Confirm)) {
-        routeCommand(renderer, snapshot, routeResult, UICommand::Activate);
-    }
-    if (context.isActionTriggered(Action::Cancel)) {
-        routeCommand(renderer, snapshot, routeResult, UICommand::Cancel);
-    }
-    if (context.isActionTriggered(Action::TabLeft)) {
-        routeCommand(renderer, snapshot, routeResult, UICommand::TabLeft);
-    }
-    if (context.isActionTriggered(Action::TabRight)) {
-        routeCommand(renderer, snapshot, routeResult, UICommand::TabRight);
+    // Skip navigation/activation UI commands only when key or text input was already consumed.
+    if (!keyInputConsumed && !textInputConsumed) {
+        if (context.isActionTriggered(Action::Up)) {
+            routeCommand(renderer, snapshot, routeResult, UICommand::NavigateUp);
+        }
+        if (context.isActionTriggered(Action::Down)) {
+            routeCommand(renderer, snapshot, routeResult, UICommand::NavigateDown);
+        }
+        if (context.isActionTriggered(Action::Left)) {
+            routeCommand(renderer, snapshot, routeResult, UICommand::NavigateLeft);
+        }
+        if (context.isActionTriggered(Action::Right)) {
+            routeCommand(renderer, snapshot, routeResult, UICommand::NavigateRight);
+        }
+        if (context.isActionTriggered(Action::Confirm)) {
+            routeCommand(renderer, snapshot, routeResult, UICommand::Activate);
+        }
+        if (context.isActionTriggered(Action::Cancel)) {
+            routeCommand(renderer, snapshot, routeResult, UICommand::Cancel);
+        }
+        if (context.isActionTriggered(Action::TabLeft)) {
+            routeCommand(renderer, snapshot, routeResult, UICommand::TabLeft);
+        }
+        if (context.isActionTriggered(Action::TabRight)) {
+            routeCommand(renderer, snapshot, routeResult, UICommand::TabRight);
+        }
     }
 
     // Handle left stick Y-axis for scrolling in UI context

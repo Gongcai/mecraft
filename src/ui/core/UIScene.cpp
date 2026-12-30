@@ -164,6 +164,14 @@ void UIScene::exitScene() {
     onSceneExit();
 }
 
+void UIScene::onUpdate(float dt) {
+    for (auto& root : m_roots) {
+        if (root) {
+            root->update(dt);
+        }
+    }
+}
+
 void UIScene::updateAnimations(float dt) {
     m_animations.updateAll(dt);
     for (auto& root : m_roots) {
@@ -269,5 +277,11 @@ void UIScene::setFocusedWidget(UIWidget* widget) {
     m_focusedWidget = widget;
     if (m_focusedWidget) {
         m_focusedWidget->setFocused(true);
+        if (m_hasInputContext) {
+            for (UIWidget* ancestor = m_focusedWidget->getParent(); ancestor != nullptr;
+                 ancestor = ancestor->getParent()) {
+                ancestor->ensureDescendantVisible(*m_focusedWidget, m_currentContext);
+            }
+        }
     }
 }

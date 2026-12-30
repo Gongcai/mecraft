@@ -13,6 +13,7 @@
 #include "player/InputContextManager.h"
 #include "ContainerBehaviorRegistry.h"
 #include "InventoryStateContext.h"
+#include "InventoryDragController.h"
 #include "MachineInventoryStore.h"
 #include "SmeltingProcessorRuntime.h"
 #include "../../crafting/SmeltingSystem.h"
@@ -96,13 +97,28 @@ public:
                 m_deps.uiRenderer.clearMachinePanelActivations();
                 return;
             }
+            if (uiRouteResult.secondaryPressed) {
+                const SlotRef hovered = hoveredSlot();
+                if (hovered.valid()) {
+                    handleSecondarySplit(hovered);
+                }
+                m_deps.uiRenderer.clearMachinePanelActivations();
+                return;
+            }
         }
 
         if (!uiRouteResult.primaryPressed || uiRouteResult.primaryDown != UIEventResult::Consumed) {
             return;
         }
 
-        handlePrimaryClick(activatedSlot(), smelting);
+        const SlotRef activated = activatedSlot();
+        const bool shiftHeld =
+            snapshot.isKeyHeld(GLFW_KEY_LEFT_SHIFT) || snapshot.isKeyHeld(GLFW_KEY_RIGHT_SHIFT);
+        if (shiftHeld && !m_deps.input.getUIDragItem().active) {
+            handleQuickTransfer(activated, smelting);
+        } else {
+            handlePrimaryClick(activated, smelting);
+        }
         m_deps.uiRenderer.clearMachinePanelActivations();
     }
 
@@ -280,6 +296,87 @@ private:
             setSlotStack(slot, incoming);
             m_deps.input.beginUIDragItem(static_cast<int>(target.itemId), static_cast<int>(target.count),
                                          encodeSlot(slot));
+        }
+    }
+
+    void handleSecondarySplit(const SlotRef slot) {
+        if (!slot.valid() || m_deps.input.getUIDragItem().active) {
+            return;
+        }
+
+        const ItemStack stack = getSlotStack(slot);
+        if (stack.isEmpty()) {
+            return;
+        }
+
+        const MachineSmeltingProcessor& processor = m_runtime.processor();
+        if (slot.space == SlotSpace::Machine && slot.index == processor.outputSlot) {
+            setSlotStack(slot, {});
+            m_deps.input.beginUIDragItem(static_cast<int>(stack.itemId), static_cast<int>(stack.count),
+                                         encodeSlot(slot));
+            return;
+        }
+
+        const inventory_ops::SplitResult split = inventory_ops::splitSlotStack(stack);
+        if (!split.split) {
+            return;
+        }
+
+        setSlotStack(slot, split.remaining);
+        m_deps.input.beginUIDragItem(static_cast<int>(split.picked.itemId), static_cast<int>(split.picked.count),
+                                     encodeSlot(slot));
+    }
+
+    void handleQuickTransfer(const SlotRef slot, const SmeltingSystem& smelting) {
+        if (!slot.valid() || m_deps.input.getUIDragItem().active) {
+            return;
+        }
+
+        const ItemStack source = getSlotStack(slot);
+        if (source.isEmpty()) {
+            return;
+        }
+
+        const MachineSmeltingProcessor& processor = m_runtime.processor();
+        if (slot.space == SlotSpace::Machine) {
+            const uint32_t remaining = m_deps.inventory.addItem(source.itemId, source.count);
+            if (remaining == source.count) {
+                return;
+            }
+            if (remaining == 0) {
+                setSlotStack(slot, {});
+            } else {
+                ItemStack leftover = source;
+                leftover.count = static_cast<uint16_t>(remaining);
+                setSlotStack(slot, leftover);
+            }
+            return;
+        }
+
+        const bool fuel = smelting.isFuel(source.itemId);
+        const bool smeltable = smelting.findRecipe(source.itemId) != nullptr;
+        if (!fuel && !smeltable) {
+            (void)inventory_ops::quickTransferInventorySlot(m_deps.inventory, slot.index);
+            return;
+        }
+
+        uint32_t remaining = source.count;
+        if (fuel) {
+            remaining = addToSlot({SlotSpace::Machine, processor.fuelSlot}, source.itemId, remaining, smelting);
+        }
+        if (remaining > 0 && smeltable) {
+            remaining = addToSlot({SlotSpace::Machine, processor.inputSlot}, source.itemId, remaining, smelting);
+        }
+        if (remaining == source.count) {
+            return;
+        }
+
+        if (remaining == 0) {
+            setSlotStack(slot, {});
+        } else {
+            ItemStack leftover = source;
+            leftover.count = static_cast<uint16_t>(remaining);
+            setSlotStack(slot, leftover);
         }
     }
 

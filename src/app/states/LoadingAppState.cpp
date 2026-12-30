@@ -114,6 +114,7 @@ void LoadingAppState::onExit() {
 
 void LoadingAppState::update(const double frameTime, double& accumulator) {
     m_deps.input.update();
+    m_screen.update(static_cast<float>(frameTime));
     m_screen.updateAnimations(static_cast<float>(frameTime));
 
     if (!m_firstFrameRendered) {

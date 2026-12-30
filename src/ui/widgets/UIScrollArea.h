@@ -4,12 +4,8 @@
 
 #include <cstdint>
 
-#include "renderer/rhi/RhiHandles.h"
 #include "../core/UIStyle.h"
 #include "../core/UIWidget.h"
-#include "../core/Tween.h"
-
-class RhiDevice;
 
 class UIScrollArea : public UIWidget {
 public:
@@ -29,7 +25,11 @@ public:
     void setStyle(const UIScrollAreaStyle& style);
     void clearLocalStyle();
 
-    void updateAnimations(float dt) override;
+    // Brings a content-local Y range (measured from the scroll area bottom before scroll offset) into view.
+    void scrollRangeIntoView(float minY, float maxY);
+    // Brings a descendant widget's bounds into view without scrolling when already visible.
+    void scrollWidgetIntoView(const UIWidget& target, const UIRenderContext& ctx);
+    void ensureDescendantVisible(const UIWidget& descendant, const UIRenderContext& ctx) override;
 
     // Override render to apply scissor and child offset
     void render(const UIRenderContext& ctx) const override;
@@ -46,18 +46,9 @@ private:
     void renderScrollbar(const UIRenderContext& ctx) const;
     [[nodiscard]] float maxScroll() const;
     [[nodiscard]] bool hitTestScrollbarThumb(float px, float py, const UIRenderContext& ctx) const;
+    [[nodiscard]] bool hitTestScrollbarTrack(float px, float py, const UIRenderContext& ctx) const;
     [[nodiscard]] UIScrollAreaStyle resolveBaseStyle(const UIRenderContext& ctx) const;
     [[nodiscard]] UIResolvedScrollAreaStyle resolveStyle(const UIRenderContext& ctx, bool thumbHovered) const;
-
-    void initMesh();
-    void cleanupMesh();
-
-    RhiDevice* m_rhiDevice = nullptr;
-    RhiBufferHandle m_vertexBuffer;
-    RhiShaderHandle m_vertexShader;
-    RhiShaderHandle m_fragmentShader;
-    RhiPipelineLayoutHandle m_pipelineLayout;
-    RhiPipelineHandle m_pipeline;
 
     float m_contentHeight = 0.0f;
     float m_scrollOffset = 0.0f;
@@ -75,5 +66,5 @@ private:
     UIScrollAreaStyle m_localStyle;
 
     bool m_thumbHovered = false;
-    Tween<float> m_scrollTween;
+    mutable bool m_offsettingChildren = false;
 };

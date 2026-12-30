@@ -1,9 +1,11 @@
 #pragma once
 
 #include <functional>
+#include <utility>
 #include <vector>
 
 #include "../core/UIScene.h"
+#include "../core/UIScaleConfig.h"
 #include "../core/Tween.h"
 #include "../../app/AppSettings.h"
 
@@ -32,6 +34,20 @@ public:
     void setRenderDistanceSetter(std::function<void(int)> setter) { m_renderDistanceSetter = std::move(setter); }
     void setControlSettingsSetter(std::function<void(const app::ControlSettings&)> setter) {
         m_controlSettingsSetter = std::move(setter);
+    }
+    /// Sets callbacks used to read and apply GUI scale changes at runtime.
+    /// @param getter Returns the active GUI scale; when empty, the persisted value is used for initial selection.
+    /// @param setter Applies a newly selected GUI scale to the live UI renderer.
+    void setGuiScaleAccessor(std::function<GUIScale()> getter, std::function<void(GUIScale)> setter) {
+        m_guiScaleGetter = std::move(getter);
+        m_guiScaleSetter = std::move(setter);
+    }
+    /// Sets callbacks used to read and apply UI theme changes at runtime.
+    /// @param getter Returns the active theme name ("dark" or "light"); when empty, the persisted value is used.
+    /// @param setter Applies a newly selected theme name to the live UI renderer.
+    void setUiThemeAccessor(std::function<std::string()> getter, std::function<void(const std::string&)> setter) {
+        m_uiThemeGetter = std::move(getter);
+        m_uiThemeSetter = std::move(setter);
     }
 
     void layout(const UIRenderContext& ctx) override;
@@ -77,6 +93,12 @@ private:
     // Persist current control settings and push them to the live gameplay session.
     void applyControlSettingsAndSave();
 
+    /// Mutates the current render settings, applies them to the render scene, and persists them to settings.json.
+    /// @tparam Fn Callable invocable with (RenderSettings&) that modifies the desired fields in place.
+    /// @param mutator Mutation applied to a fresh copy of the current render settings.
+    template <typename Fn>
+    void updateRenderSettings(Fn&& mutator);
+
     RenderScene* m_renderScene = nullptr;
     World* m_world = nullptr;
     Window* m_window = nullptr;
@@ -84,6 +106,10 @@ private:
     RhiDevice* m_rhiDevice = nullptr;
     std::function<void(int)> m_renderDistanceSetter;
     std::function<void(const app::ControlSettings&)> m_controlSettingsSetter;
+    std::function<GUIScale()> m_guiScaleGetter;
+    std::function<void(GUIScale)> m_guiScaleSetter;
+    std::function<std::string()> m_uiThemeGetter;
+    std::function<void(const std::string&)> m_uiThemeSetter;
     app::ControlSettings m_controlSettings;
 
     UIPanel* m_overlay = nullptr;

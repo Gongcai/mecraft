@@ -3,8 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <string>
+#include <string_view>
 
+#include <GLFW/glfw3.h>
 #include <glm/vec4.hpp>
 
 #include "../../item/Item.h"
@@ -28,6 +32,64 @@ constexpr float kScrollTrackHeight = 90.0f;
 constexpr float kInventoryGridX = 8.0f;
 constexpr float kInventoryGridY = 53.0f;
 constexpr float kInventoryHotbarY = 111.0f;
+constexpr float kSearchBarHeight = 13.0f;
+constexpr float kSearchBarTopOffset = 16.0f;
+constexpr std::size_t kMaxSearchQueryBytes = 64u;
+
+// Lowercases ASCII letters only, leaving multi-byte UTF-8 sequences byte-for-byte intact.
+[[nodiscard]] std::string toLowerAscii(const std::string_view text) {
+    std::string result(text);
+    for (char& ch : result) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    return result;
+}
+
+[[nodiscard]] bool containsIgnoreCase(const std::string_view haystack, const std::string& lowerNeedle) {
+    if (lowerNeedle.empty()) {
+        return true;
+    }
+    return toLowerAscii(haystack).find(lowerNeedle) != std::string::npos;
+}
+
+// Returns true for printable Unicode scalar values, excluding C0/C1 control codes and surrogates.
+[[nodiscard]] bool isPrintableSearchCodepoint(const std::uint32_t codepoint) {
+    if (codepoint < 0x20u || codepoint == 0x7Fu || (codepoint >= 0x80u && codepoint <= 0x9Fu)) {
+        return false;
+    }
+    return codepoint <= 0x10FFFFu && !(codepoint >= 0xD800u && codepoint <= 0xDFFFu);
+}
+
+void appendUtf8Codepoint(std::string& out, const std::uint32_t codepoint) {
+    if (codepoint < 0x80u) {
+        out += static_cast<char>(codepoint);
+    } else if (codepoint < 0x800u) {
+        out += static_cast<char>(0xC0u | (codepoint >> 6u));
+        out += static_cast<char>(0x80u | (codepoint & 0x3Fu));
+    } else if (codepoint < 0x10000u) {
+        out += static_cast<char>(0xE0u | (codepoint >> 12u));
+        out += static_cast<char>(0x80u | ((codepoint >> 6u) & 0x3Fu));
+        out += static_cast<char>(0x80u | (codepoint & 0x3Fu));
+    } else {
+        out += static_cast<char>(0xF0u | (codepoint >> 18u));
+        out += static_cast<char>(0x80u | ((codepoint >> 12u) & 0x3Fu));
+        out += static_cast<char>(0x80u | ((codepoint >> 6u) & 0x3Fu));
+        out += static_cast<char>(0x80u | (codepoint & 0x3Fu));
+    }
+}
+
+void eraseLastUtf8Codepoint(std::string& text) {
+    if (text.empty()) {
+        return;
+    }
+    std::size_t pos = text.size() - 1u;
+    while (pos > 0u && (static_cast<unsigned char>(text[pos]) & 0xC0u) == 0x80u) {
+        --pos;
+    }
+    text.erase(pos);
+}
 
 struct ImageTexturePushConstants {
     glm::vec4 screenRect;
@@ -63,7 +125,13 @@ void CreativeInventoryPanelControl::shutdown() {
     m_hotbarGrid.shutdown();
     m_creativeGrid.shutdown();
     m_inventoryGrid.shutdown();
+    m_allCreativeItems.clear();
     m_creativeItems.clear();
+    m_searchQuery.clear();
+    m_localeManager = nullptr;
+    m_useTestCreativeItems = false;
+    m_draggingScroller = false;
+    m_scrollRow = 0;
     m_inventory = nullptr;
     m_resources = nullptr;
     m_lastActivatedSlot = -1;
@@ -75,6 +143,9 @@ void CreativeInventoryPanelControl::renderSelf(const UIRenderContext& context) c
     auto* self = const_cast<CreativeInventoryPanelControl*>(this);
     self->m_cachedUiWidth = context.uiWidth;
     self->m_cachedUiHeight = context.uiHeight;
+    if (context.localeManager != nullptr) {
+        self->m_localeManager = context.localeManager;
+    }
     self->syncSlots();
 
     const ResolvedPanelRect panelRect = resolvePanelRect(context.uiWidth, context.uiHeight);
@@ -83,6 +154,7 @@ void CreativeInventoryPanelControl::renderSelf(const UIRenderContext& context) c
     renderBackground(context);
     if (m_tab == CreativeInventoryTab::AllItems) {
         renderScroller(context, panelRect);
+        renderSearchBar(context, panelRect);
         m_creativeGrid.render(context);
         m_hotbarGrid.render(context);
     } else {
@@ -134,6 +206,22 @@ UIEventResult CreativeInventoryPanelControl::onInput(const UIInputEvent& event, 
     syncSlots();
 
     const ResolvedPanelRect panelRect = resolvePanelRect(uiWidth, uiHeight);
+    if (ctx.localeManager != nullptr) {
+        m_localeManager = ctx.localeManager;
+    }
+
+    if (m_draggingScroller) {
+        if (m_tab != CreativeInventoryTab::AllItems) {
+            m_draggingScroller = false;
+        } else if (event.type == UIInputEventType::PointerMove) {
+            updateScrollRowFromPointer(event.y, panelRect);
+            return UIEventResult::Consumed;
+        } else if (event.type == UIInputEventType::PointerUp) {
+            m_draggingScroller = false;
+            return UIEventResult::Consumed;
+        }
+    }
+
     const HitRect playerTab = tabRect(CreativeInventoryTab::PlayerInventory, panelRect);
     const HitRect itemsTab = tabRect(CreativeInventoryTab::AllItems, panelRect);
     const bool overPlayerTab = hitRectContains(playerTab, event.x, event.y);
@@ -152,6 +240,21 @@ UIEventResult CreativeInventoryPanelControl::onInput(const UIInputEvent& event, 
 
     if (event.type == UIInputEventType::PointerMove && (overPlayerTab || overItemsTab)) {
         return UIEventResult::Handled;
+    }
+
+    if (m_tab == CreativeInventoryTab::AllItems && event.type == UIInputEventType::PointerDown &&
+        event.button == UIPointerButton::Primary && scrollerEnabled() &&
+        hitRectContains(scrollbarTrackRect(panelRect), event.x, event.y)) {
+        m_draggingScroller = true;
+        updateScrollRowFromPointer(event.y, panelRect);
+        return UIEventResult::Consumed;
+    }
+
+    if (m_tab == CreativeInventoryTab::AllItems) {
+        const UIEventResult searchResult = handleSearchInput(event, ctx, panelRect);
+        if (searchResult == UIEventResult::Consumed) {
+            return searchResult;
+        }
     }
 
     if (m_tab == CreativeInventoryTab::AllItems && event.type == UIInputEventType::Scroll) {
@@ -210,6 +313,7 @@ void CreativeInventoryPanelControl::setVisible(const bool isVisible) {
     m_creativeGrid.setVisible(isVisible && m_tab == CreativeInventoryTab::AllItems);
     m_hotbarGrid.setVisible(isVisible && m_tab == CreativeInventoryTab::AllItems);
     if (!visible) {
+        m_draggingScroller = false;
         m_tooltip.cancelHover();
         m_tooltipHoveredItemId = 0;
     }
@@ -221,6 +325,7 @@ void CreativeInventoryPanelControl::setInventorySource(const Inventory* inventor
 
 void CreativeInventoryPanelControl::setTab(const CreativeInventoryTab tab) {
     m_tab = tab;
+    m_draggingScroller = false;
     m_inventoryGrid.setVisible(visible && m_tab == CreativeInventoryTab::PlayerInventory);
     m_creativeGrid.setVisible(visible && m_tab == CreativeInventoryTab::AllItems);
     m_hotbarGrid.setVisible(visible && m_tab == CreativeInventoryTab::AllItems);
@@ -268,12 +373,39 @@ void CreativeInventoryPanelControl::clearActivations() {
     m_hotbarGrid.clearLastActivatedIndex();
 }
 
+void CreativeInventoryPanelControl::setSearchQuery(const std::string& query, const LocaleManager* localeManager) {
+    if (localeManager != nullptr) {
+        m_localeManager = localeManager;
+    }
+    m_searchQuery = query;
+    ensureCreativeItems();
+    rebuildFilteredCreativeItems();
+    m_scrollRow = 0;
+    clearActivations();
+    syncSlots();
+}
+
+const std::string& CreativeInventoryPanelControl::getSearchQuery() const {
+    return m_searchQuery;
+}
+
+void CreativeInventoryPanelControl::clearSearchQuery() {
+    m_searchQuery.clear();
+    ensureCreativeItems();
+    rebuildFilteredCreativeItems();
+    m_scrollRow = 0;
+    clampScrollRow();
+    clearActivations();
+    syncSlots();
+}
+
 void CreativeInventoryPanelControl::setCreativeItemsForTest(const ItemID* itemIds, const int count) {
     m_useTestCreativeItems = true;
-    m_creativeItems.clear();
+    m_allCreativeItems.clear();
     if (itemIds && count > 0) {
-        m_creativeItems.assign(itemIds, itemIds + count);
+        m_allCreativeItems.assign(itemIds, itemIds + count);
     }
+    rebuildFilteredCreativeItems();
     clampScrollRow();
     syncSlots();
 }
@@ -284,6 +416,11 @@ int CreativeInventoryPanelControl::getScrollRowForTest() const {
 
 bool CreativeInventoryPanelControl::isScrollerEnabledForTest() const {
     return scrollerEnabled();
+}
+
+int CreativeInventoryPanelControl::getFilteredCreativeItemCountForTest() const {
+    ensureCreativeItems();
+    return static_cast<int>(m_creativeItems.size());
 }
 
 CreativeInventoryPanelControl::ResolvedPanelRect
@@ -315,6 +452,32 @@ CreativeInventoryPanelControl::tabRect(const CreativeInventoryTab tab, const Res
     return rect;
 }
 
+CreativeInventoryPanelControl::HitRect
+CreativeInventoryPanelControl::scrollbarTrackRect(const ResolvedPanelRect& panelRect) const {
+    HitRect rect;
+    rect.x = panelRect.x + m_layout.scrollbarX * panelRect.scale;
+    rect.y = panelRect.y + panelRect.height - (m_layout.scrollbarY + kScrollTrackHeight) * panelRect.scale;
+    rect.width = kScrollerWidth * panelRect.scale;
+    rect.height = kScrollTrackHeight * panelRect.scale;
+    return rect;
+}
+
+CreativeInventoryPanelControl::HitRect
+CreativeInventoryPanelControl::scrollbarThumbRect(const ResolvedPanelRect& panelRect) const {
+    const HitRect track = scrollbarTrackRect(panelRect);
+    const bool enabled = scrollerEnabled();
+    const int maxRow = maxScrollRow();
+    const float fraction = enabled ? static_cast<float>(m_scrollRow) / static_cast<float>(maxRow) : 0.0f;
+    const float thumbHeight = kScrollerHeight * panelRect.scale;
+    const float travel = std::max(0.0f, track.height - thumbHeight);
+    HitRect rect;
+    rect.x = track.x + panelRect.scale;
+    rect.y = track.y + travel * (1.0f - fraction);
+    rect.width = (kScrollerWidth - 2.0f) * panelRect.scale;
+    rect.height = thumbHeight;
+    return rect;
+}
+
 bool CreativeInventoryPanelControl::hitRectContains(const HitRect& rect, const float x, const float y) const {
     return x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
 }
@@ -329,22 +492,130 @@ bool CreativeInventoryPanelControl::scrollerEnabled() const {
     return maxScrollRow() > 0;
 }
 
+int CreativeInventoryPanelControl::scrollRowForPointerY(const ResolvedPanelRect& panelRect,
+                                                        const float pointerY) const {
+    const HitRect track = scrollbarTrackRect(panelRect);
+    const float thumbHeight = kScrollerHeight * panelRect.scale;
+    const float travel = std::max(1.0f, track.height - thumbHeight);
+    const float topThumbCenterY = track.y + travel + thumbHeight * 0.5f;
+    const float fraction = std::clamp((topThumbCenterY - pointerY) / travel, 0.0f, 1.0f);
+    const int maxRow = maxScrollRow();
+    return std::clamp(static_cast<int>(std::lround(fraction * static_cast<float>(maxRow))), 0, maxRow);
+}
+
 void CreativeInventoryPanelControl::ensureCreativeItems() const {
-    if (m_useTestCreativeItems || !m_creativeItems.empty()) {
+    if (m_useTestCreativeItems || !m_allCreativeItems.empty()) {
         return;
     }
 
     auto* self = const_cast<CreativeInventoryPanelControl*>(this);
     const size_t count = ItemRegistry::getItemCount();
-    self->m_creativeItems.reserve(count);
+    self->m_allCreativeItems.reserve(count);
     for (size_t i = 1; i < count; ++i) {
         const ItemID itemId = static_cast<ItemID>(i);
         const ItemDef& def = ItemRegistry::get(itemId);
         if (def.maxStack == 0) {
             continue;
         }
-        self->m_creativeItems.push_back(itemId);
+        self->m_allCreativeItems.push_back(itemId);
     }
+    self->rebuildFilteredCreativeItems();
+}
+
+void CreativeInventoryPanelControl::rebuildFilteredCreativeItems() {
+    if (m_searchQuery.empty()) {
+        m_creativeItems = m_allCreativeItems;
+        return;
+    }
+
+    const std::string lowerQuery = toLowerAscii(m_searchQuery);
+    const size_t registryCount = ItemRegistry::getItemCount();
+    m_creativeItems.clear();
+    m_creativeItems.reserve(m_allCreativeItems.size());
+    for (const ItemID itemId : m_allCreativeItems) {
+        if (static_cast<size_t>(itemId) >= registryCount) {
+            continue;
+        }
+        const std::string_view path = ItemRegistry::get(itemId).namespacedId.path();
+        bool matches = containsIgnoreCase(path, lowerQuery);
+        if (!matches && m_localeManager != nullptr) {
+            matches = containsIgnoreCase(m_localeManager->getItemName(path), lowerQuery);
+        }
+        if (matches) {
+            m_creativeItems.push_back(itemId);
+        }
+    }
+}
+
+void CreativeInventoryPanelControl::updateSearchQuery(const std::string& query,
+                                                      const ResolvedPanelRect& panelRect) {
+    m_searchQuery = query;
+    ensureCreativeItems();
+    rebuildFilteredCreativeItems();
+    m_scrollRow = 0;
+    clearActivations();
+    syncCreativeSlots(panelRect);
+}
+
+UIEventResult CreativeInventoryPanelControl::handleSearchInput(const UIInputEvent& event, const UIRenderContext& ctx,
+                                                               const ResolvedPanelRect& panelRect) {
+    if (ctx.localeManager != nullptr) {
+        m_localeManager = ctx.localeManager;
+    }
+
+    if (event.type == UIInputEventType::TextInput) {
+        if (hasInputModifier(event.modifiers, UIInputModifier::Control) ||
+            hasInputModifier(event.modifiers, UIInputModifier::Alt) ||
+            hasInputModifier(event.modifiers, UIInputModifier::Super)) {
+            return UIEventResult::Ignored;
+        }
+        if (!isPrintableSearchCodepoint(event.codepoint)) {
+            return UIEventResult::Ignored;
+        }
+        std::string encoded;
+        appendUtf8Codepoint(encoded, event.codepoint);
+        if (m_searchQuery.size() + encoded.size() > kMaxSearchQueryBytes) {
+            return UIEventResult::Consumed;
+        }
+        updateSearchQuery(m_searchQuery + encoded, panelRect);
+        return UIEventResult::Consumed;
+    }
+
+    if (event.type == UIInputEventType::KeyDown) {
+        if (event.key == GLFW_KEY_BACKSPACE) {
+            if (m_searchQuery.empty()) {
+                return UIEventResult::Ignored;
+            }
+            std::string nextQuery = m_searchQuery;
+            eraseLastUtf8Codepoint(nextQuery);
+            updateSearchQuery(nextQuery, panelRect);
+            return UIEventResult::Consumed;
+        }
+        if (event.key == GLFW_KEY_ESCAPE && !m_searchQuery.empty()) {
+            clearSearchQuery();
+            syncCreativeSlots(panelRect);
+            return UIEventResult::Consumed;
+        }
+        return UIEventResult::Ignored;
+    }
+
+    if (event.type == UIInputEventType::Command && event.command == UICommand::Cancel) {
+        if (m_searchQuery.empty()) {
+            return UIEventResult::Ignored;
+        }
+        clearSearchQuery();
+        syncCreativeSlots(panelRect);
+        return UIEventResult::Consumed;
+    }
+
+    return UIEventResult::Ignored;
+}
+
+void CreativeInventoryPanelControl::updateScrollRowFromPointer(const float pointerY,
+                                                               const ResolvedPanelRect& panelRect) {
+    m_scrollRow = scrollRowForPointerY(panelRect, pointerY);
+    clampScrollRow();
+    syncCreativeSlots(panelRect);
 }
 
 void CreativeInventoryPanelControl::syncSlots() {
@@ -489,18 +760,57 @@ void CreativeInventoryPanelControl::renderScroller(const UIRenderContext& contex
     if (context.theme == nullptr) {
         return;
     }
-    const float x = panelRect.x + m_layout.scrollbarX * panelRect.scale;
-    const float y = panelRect.y + panelRect.height - (m_layout.scrollbarY + kScrollTrackHeight) * panelRect.scale;
-    ui::drawSolidRect(context, x, y, kScrollerWidth * panelRect.scale, kScrollTrackHeight * panelRect.scale,
-                      context.theme->scrollbarTrack);
+    const HitRect track = scrollbarTrackRect(panelRect);
+    const HitRect thumb = scrollbarThumbRect(panelRect);
+    ui::drawSolidRect(context, track.x, track.y, track.width, track.height, context.theme->scrollbarTrack);
     const bool enabled = scrollerEnabled();
-    const int maxRow = maxScrollRow();
-    const float fraction = enabled ? static_cast<float>(m_scrollRow) / static_cast<float>(maxRow) : 0.0f;
-    const float travel = kScrollTrackHeight - kScrollerHeight;
-    const float thumbY = y + travel * (1.0f - fraction) * panelRect.scale;
-    ui::drawSolidRect(context, x + panelRect.scale, thumbY, (kScrollerWidth - 2.0f) * panelRect.scale,
-                      kScrollerHeight * panelRect.scale,
-                      enabled ? context.theme->scrollbarThumb : context.theme->textDisabled);
+    const bool hovered = hitRectContains(thumb, context.pointerX, context.pointerY);
+    const std::array<float, 4>& thumbColor = !enabled  ? context.theme->textDisabled
+                                            : (hovered || m_draggingScroller) ? context.theme->scrollbarThumbHover
+                                                                            : context.theme->scrollbarThumb;
+    ui::drawSolidRect(context, thumb.x, thumb.y, thumb.width, thumb.height, thumbColor);
+}
+
+void CreativeInventoryPanelControl::renderSearchBar(const UIRenderContext& context,
+                                                    const ResolvedPanelRect& panelRect) const {
+    if (context.theme == nullptr || context.textRenderer == nullptr) {
+        return;
+    }
+    const float scale = panelRect.scale;
+    const float x = panelRect.x + m_layout.itemGridX * scale;
+    const float width = (m_layout.scrollbarX + kScrollerWidth - m_layout.itemGridX) * scale;
+    const float y = panelRect.y + panelRect.height - kSearchBarTopOffset * scale;
+    const float height = kSearchBarHeight * scale;
+
+    ui::drawFramedRect(context, x, y, width, height, context.theme->inputBackground, context.theme->inputBorder,
+                       std::max(1.0f, scale * 0.5f));
+
+    const bool placeholder = m_searchQuery.empty();
+    std::string label = m_searchQuery;
+    if (placeholder) {
+        label = "Search...";
+        if (context.localeManager != nullptr) {
+            const std::string& localized = context.localeManager->tr("search_placeholder");
+            if (!localized.empty() && localized != "search_placeholder") {
+                label = localized;
+            }
+        }
+    }
+
+    const float padX = 4.0f * scale;
+    const float textScale = 1.0f * scale;
+    const float innerWidth = width - padX * 2.0f;
+    if (innerWidth <= 0.0f || label.empty()) {
+        return;
+    }
+
+    UIRenderContext textContext = context;
+    textContext.hasScissor = true;
+    textContext.scissor = context.uiRectToFramebufferScissor(x + padX, y, innerWidth, height);
+    const float textHeight = context.textRenderer->measureText(label, textScale).height;
+    const float textY = y + std::max(0.0f, (height - textHeight) * 0.5f);
+    ui::drawText(textContext, label, x + padX, textY, textScale,
+                 placeholder ? context.theme->inputPlaceholder : context.theme->inputText);
 }
 
 void CreativeInventoryPanelControl::renderDraggedItem(const UIRenderContext& context) const {

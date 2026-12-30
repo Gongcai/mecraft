@@ -48,17 +48,21 @@ public:
         const bool primaryReleased = uiRouteResult.primaryReleased;
         const bool secondaryPressed = uiRouteResult.secondaryPressed;
 
-        if (m_deps.context.isActionTriggered(Action::Inventory) || m_deps.context.isActionTriggered(Action::Menu) ||
-            (m_deps.context.isActionTriggered(Action::Cancel) && uiRouteResult.aggregate != UIEventResult::Consumed)) {
+        const bool inputConsumed = (uiRouteResult.aggregate == UIEventResult::Consumed);
+        if (!inputConsumed &&
+            (m_deps.context.isActionTriggered(Action::Inventory) || m_deps.context.isActionTriggered(Action::Menu) ||
+             m_deps.context.isActionTriggered(Action::Cancel))) {
             m_deps.fsm.popState();
             return;
         }
 
-        for (int i = 0; i < Inventory::HOTBAR_SIZE; ++i) {
-            const auto hotbarAction = static_cast<Action>(static_cast<int>(Action::Hotbar1) + i);
-            if (m_deps.context.isActionTriggered(hotbarAction)) {
-                handleHotbarSwap(i);
-                return;
+        if (!inputConsumed) {
+            for (int i = 0; i < Inventory::HOTBAR_SIZE; ++i) {
+                const auto hotbarAction = static_cast<Action>(static_cast<int>(Action::Hotbar1) + i);
+                if (m_deps.context.isActionTriggered(hotbarAction)) {
+                    handleHotbarSwap(i);
+                    return;
+                }
             }
         }
 

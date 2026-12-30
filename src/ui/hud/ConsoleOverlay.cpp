@@ -2,93 +2,21 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 
 #include <glm/vec4.hpp>
 
 #include "../font/TextRenderer.h"
 #include "../core/UIStyle.h"
 #include "../../renderer/rhi/RhiCommandList.h"
-#include "../../renderer/rhi/RhiDevice.h"
-#include "../../renderer/rhi/RhiShaderSourceLoader.h"
 #include "../../resource/GameResources.h"
 
 void ConsoleOverlay::init(GameResources& resources, RhiDevice& rhiDevice) {
-    m_rhiDevice = &rhiDevice;
-    const auto vertexSource = renderer::rhi::loadShaderSource("assets/shaders/ui_capsule_rhi.vert");
-    const auto fragmentSource = renderer::rhi::loadShaderSource("assets/shaders/ui_capsule_rhi.frag");
-    if (!vertexSource || !fragmentSource)
-        std::abort();
-    RhiShaderDesc shaderDesc;
-    shaderDesc.debugName = "ConsoleOverlay.Vertex";
-    shaderDesc.stage = RhiShaderStage::Vertex;
-    shaderDesc.source = vertexSource->c_str();
-    shaderDesc.sourceSize = vertexSource->size();
-    m_vertexShader = m_rhiDevice->createShader(shaderDesc);
-    shaderDesc.debugName = "ConsoleOverlay.Fragment";
-    shaderDesc.stage = RhiShaderStage::Fragment;
-    shaderDesc.source = fragmentSource->c_str();
-    shaderDesc.sourceSize = fragmentSource->size();
-    m_fragmentShader = m_rhiDevice->createShader(shaderDesc);
-    RhiPipelineLayoutDesc layoutDesc;
-    layoutDesc.debugName = "ConsoleOverlay.PipelineLayout";
-    layoutDesc.pushConstantBytes = 48u;
-    layoutDesc.pushConstantStages = rhiFlag(RhiShaderStage::Vertex) | rhiFlag(RhiShaderStage::Fragment);
-    m_pipelineLayout = m_rhiDevice->createPipelineLayout(layoutDesc);
-    RhiGraphicsPipelineDesc pipelineDesc;
-    pipelineDesc.debugName = "ConsoleOverlay.Pipeline";
-    pipelineDesc.vertexShader = m_vertexShader;
-    pipelineDesc.fragmentShader = m_fragmentShader;
-    pipelineDesc.layout = m_pipelineLayout;
-    pipelineDesc.vertexInput.bindings.push_back({0u, sizeof(float) * 2u, RhiVertexInputRate::Vertex});
-    pipelineDesc.vertexInput.attributes.push_back({0u, 0u, RhiVertexFormat::Float2, 0u});
-    pipelineDesc.raster.cullMode = RhiCullMode::None;
-    pipelineDesc.depthStencil.depthTestEnabled = false;
-    pipelineDesc.depthStencil.depthWriteEnabled = false;
-    pipelineDesc.colorFormats.push_back(m_rhiDevice->swapchainColorFormat());
-    pipelineDesc.depthFormat = m_rhiDevice->swapchainDepthStencilFormat();
-    RhiBlendAttachmentState blend;
-    blend.blendEnabled = true;
-    blend.srcColor = RhiBlendFactor::SrcAlpha;
-    blend.dstColor = RhiBlendFactor::OneMinusSrcAlpha;
-    blend.srcAlpha = RhiBlendFactor::One;
-    blend.dstAlpha = RhiBlendFactor::OneMinusSrcAlpha;
-    pipelineDesc.blend.attachments.push_back(blend);
-    m_pipeline = m_rhiDevice->createGraphicsPipeline(pipelineDesc);
-    constexpr float vertices[] = {0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1};
-    RhiBufferDesc bufferDesc;
-    bufferDesc.debugName = "ConsoleOverlay.VertexBuffer";
-    bufferDesc.size = sizeof(vertices);
-    bufferDesc.usage = rhiFlag(RhiBufferUsage::Vertex) | rhiFlag(RhiBufferUsage::TransferDst);
-    bufferDesc.memoryUsage = RhiMemoryUsage::GpuOnly;
-    bufferDesc.initialState = RhiResourceState::VertexBuffer;
-    bufferDesc.memoryCategory = RhiMemoryCategory::Geometry;
-    m_vertexBuffer = m_rhiDevice->createBuffer(bufferDesc, vertices, sizeof(vertices));
-    if (!m_vertexShader.isValid() || !m_fragmentShader.isValid() || !m_pipelineLayout.isValid() ||
-        !m_pipeline.isValid() || !m_vertexBuffer.isValid())
-        std::abort();
+    UIWidget::init(resources, rhiDevice);
 }
 
 void ConsoleOverlay::shutdown() {
-    if (m_rhiDevice != nullptr) {
-        if (m_vertexBuffer.isValid())
-            m_rhiDevice->destroyBuffer(m_vertexBuffer);
-        if (m_pipeline.isValid())
-            m_rhiDevice->destroyPipeline(m_pipeline);
-        if (m_pipelineLayout.isValid())
-            m_rhiDevice->destroyPipelineLayout(m_pipelineLayout);
-        if (m_fragmentShader.isValid())
-            m_rhiDevice->destroyShader(m_fragmentShader);
-        if (m_vertexShader.isValid())
-            m_rhiDevice->destroyShader(m_vertexShader);
-    }
-    m_vertexBuffer = {};
-    m_pipeline = {};
-    m_pipelineLayout = {};
-    m_fragmentShader = {};
-    m_vertexShader = {};
-    m_rhiDevice = nullptr;
     m_display.clear();
+    UIWidget::shutdown();
 }
 
 void ConsoleOverlay::appendLine(const std::string& message, double createdAtSec, ConsoleDisplayBox::MessageType type) {
@@ -128,12 +56,11 @@ void ConsoleOverlay::renderSelf(const UIRenderContext& context) const {
 
 void ConsoleOverlay::drawOverlayRect(const UIRenderContext& context, int rectX, int rectY, int rectW, int rectH,
                                      const std::array<float, 4>& rectColor) const {
-    if (context.commandList == nullptr || !m_pipeline.isValid() || !m_vertexBuffer.isValid() || rectW <= 0 ||
-        rectH <= 0) {
+    if (context.phase != UIRenderPhase::Record || context.commandList == nullptr ||
+        !context.panelQuadVertexBuffer.isValid() || !context.panelCapsulePipeline.isValid() || rectW <= 0 ||
+        rectH <= 0 || rectColor[3] <= 0.0f) {
         return;
     }
-    context.commandList->setGraphicsPipeline(m_pipeline);
-    context.commandList->setVertexBuffer(0u, m_vertexBuffer, 0u);
     struct PushConstants {
         glm::vec4 screenRect;
         glm::vec4 rectRadius;
@@ -142,9 +69,12 @@ void ConsoleOverlay::drawOverlayRect(const UIRenderContext& context, int rectX, 
     const PushConstants push{glm::vec4(context.uiWidth, context.uiHeight, rectX, rectY),
                              glm::vec4(rectW, rectH, 0.0f, 0.0f),
                              glm::vec4(rectColor[0], rectColor[1], rectColor[2], rectColor[3])};
-    context.commandList->pushConstants(&push, sizeof(push),
-                                       rhiFlag(RhiShaderStage::Vertex) | rhiFlag(RhiShaderStage::Fragment));
-    context.commandList->draw(6u, 1u, 0u, 0u);
+    RhiCommandList& commandList = *context.commandList;
+    commandList.setGraphicsPipeline(context.panelCapsulePipeline);
+    commandList.setVertexBuffer(0u, context.panelQuadVertexBuffer, 0u);
+    commandList.pushConstants(&push, sizeof(push),
+                              rhiFlag(RhiShaderStage::Vertex) | rhiFlag(RhiShaderStage::Fragment));
+    commandList.draw(6u, 1u, 0u, 0u);
 }
 
 void ConsoleOverlay::renderMessages(double nowSec, const TextRenderer& textRenderer,

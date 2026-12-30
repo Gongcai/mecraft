@@ -3,7 +3,9 @@
 
 #include "IGameState.h"
 #include "UIStateContext.h"
+#include "../../app/AppSettings.h"
 #include "../../ui/core/UIInputAdapter.h"
+#include "../../ui/core/UIThemePresets.h"
 #include "../../ui/screens/PauseMenuScreen.h"
 #include "../../ui/screens/SettingsScreen.h"
 #include "player/InputContextManager.h"
@@ -42,6 +44,17 @@ public:
             m_settingsScreen.setControlSettingsSetter(m_ctx.controlSettingsSetter);
             m_settingsScreen.setWindow(m_ctx.window);
             m_settingsScreen.setPresentationController(m_ctx.presentationController);
+            m_settingsScreen.setGuiScaleAccessor(
+                [this]() { return m_ctx.uiRenderer.getGUIScale(); },
+                [this](const GUIScale scale) { m_ctx.uiRenderer.setGUIScale(scale); });
+            m_settingsScreen.setUiThemeAccessor(
+                []() {
+                    const app::UiThemeSettingResult result = app::loadUiTheme();
+                    return (result.isValid && result.theme) ? *result.theme : std::string("dark");
+                },
+                [this](const std::string& themeName) {
+                    m_ctx.uiRenderer.setTheme(themeName == "light" ? UIThemePresets::light() : UIThemePresets::dark());
+                });
             m_settingsScreen.init(*rm, *m_ctx.uiRenderer.getRhiDevice());
             m_settingsScreen.onBack = [this]() {
                 switchToPause();
@@ -70,10 +83,12 @@ public:
         const bool cancel = m_ctx.context.isActionTriggered(Action::Cancel);
         const bool menu = m_ctx.context.isActionTriggered(Action::Menu);
 
-        // Update the currently visible screen's animations
+        // Update the currently visible screen's logic and animations
         if (m_showingSettings) {
+            m_settingsScreen.update(dt);
             m_settingsScreen.updateAnimations(dt);
         } else {
+            m_pauseScreen.update(dt);
             m_pauseScreen.updateAnimations(dt);
         }
 

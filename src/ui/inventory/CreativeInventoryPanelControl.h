@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string>
 #include <vector>
 
 #include "renderer/rhi/RhiHandles.h"
@@ -8,6 +9,7 @@
 #include "../core/UIWidget.h"
 
 class Inventory;
+class LocaleManager;
 
 enum class CreativeInventoryTab { PlayerInventory, AllItems };
 
@@ -51,9 +53,14 @@ public:
     [[nodiscard]] ItemID getLastActivatedCreativeItem() const;
     void clearActivations();
 
+    void setSearchQuery(const std::string& query, const LocaleManager* localeManager = nullptr);
+    [[nodiscard]] const std::string& getSearchQuery() const;
+    void clearSearchQuery();
+
     void setCreativeItemsForTest(const ItemID* itemIds, int count);
     [[nodiscard]] int getScrollRowForTest() const;
     [[nodiscard]] bool isScrollerEnabledForTest() const;
+    [[nodiscard]] int getFilteredCreativeItemCountForTest() const;
 
 protected:
     void renderSelf(const UIRenderContext& context) const override;
@@ -76,11 +83,19 @@ private:
 
     [[nodiscard]] ResolvedPanelRect resolvePanelRect(int uiWidth, int uiHeight) const;
     [[nodiscard]] HitRect tabRect(CreativeInventoryTab tab, const ResolvedPanelRect& panelRect) const;
+    [[nodiscard]] HitRect scrollbarTrackRect(const ResolvedPanelRect& panelRect) const;
+    [[nodiscard]] HitRect scrollbarThumbRect(const ResolvedPanelRect& panelRect) const;
     [[nodiscard]] bool hitRectContains(const HitRect& rect, float x, float y) const;
     [[nodiscard]] int maxScrollRow() const;
     [[nodiscard]] bool scrollerEnabled() const;
+    [[nodiscard]] int scrollRowForPointerY(const ResolvedPanelRect& panelRect, float pointerY) const;
 
     void ensureCreativeItems() const;
+    void rebuildFilteredCreativeItems();
+    void updateSearchQuery(const std::string& query, const ResolvedPanelRect& panelRect);
+    [[nodiscard]] UIEventResult handleSearchInput(const UIInputEvent& event, const UIRenderContext& ctx,
+                                                  const ResolvedPanelRect& panelRect);
+    void updateScrollRowFromPointer(float pointerY, const ResolvedPanelRect& panelRect);
     void syncSlots();
     void syncInventorySlots(const ResolvedPanelRect& panelRect);
     void syncCreativeSlots(const ResolvedPanelRect& panelRect);
@@ -90,6 +105,7 @@ private:
     void renderPlayerPreview(const UIRenderContext& context, const ResolvedPanelRect& panelRect) const;
     void renderTabs(const UIRenderContext& context, const ResolvedPanelRect& panelRect) const;
     void renderScroller(const UIRenderContext& context, const ResolvedPanelRect& panelRect) const;
+    void renderSearchBar(const UIRenderContext& context, const ResolvedPanelRect& panelRect) const;
     void renderDraggedItem(const UIRenderContext& context) const;
     void renderGuiTextureQuad(const UIRenderContext& context, RhiTextureHandle texture, float x, float y, float width,
                               float height, float u0, float v0, float u1, float v1, float opacity) const;
@@ -100,8 +116,12 @@ private:
     ItemGridControl m_inventoryGrid;
     ItemGridControl m_creativeGrid;
     ItemGridControl m_hotbarGrid;
+    mutable std::vector<ItemID> m_allCreativeItems;
     mutable std::vector<ItemID> m_creativeItems;
+    std::string m_searchQuery;
+    const LocaleManager* m_localeManager = nullptr;
     bool m_useTestCreativeItems = false;
+    bool m_draggingScroller = false;
     int m_scrollRow = 0;
     int m_lastActivatedSlot = -1;
     ItemID m_lastActivatedCreativeItem = 0;

@@ -3,6 +3,7 @@
 #include "../widgets/UIPanel.h"
 #include "../widgets/UIProgressBar.h"
 #include "../widgets/UIText.h"
+#include "../../locale/LocaleManager.h"
 
 #include <algorithm>
 
@@ -29,7 +30,7 @@ void LoadingScreen::buildUI(GameResources& resources, RhiDevice& rhiDevice) {
     addRoot(std::move(title));
 
     auto status = std::make_unique<UIText>();
-    status->setText("Loading world");
+    status->setText(getLocaleManager() ? getLocaleManager()->tr("loading_world") : "Loading world");
     status->setTextScale(1.8f);
     status->setTone(UITextTone::OnOverlaySecondary);
     status->setAlignment(TextAlignment::Center);

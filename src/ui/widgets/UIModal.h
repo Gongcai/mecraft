@@ -47,6 +47,7 @@ protected:
     void render(const UIRenderContext& ctx) const override;
     UIEventResult onInput(const UIInputEvent& event, const UIRenderContext& ctx) override;
     void updateAnimations(float dt) override;
+    void onUpdate(float dt) override;
 
 private:
     void layoutButtons();
@@ -54,6 +55,8 @@ private:
     [[nodiscard]] UIResolvedModalStyle resolveStyle(const UIRenderContext& ctx) const;
     [[nodiscard]] UIResolvedModalStyle fallbackStyle() const;
 
+    GameResources* m_resources = nullptr;
+    RhiDevice* m_rhiDevice = nullptr;
     bool m_open = false;
     bool m_closeOnOverlayClick = true;
     UIPanel m_overlayPanel;

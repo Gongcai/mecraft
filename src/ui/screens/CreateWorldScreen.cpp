@@ -189,6 +189,37 @@ void CreateWorldScreen::updateAnimations(float dt) {
     }
 }
 
+void CreateWorldScreen::refreshTexts() {
+    const LocaleManager* locale = getLocaleManager();
+    const auto localize = [locale](const char* key, const char* fallback) {
+        return locale ? locale->tr(key) : std::string(fallback);
+    };
+
+    if (m_title)
+        m_title->setText(localize("create_new_world", "CREATE NEW WORLD"));
+    if (m_nameLabel)
+        m_nameLabel->setText(localize("world_name", "World name:"));
+    if (m_nameInput)
+        m_nameInput->setPlaceholder(localize("world_name_placeholder", "New World"));
+    if (m_seedLabel)
+        m_seedLabel->setText(localize("enter_seed", "Enter seed (leave empty for random):"));
+    if (m_seedInput)
+        m_seedInput->setPlaceholder(localize("seed_placeholder", "Enter seed..."));
+    if (m_modeLabel)
+        m_modeLabel->setText(localize("world_generation_mode", "World type:"));
+    if (m_modeDropdown) {
+        const int selectedIndex = m_modeDropdown->getSelectedIndex();
+        m_modeDropdown->setOptions({localize("world_generation_default", "Default"),
+                                    localize("world_generation_superflat", "Superflat"),
+                                    localize("world_generation_amplified", "Amplified")});
+        m_modeDropdown->setSelectedIndex(selectedIndex >= 0 ? selectedIndex : 0);
+    }
+    if (m_startButton)
+        m_startButton->setText(localize("start_new_game", "START NEW GAME"));
+    if (m_backButton)
+        m_backButton->setText(localize("back", "BACK"));
+}
+
 // ---------------------------------------------------------------------------
 // Seed parsing: numeric text maps directly; other text maps through std::hash.
 // ---------------------------------------------------------------------------

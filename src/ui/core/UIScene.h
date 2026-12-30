@@ -35,6 +35,7 @@ public:
     [[nodiscard]] Phase getPhase() const { return m_phase; }
 
     // Animation management
+    void onUpdate(float dt) override;
     void updateAnimations(float dt) override;
     void registerFloatTween(Tween<float>& tween) { m_animations.addFloat(tween); }
     void registerColorTween(Tween<std::array<float, 4>>& tween) { m_animations.addColor(tween); }

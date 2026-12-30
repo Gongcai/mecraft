@@ -16,6 +16,7 @@
 #include "BlockEntityInventoryStore.h"
 #include "ContainerBehaviorRegistry.h"
 #include "InventoryStateContext.h"
+#include "InventoryDragController.h"
 #include "../../ecs/GameplayRegistry.h"
 #include "../../ecs/util/PlayerQuery.h"
 #include "../../item/Item.h"
@@ -94,13 +95,28 @@ public:
                 m_deps.uiRenderer.clearStoragePanelActivations();
                 return;
             }
+            if (uiRouteResult.secondaryPressed) {
+                const SlotRef hovered = hoveredSlot();
+                if (hovered.valid()) {
+                    handleSecondarySplit(hovered);
+                }
+                m_deps.uiRenderer.clearStoragePanelActivations();
+                return;
+            }
         }
 
         if (!uiRouteResult.primaryPressed || uiRouteResult.primaryDown != UIEventResult::Consumed) {
             return;
         }
 
-        handlePrimaryClick(activatedSlot());
+        const SlotRef activated = activatedSlot();
+        const bool shiftHeld =
+            snapshot.isKeyHeld(GLFW_KEY_LEFT_SHIFT) || snapshot.isKeyHeld(GLFW_KEY_RIGHT_SHIFT);
+        if (shiftHeld && !m_deps.input.getUIDragItem().active) {
+            handleQuickTransfer(activated);
+        } else {
+            handlePrimaryClick(activated);
+        }
         m_deps.uiRenderer.clearStoragePanelActivations();
     }
 
@@ -310,6 +326,52 @@ private:
         } else {
             m_deps.input.clearUIDragItem();
         }
+    }
+
+    void handleSecondarySplit(const SlotRef slot) {
+        if (!slot.valid() || m_deps.input.getUIDragItem().active) {
+            return;
+        }
+
+        const ItemStack stack = getSlotStack(slot);
+        const inventory_ops::SplitResult split = inventory_ops::splitSlotStack(stack);
+        if (!split.split) {
+            return;
+        }
+
+        setSlotStack(slot, split.remaining);
+        m_deps.input.beginUIDragItem(static_cast<int>(split.picked.itemId), static_cast<int>(split.picked.count),
+                                     encodeSlot(slot));
+    }
+
+    void handleQuickTransfer(const SlotRef slot) {
+        if (!slot.valid() || m_deps.input.getUIDragItem().active) {
+            return;
+        }
+
+        const ItemStack source = getSlotStack(slot);
+        if (source.isEmpty()) {
+            return;
+        }
+
+        uint32_t remaining = source.count;
+        if (slot.space == SlotSpace::Container) {
+            remaining = m_deps.inventory.addItem(source.itemId, remaining);
+        } else {
+            remaining = addToStorage(source.itemId, remaining);
+        }
+        if (remaining == source.count) {
+            return;
+        }
+
+        if (remaining == 0) {
+            setSlotStack(slot, {});
+            return;
+        }
+
+        ItemStack leftover = source;
+        leftover.count = static_cast<uint16_t>(remaining);
+        setSlotStack(slot, leftover);
     }
 
     void handleSecondaryPlace(const SlotRef slot) {

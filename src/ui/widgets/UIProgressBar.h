@@ -5,7 +5,6 @@
 
 #include <cstdint>
 
-#include "renderer/rhi/RhiHandles.h"
 #include "../core/UIStyle.h"
 #include "../core/UIWidget.h"
 #include "../core/Tween.h"
@@ -56,17 +55,8 @@ protected:
     void updateAnimations(float dt) override;
 
 private:
-    void initMesh();
-    void cleanupMesh();
     [[nodiscard]] UIProgressBarStyle resolveBaseStyle(const UIRenderContext& ctx) const;
     [[nodiscard]] UIResolvedProgressBarStyle resolveStyle(const UIRenderContext& ctx) const;
-
-    RhiDevice* m_rhiDevice = nullptr;
-    RhiBufferHandle m_vertexBuffer;
-    RhiShaderHandle m_vertexShader;
-    RhiShaderHandle m_fragmentShader;
-    RhiPipelineLayoutHandle m_pipelineLayout;
-    RhiPipelineHandle m_pipeline;
 
     float m_progress = 0.0f;
     Tween<float> m_progressTween;

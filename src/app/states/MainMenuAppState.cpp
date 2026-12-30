@@ -208,6 +208,11 @@ void MainMenuAppState::onEnter() {
         switchToPage(Page::SaveList);
     };
 
+    m_mainMenuScreen.onLanguageChanged = [this]() {
+        m_saveListScreen.refreshTexts();
+        m_createWorldScreen.refreshTexts();
+    };
+
     // Start on the main menu page
     m_currentPage = Page::MainMenu;
     m_deps.uiRenderer.setActiveScene(&m_mainMenuScreen);
@@ -218,19 +223,14 @@ void MainMenuAppState::onExit() {
     m_deps.uiRenderer.setActiveScene(nullptr);
 
     switch (m_currentPage) {
-    case Page::MainMenu:
-        m_mainMenuScreen.exitScene();
-        m_mainMenuScreen.shutdown();
-        break;
-    case Page::SaveList:
-        m_saveListScreen.exitScene();
-        m_saveListScreen.shutdown();
-        break;
-    case Page::CreateWorld:
-        m_createWorldScreen.exitScene();
-        m_createWorldScreen.shutdown();
-        break;
+    case Page::MainMenu: m_mainMenuScreen.exitScene(); break;
+    case Page::SaveList: m_saveListScreen.exitScene(); break;
+    case Page::CreateWorld: m_createWorldScreen.exitScene(); break;
     }
+
+    m_mainMenuScreen.shutdown();
+    m_saveListScreen.shutdown();
+    m_createWorldScreen.shutdown();
 
     m_skyboxRenderer.shutdown();
     m_transition.shutdown();
@@ -303,6 +303,11 @@ void MainMenuAppState::update(double frameTime, double& accumulator) {
     if ((menu || cancel) && uiRouteResult.aggregate != UIEventResult::Consumed) {
         switch (m_currentPage) {
         case Page::MainMenu:
+            if (m_mainMenuScreen.isMultiplayerPanelVisible()) {
+                m_mainMenuScreen.hideMultiplayerPanel();
+                accumulator = 0.0;
+                return;
+            }
             // Quit the game
             glfwSetWindowShouldClose(m_deps.window.getHandle(), true);
             accumulator = 0.0;
@@ -318,11 +323,20 @@ void MainMenuAppState::update(double frameTime, double& accumulator) {
         }
     }
 
-    // Update animations on the active screen
+    // Update logic and animations on the active screen
     switch (m_currentPage) {
-    case Page::MainMenu: m_mainMenuScreen.updateAnimations(static_cast<float>(frameTime)); break;
-    case Page::SaveList: m_saveListScreen.updateAnimations(static_cast<float>(frameTime)); break;
-    case Page::CreateWorld: m_createWorldScreen.updateAnimations(static_cast<float>(frameTime)); break;
+    case Page::MainMenu:
+        m_mainMenuScreen.update(static_cast<float>(frameTime));
+        m_mainMenuScreen.updateAnimations(static_cast<float>(frameTime));
+        break;
+    case Page::SaveList:
+        m_saveListScreen.update(static_cast<float>(frameTime));
+        m_saveListScreen.updateAnimations(static_cast<float>(frameTime));
+        break;
+    case Page::CreateWorld:
+        m_createWorldScreen.update(static_cast<float>(frameTime));
+        m_createWorldScreen.updateAnimations(static_cast<float>(frameTime));
+        break;
     }
 
     m_skyboxYaw += static_cast<float>(frameTime) * 3.0f;

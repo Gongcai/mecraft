@@ -3,7 +3,6 @@
 #include <array>
 #include <functional>
 
-#include "renderer/rhi/RhiHandles.h"
 #include "../core/UIStyle.h"
 #include "../core/UIWidget.h"
 #include "../core/Tween.h"
@@ -47,18 +46,9 @@ private:
     [[nodiscard]] float pointerToValue(float px, const UIRenderContext& ctx) const;
     void applyStep();
 
-    void initMesh();
-    void cleanupMesh();
     [[nodiscard]] UISliderStyle resolveBaseStyle(const UIRenderContext& ctx) const;
     [[nodiscard]] UIResolvedSliderStyle resolveStyle(const UIRenderContext& ctx) const;
     [[nodiscard]] int currentStyleState() const;
-
-    RhiDevice* m_rhiDevice = nullptr;
-    RhiBufferHandle m_vertexBuffer;
-    RhiShaderHandle m_vertexShader;
-    RhiShaderHandle m_fragmentShader;
-    RhiPipelineLayoutHandle m_pipelineLayout;
-    RhiPipelineHandle m_pipeline;
 
     float m_min = 0.0f;
     float m_max = 1.0f;

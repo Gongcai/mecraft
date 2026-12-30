@@ -6,7 +6,6 @@
 
 #include "../core/UIStyle.h"
 #include "../core/UIWidget.h"
-#include "renderer/rhi/RhiHandles.h"
 
 class RhiDevice;
 
@@ -42,8 +41,6 @@ protected:
     void onUpdate(float dt) override;
 
 private:
-    void initMesh();
-    void cleanupMesh();
     void applyStep(float delta);
     void commitEditText();
     [[nodiscard]] std::string formatValue() const;
@@ -51,13 +48,6 @@ private:
     [[nodiscard]] UINumericSpinnerStyle resolveBaseStyle(const UIRenderContext& ctx) const;
     [[nodiscard]] UIResolvedNumericSpinnerStyle resolveStyle(const UIRenderContext& ctx) const;
     // Returns: -1 = minus button, 0 = value area, 1 = plus button, -2 = outside.
-
-    RhiDevice* m_rhiDevice = nullptr;
-    RhiBufferHandle m_vertexBuffer;
-    RhiShaderHandle m_vertexShader;
-    RhiShaderHandle m_fragmentShader;
-    RhiPipelineLayoutHandle m_pipelineLayout;
-    RhiPipelineHandle m_pipeline;
 
     float m_value = 0.0f;
     float m_min = 0.0f;

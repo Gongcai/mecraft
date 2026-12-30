@@ -14,6 +14,7 @@ class UIText;
 class UIButton;
 class UIScrollArea;
 class UIStackLayout;
+class UIModal;
 
 /// World-selection screen shown after clicking "Start Game".
 /// Lists all saves in the saves/ directory with thumbnails and metadata.
@@ -43,6 +44,9 @@ public:
     /// Re-scan the saves directory and rebuild the list.
     void refreshSaveList();
 
+    /// Re-apply localized texts to all widgets after a language change.
+    void refreshTexts();
+
     void updateAnimations(float dt) override;
 
 protected:
@@ -51,6 +55,8 @@ protected:
 
 private:
     void rebuildList();
+    void openDeleteConfirm(const std::string& folderName, const std::string& displayName);
+    void confirmDelete();
 
     UIPanel* m_bgPanel = nullptr;
     UIText* m_title = nullptr;
@@ -60,15 +66,34 @@ private:
     UIButton* m_backButton = nullptr;
     UIText* m_emptyText = nullptr;
 
+    UIModal* m_deleteModal = nullptr;
+    UIText* m_deleteMessage = nullptr;
+    UIButton* m_modalCancelButton = nullptr;
+    UIButton* m_modalDeleteButton = nullptr;
+
     Tween<float> m_titleSlideY;
 
     GameResources* m_resources = nullptr;
     RhiDevice* m_rhiDevice = nullptr;
     std::filesystem::path m_savesRoot;
     std::vector<SaveEntry> m_saves;
+    std::vector<UIButton*> m_deleteButtons;
+    std::string m_pendingFolderName;
+    std::string m_pendingDisplayName;
 
     static constexpr float kEntryHeight = 80.0f;
     static constexpr float kThumbSize = 64.0f;
     static constexpr float kEntrySpacing = 6.0f;
     static constexpr float kTitleDropDuration = 0.5f;
+    static constexpr float kDeleteButtonWidth = 96.0f;
+    static constexpr float kDeleteButtonHeight = 34.0f;
+    static constexpr float kEntryRightPadding = 12.0f;
+
+    // Dimensions must match the default UIModal content panel layout.
+    static constexpr float kModalPanelWidth = 360.0f;
+    static constexpr float kModalPadding = 16.0f;
+    static constexpr float kModalButtonWidth = 100.0f;
+    static constexpr float kModalButtonHeight = 32.0f;
+    static constexpr float kModalButtonSpacing = 10.0f;
+    static constexpr float kModalMessageGap = 14.0f;
 };

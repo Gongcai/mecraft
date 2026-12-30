@@ -59,6 +59,8 @@ public:
         const bool primaryPressed = uiRouteResult.primaryPressed;
         const bool secondaryPressed = uiRouteResult.secondaryPressed;
         const bool primaryReleased = uiRouteResult.primaryReleased;
+        const bool shiftHeld =
+            snapshot.isKeyHeld(GLFW_KEY_LEFT_SHIFT) || snapshot.isKeyHeld(GLFW_KEY_RIGHT_SHIFT);
 
         if (m_deps.context.isActionTriggered(Action::Inventory) || m_deps.context.isActionTriggered(Action::Menu) ||
             (m_deps.context.isActionTriggered(Action::Cancel) && uiRouteResult.aggregate != UIEventResult::Consumed)) {
@@ -80,6 +82,14 @@ public:
                 m_dragCtrl.handleSecondaryPlace();
                 return;
             }
+            if (m_dragCtrl.handleSecondarySplitCrafting(m_deps.uiRenderer.getCraftingGridHoveredSlot())) {
+                return;
+            }
+            const int hoveredGridIndex = m_deps.uiRenderer.getInventoryPanelHoveredSlot();
+            const int hoveredSlot = Inventory::toInventoryIndexFromGridSlot(hoveredGridIndex);
+            if (m_dragCtrl.handleSecondarySplit(hoveredSlot)) {
+                return;
+            }
             m_dragCtrl.cancelDraggedItemToSource();
             return;
         }
@@ -95,7 +105,7 @@ public:
 
         const bool primaryHeld = snapshot.mouseButtons[0];
 
-        if (snapshot.mouseButtonsDoubleTapped[0] && primaryPressed) {
+        if (!shiftHeld && snapshot.mouseButtonsDoubleTapped[0] && primaryPressed) {
             const auto& dragged = m_deps.input.getUIDragItem();
             if (!dragged.active) {
                 const int dblCraftingSlot = m_deps.uiRenderer.getCraftingGridLastActivatedSlot();
@@ -139,6 +149,10 @@ public:
 
         const int activatedGridIndex = m_deps.uiRenderer.getInventoryPanelLastActivatedSlot();
         const int inventorySlot = Inventory::toInventoryIndexFromGridSlot(activatedGridIndex);
+        if (shiftHeld && !m_deps.input.getUIDragItem().active) {
+            m_dragCtrl.handleQuickTransfer(inventorySlot);
+            return;
+        }
         m_dragCtrl.handleSlotClick(inventorySlot);
     }
 

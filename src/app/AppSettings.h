@@ -2,6 +2,7 @@
 
 #include "../renderer/core/RenderSettings.h"
 #include "../renderer/rhi/RhiTypes.h"
+#include "../ui/core/UIScaleConfig.h"
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -23,6 +24,16 @@ struct VsyncSettingResult {
 struct FullscreenSettingResult {
     bool isValid = true;
     std::optional<bool> enabled;
+};
+
+struct GuiScaleSettingResult {
+    bool isValid = true;
+    std::optional<GUIScale> scale;
+};
+
+struct UiThemeSettingResult {
+    bool isValid = true;
+    std::optional<std::string> theme;
 };
 
 struct ControlSettings {
@@ -55,6 +66,13 @@ struct AppSettingsData {
 [[nodiscard]] VsyncSettingResult loadVsyncEnabled();
 [[nodiscard]] FullscreenSettingResult loadFullscreenEnabled();
 
+/// Loads the persisted GUI scale preset from the top-level "ui" object.
+/// @return Validity flag and optional scale preset; missing value yields {true, std::nullopt}.
+[[nodiscard]] GuiScaleSettingResult loadGuiScale();
+/// Loads the persisted UI theme name ("dark" or "light") from the top-level "ui" object.
+/// @return Validity flag and optional theme name; missing value yields {true, std::nullopt}.
+[[nodiscard]] UiThemeSettingResult loadUiTheme();
+
 bool saveSettings(const AppSettingsData& settings);
 bool saveRenderDistance(int renderDistance);
 bool saveControlSettings(const ControlSettings& settings);
@@ -62,5 +80,13 @@ bool saveRenderSettings(const RenderSettings& settings);
 bool saveRhiBackend(RhiBackend backend);
 bool saveVsyncEnabled(bool enabled);
 bool saveFullscreenEnabled(bool enabled);
+/// Persists the GUI scale preset under "ui.guiScale" without altering other settings.
+/// @param scale GUI scale preset to store.
+/// @return True when the settings file was written successfully.
+bool saveGuiScale(GUIScale scale);
+/// Persists the UI theme name under "ui.theme" without altering other settings.
+/// @param themeName Theme name; must be "dark" or "light".
+/// @return True when the theme name is supported and the settings file was written successfully.
+bool saveUiTheme(const std::string& themeName);
 
 } // namespace app

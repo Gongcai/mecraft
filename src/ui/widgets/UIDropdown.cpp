@@ -64,7 +64,31 @@ void UIDropdown::init(GameResources& resources, RhiDevice& rhiDevice) {
 }
 
 void UIDropdown::shutdown() {
+    m_expanded = false;
+    m_expandTween.setImmediate(0.0f);
     UIWidget::shutdown();
+}
+
+void UIDropdown::expand() {
+    if (m_expanded) {
+        return;
+    }
+    m_expanded = true;
+    m_hoveredOption = m_selectedIndex;
+    m_expandTween.start(0.0f, 1.0f, 0.12f, EasingType::EaseOut);
+}
+
+void UIDropdown::collapse() {
+    const float currentAlpha = m_expandTween.isRunning() ? m_expandTween.value() : (m_expanded ? 1.0f : 0.0f);
+    m_expanded = false;
+    m_hoveredCollapsed = false;
+    m_hoveredOption = -1;
+    m_scrollOffset = 0.0f;
+    if (currentAlpha > 0.0f) {
+        m_expandTween.start(currentAlpha, 0.0f, 0.12f, EasingType::EaseOut);
+    } else {
+        m_expandTween.setImmediate(0.0f);
+    }
 }
 
 void UIDropdown::setOptions(std::vector<std::string> options) {
@@ -206,14 +230,26 @@ void UIDropdown::renderCollapsed(const UIRenderContext& ctx) const {
         drawSolidRect(arrowCenterX - rowWidth * 0.5f, rowY, rowWidth, rowHeight, arrowCol);
     }
 
-    // Selected text
+    // Selected text, clipped to exclude the 32px right arrow well.
     if (ctx.textRenderer) {
         const std::string& text = getSelectedText();
-        if (!text.empty()) {
+        const float labelClipW = aw - 34.0f;
+        if (!text.empty() && labelClipW > 0.0f) {
             std::array<float, 4> tc = textCol;
             tc[3] *= alpha;
             float textY = ay + (ah - ctx.textRenderer->measureText(text, 2.0f).height) * 0.5f;
-            ctx.textRenderer->draw(ctx, text, ax + 10.0f, textY, 2.0f, tc);
+            const RhiRect2D labelScissor = ctx.uiRectToFramebufferScissor(
+                ax + 2.0f, ay + 1.0f, labelClipW, std::max(1.0f, ah - 2.0f));
+            UIRenderContext textContext = ctx;
+            textContext.hasScissor = true;
+            textContext.scissor = labelScissor;
+            if (record) {
+                ctx.commandList->setScissor(labelScissor);
+            }
+            ctx.textRenderer->draw(textContext, text, ax + 10.0f, textY, 2.0f, tc);
+            if (record) {
+                ctx.commandList->setScissor(dropdownScissor(ctx));
+            }
         }
     }
 }
@@ -356,7 +392,7 @@ void UIDropdown::renderExpanded(const UIRenderContext& ctx) const {
         }
     }
 
-    // Text pass: render after all geometry to avoid TextRenderer clobbering GL state
+    // Text pass: render after all geometry to avoid TextRenderer clobbering GL state, clipped per item.
     if (ctx.textRenderer) {
         for (int i = 0; i < visibleCount && (scrollItems + i) < static_cast<int>(m_options.size()); ++i) {
             int optIdx = scrollItems + i;
@@ -370,7 +406,18 @@ void UIDropdown::renderExpanded(const UIRenderContext& ctx) const {
             }
             float textX = isSelected ? ax + 10.0f : ax + 8.0f;
             float textY = itemY + (itemHeight - ctx.textRenderer->measureText(m_options[optIdx], 2.0f).height) * 0.5f;
-            ctx.textRenderer->draw(ctx, m_options[optIdx], textX, textY, 2.0f, tc);
+            const RhiRect2D itemScissor = ctx.uiRectToFramebufferScissor(
+                ax + 2.0f, itemY + 1.0f, std::max(1.0f, aw - 4.0f), std::max(1.0f, itemHeight - 2.0f));
+            UIRenderContext textContext = ctx;
+            textContext.hasScissor = true;
+            textContext.scissor = itemScissor;
+            if (record) {
+                ctx.commandList->setScissor(itemScissor);
+            }
+            ctx.textRenderer->draw(textContext, m_options[optIdx], textX, textY, 2.0f, tc);
+        }
+        if (record) {
+            ctx.commandList->setScissor(dropdownScissor(ctx));
         }
     }
 }
@@ -452,19 +499,13 @@ UIEventResult UIDropdown::onInput(const UIInputEvent& event, const UIRenderConte
                 int optIdx = hitTestOption(event.x, event.y, ctx);
                 if (optIdx >= 0) {
                     m_selectedIndex = optIdx;
-                    m_expanded = false;
-                    m_hoveredCollapsed = false;
-                    m_hoveredOption = -1;
-                    m_scrollOffset = 0.0f;
+                    collapse();
                     if (m_onSelectionChanged)
                         m_onSelectionChanged(m_selectedIndex, m_options[m_selectedIndex]);
                     return UIEventResult::Consumed;
                 }
                 if (!insideCollapsed) {
-                    m_expanded = false;
-                    m_hoveredCollapsed = false;
-                    m_hoveredOption = -1;
-                    m_scrollOffset = 0.0f;
+                    collapse();
                     return UIEventResult::Consumed;
                 }
             }
@@ -483,10 +524,7 @@ UIEventResult UIDropdown::onInput(const UIInputEvent& event, const UIRenderConte
         }
         case UIInputEventType::Command: {
             if (event.command == UICommand::Cancel) {
-                m_expanded = false;
-                m_hoveredCollapsed = false;
-                m_hoveredOption = -1;
-                m_scrollOffset = 0.0f;
+                collapse();
                 return UIEventResult::Consumed;
             }
             if (event.command == UICommand::NavigateUp) {
@@ -500,10 +538,7 @@ UIEventResult UIDropdown::onInput(const UIInputEvent& event, const UIRenderConte
             }
             if (event.command == UICommand::Activate && m_hoveredOption >= 0) {
                 m_selectedIndex = m_hoveredOption;
-                m_expanded = false;
-                m_hoveredCollapsed = false;
-                m_hoveredOption = -1;
-                m_scrollOffset = 0.0f;
+                collapse();
                 if (m_onSelectionChanged)
                     m_onSelectionChanged(m_selectedIndex, m_options[m_selectedIndex]);
                 return UIEventResult::Consumed;
@@ -523,17 +558,15 @@ UIEventResult UIDropdown::onInput(const UIInputEvent& event, const UIRenderConte
     }
     case UIInputEventType::PointerDown: {
         if (event.button == UIPointerButton::Primary && insideCollapsed) {
-            m_expanded = true;
+            expand();
             m_hoveredCollapsed = true;
-            m_hoveredOption = m_selectedIndex;
             return UIEventResult::Consumed;
         }
         break;
     }
     case UIInputEventType::Command: {
         if (isFocused() && event.command == UICommand::Activate) {
-            m_expanded = true;
-            m_hoveredOption = m_selectedIndex;
+            expand();
             return UIEventResult::Consumed;
         }
         break;

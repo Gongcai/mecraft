@@ -99,7 +99,17 @@ void UIButton::renderSelf(const UIRenderContext& ctx) const {
         const_cast<UIText&>(m_label).setTextColor(resolved.text);
     }
     const_cast<UIText&>(m_label).alpha = alpha;
-    m_label.render(ctx);
+
+    // Clip the label to the padded button interior so long labels never overflow outside the button frame.
+    const float pad = std::max(4.0f, resolved.borderWidth + 2.0f) * s;
+    const float clipWidth = hw * 2.0f - pad * 2.0f;
+    const float clipHeight = hh * 2.0f;
+    if (clipWidth > 0.0f && clipHeight > 0.0f) {
+        UIRenderContext labelContext = ctx;
+        labelContext.hasScissor = true;
+        labelContext.scissor = ctx.uiRectToFramebufferScissor(cx - hw + pad, cy - hh, clipWidth, clipHeight);
+        m_label.render(labelContext);
+    }
     if (!textHadLocalColor) {
         const_cast<UIText&>(m_label).clearLocalTextColor();
     }

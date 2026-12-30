@@ -35,6 +35,8 @@ protected:
     UIEventResult onInput(const UIInputEvent& event, const UIRenderContext& ctx) override;
 
 private:
+    void expand();
+    void collapse();
     void renderCollapsed(const UIRenderContext& ctx) const;
     void renderExpanded(const UIRenderContext& ctx) const;
     [[nodiscard]] int hitTestOption(float px, float py, const UIRenderContext& ctx) const;

@@ -70,6 +70,7 @@ struct UIRenderContext {
     RhiTextureViewHandle backdropBlurView;
     RhiBufferHandle panelQuadVertexBuffer;
     RhiPipelineHandle panelSolidPipeline;
+    RhiPipelineHandle panelCapsulePipeline;
     RhiPipelineHandle panelGlassPipeline;
     RhiBindGroupHandle panelGlassBindGroup;
     RhiPipelineHandle imageTexturePipeline;

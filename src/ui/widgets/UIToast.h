@@ -4,7 +4,6 @@
 #include <string>
 #include <vector>
 
-#include "renderer/rhi/RhiHandles.h"
 #include "../core/UIStyle.h"
 #include "../core/UIWidget.h"
 #include "../core/Tween.h"
@@ -44,16 +43,8 @@ private:
         Tween<float> alphaTween;
     };
 
-    void cleanupMesh();
     [[nodiscard]] UIToastStyle resolveBaseStyle(const UIRenderContext& ctx) const;
     [[nodiscard]] UIResolvedToastStyle resolveStyle(const UIRenderContext& ctx, Type type) const;
-
-    RhiDevice* m_rhiDevice = nullptr;
-    RhiBufferHandle m_vertexBuffer;
-    RhiShaderHandle m_vertexShader;
-    RhiShaderHandle m_fragmentShader;
-    RhiPipelineLayoutHandle m_pipelineLayout;
-    RhiPipelineHandle m_pipeline;
 
     std::vector<ToastEntry> m_toasts;
     int m_maxVisible = 5;

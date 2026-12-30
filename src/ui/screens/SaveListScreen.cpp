@@ -5,6 +5,7 @@
 #include "../widgets/UIScrollArea.h"
 #include "../widgets/UIText.h"
 #include "../widgets/UIImage.h"
+#include "../widgets/UIModal.h"
 #include "../layout/UIStackLayout.h"
 #include "../../resource/GameResources.h"
 #include "../../locale/LocaleManager.h"
@@ -55,10 +56,25 @@ public:
         if (!visible || !interactive)
             return UIEventResult::Ignored;
 
-        // Let children handle first
+        // Let children (such as per-entry action buttons) handle first
         UIEventResult childResult = UIPanel::onInput(event, ctx);
-        if (childResult == UIEventResult::Consumed)
+        if (childResult == UIEventResult::Consumed) {
+            // A child consumed the event; cancel any panel press state so the
+            // panel cannot emit a click on a later release.
+            if (m_pressed) {
+                m_pressed = false;
+                syncVisualState();
+            }
             return UIEventResult::Consumed;
+        }
+        if (event.type == UIInputEventType::PointerDown && childResult == UIEventResult::Handled) {
+            // A child handled the press; do not start a panel click.
+            if (m_pressed) {
+                m_pressed = false;
+                syncVisualState();
+            }
+            return UIEventResult::Handled;
+        }
 
         bool inside = hitTest(event.x, event.y, ctx);
 
@@ -121,6 +137,22 @@ private:
 void SaveListScreen::buildUI(GameResources& resources, RhiDevice& rhiDevice) {
     m_resources = &resources;
     m_rhiDevice = &rhiDevice;
+    m_bgPanel = nullptr;
+    m_title = nullptr;
+    m_scrollArea = nullptr;
+    m_saveListStack = nullptr;
+    m_createButton = nullptr;
+    m_backButton = nullptr;
+    m_emptyText = nullptr;
+    m_deleteModal = nullptr;
+    m_deleteMessage = nullptr;
+    m_modalCancelButton = nullptr;
+    m_modalDeleteButton = nullptr;
+    m_deleteButtons.clear();
+    m_pendingFolderName.clear();
+    m_pendingDisplayName.clear();
+
+    const LocaleManager* locale = getLocaleManager();
 
     // -- Background overlay --
     auto bgPanel = std::make_unique<UIPanel>();
@@ -210,6 +242,68 @@ void SaveListScreen::buildUI(GameResources& resources, RhiDevice& rhiDevice) {
     m_backButton = backBtn.get();
     addRoot(std::move(backBtn));
 
+    // -- Delete confirmation modal (hidden until a delete button is clicked) --
+    auto modal = std::make_unique<UIModal>();
+    modal->setTitle(locale ? locale->tr("confirm_delete_world") : "Delete World");
+    modal->setCloseOnOverlayClick(true);
+    modal->onClose = [this]() {
+        m_pendingFolderName.clear();
+        m_pendingDisplayName.clear();
+    };
+
+    UIPanel& modalContent = modal->getContentPanel();
+
+    auto messageText = std::make_unique<UIText>();
+    messageText->setText(locale ? locale->tr("confirm_delete_world_msg")
+                                : "Are you sure you want to delete this world? This cannot be undone.");
+    messageText->setTextScale(1.2f);
+    messageText->setTone(UITextTone::OnOverlay);
+    messageText->setAlignment(TextAlignment::Center);
+    messageText->anchor = Anchor::BottomLeft;
+    messageText->x = kModalPadding;
+    messageText->y = kModalPadding + kModalButtonHeight + kModalMessageGap;
+    messageText->width = kModalPanelWidth - 2.0f * kModalPadding;
+    messageText->height = 60.0f;
+    m_deleteMessage = messageText.get();
+    modalContent.addChild(std::move(messageText));
+
+    const float modalButtonsWidth = 2.0f * kModalButtonWidth + kModalButtonSpacing;
+    const float modalButtonsStartX = (kModalPanelWidth - modalButtonsWidth) * 0.5f;
+
+    auto cancelBtn = std::make_unique<UIButton>();
+    cancelBtn->setText(locale ? locale->tr("cancel") : "Cancel");
+    cancelBtn->setTextScale(1.2f);
+    cancelBtn->width = kModalButtonWidth;
+    cancelBtn->height = kModalButtonHeight;
+    cancelBtn->anchor = Anchor::BottomLeft;
+    cancelBtn->x = modalButtonsStartX;
+    cancelBtn->y = kModalPadding;
+    cancelBtn->setTone(UIButtonTone::Secondary);
+    cancelBtn->setOnClick([this]() {
+        if (m_deleteModal)
+            m_deleteModal->close();
+    });
+    m_modalCancelButton = cancelBtn.get();
+    modalContent.addChild(std::move(cancelBtn));
+
+    auto confirmBtn = std::make_unique<UIButton>();
+    confirmBtn->setText(locale ? locale->tr("delete") : "Delete");
+    confirmBtn->setTextScale(1.2f);
+    confirmBtn->width = kModalButtonWidth;
+    confirmBtn->height = kModalButtonHeight;
+    confirmBtn->anchor = Anchor::BottomLeft;
+    confirmBtn->x = modalButtonsStartX + kModalButtonWidth + kModalButtonSpacing;
+    confirmBtn->y = kModalPadding;
+    confirmBtn->setTone(UIButtonTone::Danger);
+    confirmBtn->setOnClick([this]() {
+        confirmDelete();
+    });
+    m_modalDeleteButton = confirmBtn.get();
+    modalContent.addChild(std::move(confirmBtn));
+
+    m_deleteModal = modal.get();
+    addRoot(std::move(modal));
+
     registerFloatTween(m_titleSlideY);
 }
 
@@ -227,6 +321,63 @@ void SaveListScreen::updateAnimations(float dt) {
     if (m_title) {
         m_title->anchorOffsetY = m_titleSlideY.value();
     }
+}
+
+void SaveListScreen::refreshTexts() {
+    const LocaleManager* locale = getLocaleManager();
+    const auto localize = [locale](const char* key, const char* fallback) {
+        return locale ? locale->tr(key) : std::string(fallback);
+    };
+
+    if (m_title)
+        m_title->setText(localize("select_world", "SELECT WORLD"));
+    if (m_emptyText)
+        m_emptyText->setText(localize("no_saves", "No saves found. Create a new world!"));
+    if (m_createButton)
+        m_createButton->setText(localize("create_new_world", "CREATE NEW WORLD"));
+    if (m_backButton)
+        m_backButton->setText(localize("back", "BACK"));
+
+    const std::string deleteText = localize("delete", "DELETE");
+    for (UIButton* deleteButton : m_deleteButtons) {
+        if (deleteButton)
+            deleteButton->setText(deleteText);
+    }
+
+    if (m_deleteModal)
+        m_deleteModal->setTitle(localize("confirm_delete_world", "Delete World"));
+    if (m_deleteMessage) {
+        std::string message = localize("confirm_delete_world_msg",
+                                       "Are you sure you want to delete this world? This cannot be undone.");
+        if (!m_pendingDisplayName.empty()) {
+            message += "\n" + m_pendingDisplayName;
+        }
+        m_deleteMessage->setText(message);
+    }
+    if (m_modalCancelButton)
+        m_modalCancelButton->setText(localize("cancel", "Cancel"));
+    if (m_modalDeleteButton)
+        m_modalDeleteButton->setText(localize("delete", "Delete"));
+}
+
+void SaveListScreen::openDeleteConfirm(const std::string& folderName, const std::string& displayName) {
+    if (!m_deleteModal)
+        return;
+    m_pendingFolderName = folderName;
+    m_pendingDisplayName = displayName;
+    refreshTexts();
+    m_deleteModal->show();
+}
+
+void SaveListScreen::confirmDelete() {
+    if (!m_pendingFolderName.empty() && !m_savesRoot.empty()) {
+        const std::filesystem::path target = m_savesRoot / m_pendingFolderName;
+        std::error_code ec;
+        std::filesystem::remove_all(target, ec);
+    }
+    if (m_deleteModal)
+        m_deleteModal->close();
+    refreshSaveList();
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +444,7 @@ void SaveListScreen::rebuildList() {
     }
 
     m_saveListStack->clearChildren();
+    m_deleteButtons.clear();
 
     if (m_saves.empty()) {
         if (m_emptyText)
@@ -306,6 +458,8 @@ void SaveListScreen::rebuildList() {
         m_emptyText->visible = false;
 
     const float entryWidth = m_saveListStack->width;
+    const float textWidth =
+        entryWidth - (kThumbSize + 24.0f) - (kDeleteButtonWidth + 2.0f * kEntryRightPadding);
     const float contentHeight =
         static_cast<float>(m_saves.size()) * kEntryHeight + static_cast<float>(m_saves.size() - 1) * kEntrySpacing;
 
@@ -364,8 +518,10 @@ void SaveListScreen::rebuildList() {
         nameText->anchor = Anchor::BottomLeft;
         nameText->x = kThumbSize + 24.0f;
         nameText->y = 46.0f;
-        nameText->width = entryWidth - kThumbSize - 36.0f;
+        nameText->width = textWidth;
         nameText->height = 24.0f;
+        nameText->setClipToBounds(true);
+        nameText->setEllipsis(true);
         panel->addChild(std::move(nameText));
 
         // -- Info line (seed + last played) --
@@ -382,9 +538,27 @@ void SaveListScreen::rebuildList() {
         infoText->anchor = Anchor::BottomLeft;
         infoText->x = kThumbSize + 24.0f;
         infoText->y = 22.0f;
-        infoText->width = entryWidth - kThumbSize - 36.0f;
+        infoText->width = textWidth;
         infoText->height = 18.0f;
         panel->addChild(std::move(infoText));
+
+        // -- Delete button --
+        auto deleteBtn = std::make_unique<UIButton>();
+        deleteBtn->setText(getLocaleManager() ? getLocaleManager()->tr("delete") : "DELETE");
+        deleteBtn->setTextScale(1.2f);
+        deleteBtn->width = kDeleteButtonWidth;
+        deleteBtn->height = kDeleteButtonHeight;
+        deleteBtn->anchor = Anchor::BottomRight;
+        deleteBtn->anchorOffsetX = -kEntryRightPadding;
+        deleteBtn->anchorOffsetY = (kEntryHeight - kDeleteButtonHeight) * 0.5f;
+        deleteBtn->setTone(UIButtonTone::Danger);
+        const std::string deleteFolder = save.folderName;
+        const std::string deleteDisplayName = save.displayName;
+        deleteBtn->setOnClick([this, deleteFolder, deleteDisplayName]() {
+            openDeleteConfirm(deleteFolder, deleteDisplayName);
+        });
+        m_deleteButtons.push_back(deleteBtn.get());
+        panel->addChild(std::move(deleteBtn));
 
         // -- Click handler --
         const std::string folder = save.folderName;

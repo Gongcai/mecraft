@@ -44,6 +44,12 @@ public:
     void setAlignment(TextAlignment alignment) { m_alignment = alignment; }
     [[nodiscard]] TextAlignment getAlignment() const { return m_alignment; }
 
+    void setClipToBounds(bool clip) { m_clipToBounds = clip; }
+    [[nodiscard]] bool isClipToBounds() const { return m_clipToBounds; }
+
+    void setEllipsis(bool ellipsis) { m_ellipsis = ellipsis; }
+    [[nodiscard]] bool isEllipsis() const { return m_ellipsis; }
+
     // Measure text dimensions in pixels (at current scale)
     [[nodiscard]] float measureTextWidth(const TextRenderer& tr) const;
     [[nodiscard]] float measureTextHeight(const TextRenderer& tr) const;
@@ -64,5 +70,7 @@ private:
     TextAlignment m_alignment = TextAlignment::Left;
     bool m_hasLocalTextColor = false;
     bool m_shadowEnabled = false;
+    bool m_clipToBounds = false;
+    bool m_ellipsis = false;
     UITextTone m_tone = UITextTone::Primary;
 };

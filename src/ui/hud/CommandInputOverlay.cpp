@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <utility>
+#include <vector>
 
 #include <glm/vec4.hpp>
 
@@ -28,6 +30,34 @@ static_assert(sizeof(PanelSolidPushConstants) == 48u);
                                                const int width, const int height) {
     return context.uiRectToFramebufferScissor(static_cast<float>(x), static_cast<float>(y),
                                               static_cast<float>(width), static_cast<float>(height));
+}
+
+// Determines the byte length of the UTF-8 codepoint starting at offset. Malformed bytes advance by one byte
+// so callers always make forward progress and never slice through a valid multi-byte sequence.
+[[nodiscard]] std::size_t utf8CodepointLength(const std::string& text, const std::size_t offset) {
+    const auto lead = static_cast<unsigned char>(text[offset]);
+    std::size_t length = 1;
+    if ((lead & 0x80u) == 0u) {
+        return 1;
+    }
+    if ((lead & 0xE0u) == 0xC0u) {
+        length = 2;
+    } else if ((lead & 0xF0u) == 0xE0u) {
+        length = 3;
+    } else if ((lead & 0xF8u) == 0xF0u) {
+        length = 4;
+    } else {
+        return 1;
+    }
+    if (offset + length > text.size()) {
+        return 1;
+    }
+    for (std::size_t i = 1; i < length; ++i) {
+        if ((static_cast<unsigned char>(text[offset + i]) & 0xC0u) != 0x80u) {
+            return 1;
+        }
+    }
+    return length;
 }
 
 } // namespace
@@ -78,19 +108,35 @@ CommandInputOverlay::ClipInfo CommandInputOverlay::computeClipInfo(const std::st
 
     const float clipContentW = static_cast<float>(info.clipW) - 4.0f;
 
-    // Find how many trailing characters fit in the clip width
-    size_t maxVisibleChars = 0;
-    float accumulatedW = 0.0f;
-    for (size_t i = text.size(); i > 0; --i) {
-        const float w = textRenderer.measureText(text.substr(i - 1, 1), textScale).width;
-        if (accumulatedW + w > clipContentW)
-            break;
-        accumulatedW += w;
-        maxVisibleChars++;
+    // Collect UTF-8 codepoint start offsets plus a trailing sentinel so measurements and slices always align
+    // with whole codepoint boundaries.
+    std::vector<std::size_t> boundaries;
+    boundaries.reserve(text.size() + 1u);
+    for (std::size_t pos = 0; pos < text.size();) {
+        boundaries.push_back(pos);
+        pos += utf8CodepointLength(text, pos);
     }
-    maxVisibleChars = std::max<size_t>(1, maxVisibleChars);
+    boundaries.push_back(text.size());
 
-    const size_t visibleStart = (text.size() > maxVisibleChars) ? (text.size() - maxVisibleChars) : 0;
+    std::size_t visibleStart = 0;
+    std::size_t visibleCodepointCount = 0;
+    float accumulatedW = 0.0f;
+    for (std::size_t i = boundaries.size() - 1u; i > 0u; --i) {
+        const std::size_t start = boundaries[i - 1u];
+        const std::size_t length = boundaries[i] - start;
+        float charWidth = 0.0f;
+        // Never pass malformed high-byte sequences to TextRenderer, which requires strict UTF-8 input.
+        if (!(length == 1u && static_cast<unsigned char>(text[start]) >= 0x80u)) {
+            charWidth = textRenderer.measureText(text.substr(start, length), textScale).width;
+        }
+        if (visibleCodepointCount > 0u && accumulatedW + charWidth > clipContentW) {
+            break;
+        }
+        accumulatedW += charWidth;
+        ++visibleCodepointCount;
+        visibleStart = start;
+    }
+
     info.visibleText = text.substr(visibleStart);
 
     info.textX = static_cast<float>(info.clipX + 2);

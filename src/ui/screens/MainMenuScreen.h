@@ -20,18 +20,19 @@ public:
     std::function<void()> onMultiplayerClicked;
     std::function<void(const std::string& address, int port)> onConnectClicked;
     std::function<void()> onQuitClicked;
+    std::function<void()> onLanguageChanged;
 
     void updateAnimations(float dt) override;
+    void refreshTexts();
+    [[nodiscard]] bool isMultiplayerPanelVisible() const;
+    void showMultiplayerPanel();
+    void hideMultiplayerPanel();
 
 protected:
     void buildUI(GameResources& resources, RhiDevice& rhiDevice) override;
     void onSceneEnter() override;
 
 private:
-    void refreshTexts();
-    void showMultiplayerPanel();
-    void hideMultiplayerPanel();
-
     UIImage* m_title = nullptr;
     UIButton* m_startButton = nullptr;
     UIButton* m_modelSceneButton = nullptr;
@@ -43,6 +44,7 @@ private:
     UIDropdown* m_langDropdown = nullptr;
 
     std::vector<std::string> m_langCodes;
+    bool m_multiplayerPanelVisible = false;
 
     // Title animation tweens
     Tween<float> m_titleY;

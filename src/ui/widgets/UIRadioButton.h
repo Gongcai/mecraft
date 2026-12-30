@@ -4,7 +4,6 @@
 #include <string>
 #include <vector>
 
-#include "renderer/rhi/RhiHandles.h"
 #include "../core/UIStyle.h"
 #include "../core/UIWidget.h"
 #include "../core/Tween.h"
@@ -63,18 +62,9 @@ private:
         Tween<float> selectTween;
     };
 
-    void initMesh();
-    void cleanupMesh();
     [[nodiscard]] int hitTestOption(float px, float py, const UIRenderContext& ctx) const;
     [[nodiscard]] UIRadioButtonStyle resolveBaseStyle(const UIRenderContext& ctx) const;
     [[nodiscard]] UIResolvedRadioButtonStyle resolveStyle(const UIRenderContext& ctx, bool hovered) const;
-
-    RhiDevice* m_rhiDevice = nullptr;
-    RhiBufferHandle m_vertexBuffer;
-    RhiShaderHandle m_vertexShader;
-    RhiShaderHandle m_fragmentShader;
-    RhiPipelineLayoutHandle m_pipelineLayout;
-    RhiPipelineHandle m_pipeline;
 
     std::vector<Option> m_options;
     int m_selectedIndex = -1;

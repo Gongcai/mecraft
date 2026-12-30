@@ -314,11 +314,23 @@ void HotbarControl::renderItemName(const UIRenderContext& context, const Invento
         alpha = std::clamp(alpha, 0.0f, 1.0f);
     }
 
-    // Position: centered above the hotbar
+    // Position: centered above the hotbar, clearing the survival HUD rows when visible.
     const float hotbarCenterX = screenW * 0.5f;
 
     const float textScale = 1.5f;
-    const float textY = HotbarLayout::kBottomMargin + HotbarLayout::kHeight + 6.0f;
+    constexpr float kHudRowBaseOffset = 4.0f;
+    constexpr float kHudRowHeight = 18.0f;
+    constexpr float kHudSecondRowHeight = 20.0f;
+    constexpr float kItemNameGap = 8.0f;
+
+    float textY = HotbarLayout::kBottomMargin + HotbarLayout::kHeight + kItemNameGap;
+    if (context.playerStats && context.playerStats->showSurvivalStats) {
+        textY = HotbarLayout::kBottomMargin + HotbarLayout::kHeight + kHudRowBaseOffset + kHudRowHeight +
+                kItemNameGap;
+        if (context.playerStats->armor > 0 || context.playerStats->eyesInWater) {
+            textY += kHudSecondRowHeight;
+        }
+    }
 
     const std::array<float, 4> textColor = {1.0f, 1.0f, 1.0f, alpha};
 

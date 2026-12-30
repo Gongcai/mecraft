@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
+#include <string_view>
 
 #include <nlohmann/json.hpp>
 
@@ -891,6 +893,40 @@ json toJson(const app::ControlSettings& s) {
     };
 }
 
+const char* guiScaleConfigName(const GUIScale scale) {
+    switch (scale) {
+    case GUIScale::Auto: return "auto";
+    case GUIScale::Small: return "small";
+    case GUIScale::Normal: return "normal";
+    case GUIScale::Large: return "large";
+    case GUIScale::ExtraLarge: return "extra_large";
+    }
+    std::abort();
+}
+
+std::optional<GUIScale> parseGuiScale(const std::string_view name) {
+    if (name == "auto") {
+        return GUIScale::Auto;
+    }
+    if (name == "small") {
+        return GUIScale::Small;
+    }
+    if (name == "normal") {
+        return GUIScale::Normal;
+    }
+    if (name == "large") {
+        return GUIScale::Large;
+    }
+    if (name == "extra_large") {
+        return GUIScale::ExtraLarge;
+    }
+    return std::nullopt;
+}
+
+bool isSupportedUiTheme(const std::string& themeName) {
+    return themeName == "dark" || themeName == "light";
+}
+
 } // namespace
 
 namespace app {
@@ -1098,6 +1134,72 @@ bool saveFullscreenEnabled(const bool enabled) {
         app = json::object();
     }
     app["fullscreenEnabled"] = enabled;
+    return writeSettingsFile(root);
+}
+
+GuiScaleSettingResult loadGuiScale() {
+    const json root = readSettingsFile();
+    const auto uiIt = root.find("ui");
+    if (uiIt == root.end()) {
+        return {};
+    }
+    if (!uiIt->is_object()) {
+        return {false, std::nullopt};
+    }
+    const auto scaleIt = uiIt->find("guiScale");
+    if (scaleIt == uiIt->end()) {
+        return {};
+    }
+    if (!scaleIt->is_string()) {
+        return {false, std::nullopt};
+    }
+    const std::optional<GUIScale> scale = parseGuiScale(scaleIt->get<std::string>());
+    return {scale.has_value(), scale};
+}
+
+UiThemeSettingResult loadUiTheme() {
+    const json root = readSettingsFile();
+    const auto uiIt = root.find("ui");
+    if (uiIt == root.end()) {
+        return {};
+    }
+    if (!uiIt->is_object()) {
+        return {false, std::nullopt};
+    }
+    const auto themeIt = uiIt->find("theme");
+    if (themeIt == uiIt->end()) {
+        return {};
+    }
+    if (!themeIt->is_string()) {
+        return {false, std::nullopt};
+    }
+    const std::string theme = themeIt->get<std::string>();
+    if (!isSupportedUiTheme(theme)) {
+        return {false, std::nullopt};
+    }
+    return {true, theme};
+}
+
+bool saveGuiScale(const GUIScale scale) {
+    json root = readSettingsFile();
+    json& ui = root["ui"];
+    if (!ui.is_object()) {
+        ui = json::object();
+    }
+    ui["guiScale"] = guiScaleConfigName(scale);
+    return writeSettingsFile(root);
+}
+
+bool saveUiTheme(const std::string& themeName) {
+    if (!isSupportedUiTheme(themeName)) {
+        return false;
+    }
+    json root = readSettingsFile();
+    json& ui = root["ui"];
+    if (!ui.is_object()) {
+        ui = json::object();
+    }
+    ui["theme"] = themeName;
     return writeSettingsFile(root);
 }
 

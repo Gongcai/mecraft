@@ -4,13 +4,9 @@
 #include <glm/vec4.hpp>
 
 #include "../core/UITheme.h"
+#include "../core/UIPrimitives.h"
 #include "../font/TextRenderer.h"
 #include "../../resource/GameResources.h"
-#include "../../renderer/rhi/RhiCommandList.h"
-#include "../../renderer/rhi/RhiDevice.h"
-#include "../../renderer/rhi/RhiShaderSourceLoader.h"
-
-#include <cstdlib>
 
 UIRadioButtonGroup::UIRadioButtonGroup() {
     interactive = true;
@@ -24,74 +20,10 @@ UIRadioButtonGroup::~UIRadioButtonGroup() {
 }
 
 void UIRadioButtonGroup::init(GameResources& resources, RhiDevice& rhiDevice) {
-    m_rhiDevice = &rhiDevice;
-    const auto vertexSource = renderer::rhi::loadShaderSource("assets/shaders/ui_capsule_rhi.vert");
-    const auto fragmentSource = renderer::rhi::loadShaderSource("assets/shaders/ui_capsule_rhi.frag");
-    if (!vertexSource || !fragmentSource)
-        std::abort();
-
-    RhiShaderDesc shaderDesc;
-    shaderDesc.debugName = "UiRadioButton.Vertex";
-    shaderDesc.stage = RhiShaderStage::Vertex;
-    shaderDesc.source = vertexSource->c_str();
-    shaderDesc.sourceSize = vertexSource->size();
-    m_vertexShader = m_rhiDevice->createShader(shaderDesc);
-    shaderDesc.debugName = "UiRadioButton.Fragment";
-    shaderDesc.stage = RhiShaderStage::Fragment;
-    shaderDesc.source = fragmentSource->c_str();
-    shaderDesc.sourceSize = fragmentSource->size();
-    m_fragmentShader = m_rhiDevice->createShader(shaderDesc);
-
-    RhiPipelineLayoutDesc layoutDesc;
-    layoutDesc.debugName = "UiRadioButton.PipelineLayout";
-    layoutDesc.pushConstantBytes = 48u;
-    layoutDesc.pushConstantStages = rhiFlag(RhiShaderStage::Vertex) | rhiFlag(RhiShaderStage::Fragment);
-    m_pipelineLayout = m_rhiDevice->createPipelineLayout(layoutDesc);
-
-    RhiGraphicsPipelineDesc pipelineDesc;
-    pipelineDesc.debugName = "UiRadioButton.Pipeline";
-    pipelineDesc.vertexShader = m_vertexShader;
-    pipelineDesc.fragmentShader = m_fragmentShader;
-    pipelineDesc.layout = m_pipelineLayout;
-    pipelineDesc.vertexInput.bindings.push_back({0u, sizeof(float) * 2u, RhiVertexInputRate::Vertex});
-    pipelineDesc.vertexInput.attributes.push_back({0u, 0u, RhiVertexFormat::Float2, 0u});
-    pipelineDesc.raster.cullMode = RhiCullMode::None;
-    pipelineDesc.depthStencil.depthTestEnabled = false;
-    pipelineDesc.depthStencil.depthWriteEnabled = false;
-    pipelineDesc.colorFormats.push_back(m_rhiDevice->swapchainColorFormat());
-    pipelineDesc.depthFormat = m_rhiDevice->swapchainDepthStencilFormat();
-    RhiBlendAttachmentState blend;
-    blend.blendEnabled = true;
-    blend.srcColor = RhiBlendFactor::SrcAlpha;
-    blend.dstColor = RhiBlendFactor::OneMinusSrcAlpha;
-    blend.srcAlpha = RhiBlendFactor::One;
-    blend.dstAlpha = RhiBlendFactor::OneMinusSrcAlpha;
-    pipelineDesc.blend.attachments.push_back(blend);
-    m_pipeline = m_rhiDevice->createGraphicsPipeline(pipelineDesc);
-    if (!m_vertexShader.isValid() || !m_fragmentShader.isValid() || !m_pipelineLayout.isValid() ||
-        !m_pipeline.isValid())
-        std::abort();
-    initMesh();
     UIWidget::init(resources, rhiDevice);
 }
 
 void UIRadioButtonGroup::shutdown() {
-    cleanupMesh();
-    if (m_rhiDevice != nullptr) {
-        if (m_pipeline.isValid())
-            m_rhiDevice->destroyPipeline(m_pipeline);
-        if (m_pipelineLayout.isValid())
-            m_rhiDevice->destroyPipelineLayout(m_pipelineLayout);
-        if (m_fragmentShader.isValid())
-            m_rhiDevice->destroyShader(m_fragmentShader);
-        if (m_vertexShader.isValid())
-            m_rhiDevice->destroyShader(m_vertexShader);
-    }
-    m_pipeline = {};
-    m_pipelineLayout = {};
-    m_fragmentShader = {};
-    m_vertexShader = {};
-    m_rhiDevice = nullptr;
     UIWidget::shutdown();
 }
 
@@ -145,27 +77,6 @@ void UIRadioButtonGroup::updateAnimations(float dt) {
     UIWidget::updateAnimations(dt);
 }
 
-void UIRadioButtonGroup::initMesh() {
-    constexpr float vertices[] = {0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
-    RhiBufferDesc desc;
-    desc.debugName = "UiRadioButton.VertexBuffer";
-    desc.size = sizeof(vertices);
-    desc.usage = rhiFlag(RhiBufferUsage::Vertex) | rhiFlag(RhiBufferUsage::TransferDst);
-    desc.memoryUsage = RhiMemoryUsage::GpuOnly;
-    desc.initialState = RhiResourceState::VertexBuffer;
-    desc.memoryCategory = RhiMemoryCategory::Geometry;
-    m_vertexBuffer = m_rhiDevice->createBuffer(desc, vertices, sizeof(vertices));
-    if (!m_vertexBuffer.isValid())
-        std::abort();
-}
-
-void UIRadioButtonGroup::cleanupMesh() {
-    if (m_rhiDevice != nullptr && m_vertexBuffer.isValid()) {
-        m_rhiDevice->destroyBuffer(m_vertexBuffer);
-    }
-    m_vertexBuffer = {};
-}
-
 int UIRadioButtonGroup::hitTestOption(float px, float py, const UIRenderContext& ctx) const {
     const float ax = getAbsoluteX(ctx);
     const float ay = getAbsoluteY(ctx);
@@ -193,7 +104,8 @@ void UIRadioButtonGroup::renderSelf(const UIRenderContext& ctx) const {
     if (m_options.empty())
         return;
     const bool record = ctx.phase == UIRenderPhase::Record;
-    if (record && (ctx.commandList == nullptr || !m_pipeline.isValid() || !m_vertexBuffer.isValid()))
+    if (record &&
+        (ctx.commandList == nullptr || !ctx.panelQuadVertexBuffer.isValid() || !ctx.panelCapsulePipeline.isValid()))
         return;
 
     const UIResolvedRadioButtonStyle baseResolved = resolveStyle(ctx, false);
@@ -204,9 +116,6 @@ void UIRadioButtonGroup::renderSelf(const UIRenderContext& ctx) const {
     const float ay = getAbsoluteY(ctx);
 
     if (record) {
-        ctx.commandList->setGraphicsPipeline(m_pipeline);
-        ctx.commandList->setVertexBuffer(0u, m_vertexBuffer, 0u);
-
         for (int i = 0; i < static_cast<int>(m_options.size()); ++i) {
             const Option& opt = m_options[i];
             const UIResolvedRadioButtonStyle resolved = resolveStyle(ctx, opt.hovered);
@@ -219,19 +128,7 @@ void UIRadioButtonGroup::renderSelf(const UIRenderContext& ctx) const {
             auto drawCircle = [&](const float radius, Color circleColor) {
                 const float diameter = radius * 2.0f;
                 circleColor[3] *= alpha;
-                struct PushConstants {
-                    glm::vec4 screenRect;
-                    glm::vec4 rectRadius;
-                    glm::vec4 color;
-                };
-                const PushConstants pushConstants{
-                    glm::vec4(static_cast<float>(ctx.uiWidth), static_cast<float>(ctx.uiHeight), cx - radius,
-                              cy - radius),
-                    glm::vec4(diameter, diameter, radius, 0.0f),
-                    glm::vec4(circleColor[0], circleColor[1], circleColor[2], circleColor[3])};
-                ctx.commandList->pushConstants(&pushConstants, sizeof(pushConstants),
-                                               rhiFlag(RhiShaderStage::Vertex) | rhiFlag(RhiShaderStage::Fragment));
-                ctx.commandList->draw(6u, 1u, 0u, 0u);
+                ui::drawRoundedRect(ctx, cx - radius, cy - radius, diameter, diameter, radius, circleColor);
             };
 
             const Color oc = resolved.outer;

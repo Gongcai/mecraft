@@ -19,6 +19,7 @@ void MainMenuScreen::buildUI(GameResources& resources, RhiDevice& rhiDevice) {
     m_addressInput = nullptr;
     m_langDropdown = nullptr;
     m_langCodes.clear();
+    m_multiplayerPanelVisible = false;
 
     // Title image
     auto title = std::make_unique<UIImage>();
@@ -44,7 +45,7 @@ void MainMenuScreen::buildUI(GameResources& resources, RhiDevice& rhiDevice) {
     m_startButton = startBtn.get();
 
     auto modelSceneBtn = std::make_unique<UIButton>();
-    modelSceneBtn->setText(getLocaleManager()->tr("model_scene"));
+    modelSceneBtn->setText(getLocaleManager() ? getLocaleManager()->tr("model_scene") : "MODEL SCENE");
     modelSceneBtn->setTextScale(2.0f);
     modelSceneBtn->width = 300.0f;
     modelSceneBtn->height = 48.0f;
@@ -98,7 +99,7 @@ void MainMenuScreen::buildUI(GameResources& resources, RhiDevice& rhiDevice) {
 
     // Connect button
     auto connectBtn = std::make_unique<UIButton>();
-    connectBtn->setText("CONNECT");
+    connectBtn->setText(getLocaleManager() ? getLocaleManager()->tr("connect") : "CONNECT");
     connectBtn->setTextScale(2.0f);
     connectBtn->width = 300.0f;
     connectBtn->height = 48.0f;
@@ -128,7 +129,7 @@ void MainMenuScreen::buildUI(GameResources& resources, RhiDevice& rhiDevice) {
 
     // Back button (return from multiplayer panel)
     auto backBtn = std::make_unique<UIButton>();
-    backBtn->setText("BACK");
+    backBtn->setText(getLocaleManager() ? getLocaleManager()->tr("back") : "BACK");
     backBtn->setTextScale(2.0f);
     backBtn->width = 300.0f;
     backBtn->height = 48.0f;
@@ -169,6 +170,8 @@ void MainMenuScreen::buildUI(GameResources& resources, RhiDevice& rhiDevice) {
             const_cast<LocaleManager*>(getLocaleManager())->setLanguage(m_langCodes[idx]);
             const_cast<LocaleManager*>(getLocaleManager())->saveSettings();
             refreshTexts();
+            if (onLanguageChanged)
+                onLanguageChanged();
         }
     });
     m_langDropdown = langDropdown.get();
@@ -200,6 +203,14 @@ void MainMenuScreen::refreshTexts() {
         m_multiplayerButton->setText(getLocaleManager()->tr("multiplayer"));
     if (m_quitButton)
         m_quitButton->setText(getLocaleManager()->tr("quit"));
+    if (m_connectButton)
+        m_connectButton->setText(getLocaleManager()->tr("connect"));
+    if (m_backButton)
+        m_backButton->setText(getLocaleManager()->tr("back"));
+}
+
+bool MainMenuScreen::isMultiplayerPanelVisible() const {
+    return m_multiplayerPanelVisible;
 }
 
 void MainMenuScreen::showMultiplayerPanel() {
@@ -219,6 +230,7 @@ void MainMenuScreen::showMultiplayerPanel() {
         m_connectButton->visible = true;
     if (m_backButton)
         m_backButton->visible = true;
+    m_multiplayerPanelVisible = true;
 }
 
 void MainMenuScreen::hideMultiplayerPanel() {
@@ -238,6 +250,7 @@ void MainMenuScreen::hideMultiplayerPanel() {
         m_connectButton->visible = false;
     if (m_backButton)
         m_backButton->visible = false;
+    m_multiplayerPanelVisible = false;
 }
 
 void MainMenuScreen::onSceneEnter() {

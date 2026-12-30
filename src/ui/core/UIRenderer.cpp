@@ -10,6 +10,7 @@
 #include "engine/platform/Time.h"
 #include "engine/input/InputManager.h"
 #include "../../player/Inventory.h"
+#include "../../locale/LocaleManager.h"
 #include "../../resource/GameResources.h"
 #include "../../renderer/rhi/RhiCommandList.h"
 #include "../../renderer/rhi/RhiCommandListPool.h"
@@ -687,6 +688,19 @@ void UIRenderer::renderControls(const UIRenderContext& context) {
 }
 
 void UIRenderer::renderDeathOverlay(const UIRenderContext& context) {
+    const auto localize = [&context](const char* key, const char* fallback) -> std::string {
+        if (context.localeManager == nullptr) {
+            return std::string(fallback);
+        }
+        const std::string& translated = context.localeManager->tr(key);
+        if (translated.empty() || translated == key) {
+            return std::string(fallback);
+        }
+        return translated;
+    };
+    m_deathTitle.setText(localize("you_died", "You died"));
+    m_deathPrompt.setText(localize("press_r_to_respawn", "Press R to respawn"));
+
     m_deathBackdrop.anchor = Anchor::BottomLeft;
     m_deathBackdrop.anchorOffsetX = 0.0f;
     m_deathBackdrop.anchorOffsetY = 0.0f;
@@ -739,6 +753,8 @@ void UIRenderer::initPanelRhiResources(RhiDevice& rhiDevice) {
         renderer::rhi::loadShaderSource("assets/shaders/ui_capsule_rhi.vert");
     const std::optional<std::string> solidFragmentSource =
         renderer::rhi::loadShaderSource("assets/shaders/ui_color_rhi.frag");
+    const std::optional<std::string> capsuleFragmentSource =
+        renderer::rhi::loadShaderSource("assets/shaders/ui_capsule_rhi.frag");
     const std::optional<std::string> glassVertexSource =
         renderer::rhi::loadShaderSource("assets/shaders/ui_glass_rhi.vert");
     const std::optional<std::string> glassFragmentSource =
@@ -747,8 +763,8 @@ void UIRenderer::initPanelRhiResources(RhiDevice& rhiDevice) {
         renderer::rhi::loadShaderSource("assets/shaders/ui_image_rhi.vert");
     const std::optional<std::string> imageFragmentSource =
         renderer::rhi::loadShaderSource("assets/shaders/ui_image_rhi.frag");
-    if (!solidVertexSource || !solidFragmentSource || !glassVertexSource || !glassFragmentSource ||
-        !imageVertexSource || !imageFragmentSource) {
+    if (!solidVertexSource || !solidFragmentSource || !capsuleFragmentSource || !glassVertexSource ||
+        !glassFragmentSource || !imageVertexSource || !imageFragmentSource) {
         std::abort();
     }
 
@@ -762,6 +778,8 @@ void UIRenderer::initPanelRhiResources(RhiDevice& rhiDevice) {
     };
     m_panelSolidVertexShader = createShader("UiPanel.SolidVertex", RhiShaderStage::Vertex, *solidVertexSource);
     m_panelSolidFragmentShader = createShader("UiPanel.SolidFragment", RhiShaderStage::Fragment, *solidFragmentSource);
+    m_panelCapsuleFragmentShader =
+        createShader("UiPanel.CapsuleFragment", RhiShaderStage::Fragment, *capsuleFragmentSource);
     m_panelGlassVertexShader = createShader("UiPanel.GlassVertex", RhiShaderStage::Vertex, *glassVertexSource);
     m_panelGlassFragmentShader = createShader("UiPanel.GlassFragment", RhiShaderStage::Fragment, *glassFragmentSource);
     m_imageTextureVertexShader = createShader("UiImage.TextureVertex", RhiShaderStage::Vertex, *imageVertexSource);
@@ -837,18 +855,22 @@ void UIRenderer::initPanelRhiResources(RhiDevice& rhiDevice) {
     };
     m_panelSolidPipeline = createPipeline("UiPanel.SolidPipeline", m_panelSolidVertexShader, m_panelSolidFragmentShader,
                                           m_panelSolidPipelineLayout);
+    m_panelCapsulePipeline = createPipeline("UiPanel.CapsulePipeline", m_panelSolidVertexShader,
+                                            m_panelCapsuleFragmentShader, m_panelSolidPipelineLayout);
     m_panelGlassPipeline = createPipeline("UiPanel.GlassPipeline", m_panelGlassVertexShader, m_panelGlassFragmentShader,
                                           m_panelGlassPipelineLayout);
     m_imageTexturePipeline = createPipeline("UiImage.TexturePipeline", m_imageTextureVertexShader,
                                             m_imageTextureFragmentShader, m_imageTexturePipelineLayout);
 
     if (!m_panelQuadVertexBuffer.isValid() || !m_panelSolidVertexShader.isValid() ||
-        !m_panelSolidFragmentShader.isValid() || !m_panelGlassVertexShader.isValid() ||
-        !m_panelGlassFragmentShader.isValid() || !m_imageTextureVertexShader.isValid() ||
-        !m_imageTextureFragmentShader.isValid() || !m_panelGlassSampler.isValid() || !m_imageTextureSampler.isValid() ||
+        !m_panelSolidFragmentShader.isValid() || !m_panelCapsuleFragmentShader.isValid() ||
+        !m_panelGlassVertexShader.isValid() || !m_panelGlassFragmentShader.isValid() ||
+        !m_imageTextureVertexShader.isValid() || !m_imageTextureFragmentShader.isValid() ||
+        !m_panelGlassSampler.isValid() || !m_imageTextureSampler.isValid() ||
         !m_panelGlassBindGroupLayout.isValid() || !m_imageTextureBindGroupLayout.isValid() ||
         !m_panelSolidPipelineLayout.isValid() || !m_panelGlassPipelineLayout.isValid() ||
-        !m_imageTexturePipelineLayout.isValid() || !m_panelSolidPipeline.isValid() || !m_panelGlassPipeline.isValid() ||
+        !m_imageTexturePipelineLayout.isValid() || !m_panelSolidPipeline.isValid() ||
+        !m_panelCapsulePipeline.isValid() || !m_panelGlassPipeline.isValid() ||
         !m_imageTexturePipeline.isValid()) {
         std::abort();
     }
@@ -862,6 +884,8 @@ void UIRenderer::destroyPanelRhiResources() {
             m_panelRhiDevice->destroyPipeline(m_imageTexturePipeline);
         if (m_panelGlassPipeline.isValid())
             m_panelRhiDevice->destroyPipeline(m_panelGlassPipeline);
+        if (m_panelCapsulePipeline.isValid())
+            m_panelRhiDevice->destroyPipeline(m_panelCapsulePipeline);
         if (m_panelSolidPipeline.isValid())
             m_panelRhiDevice->destroyPipeline(m_panelSolidPipeline);
         if (m_imageTexturePipelineLayout.isValid())
@@ -884,6 +908,8 @@ void UIRenderer::destroyPanelRhiResources() {
             m_panelRhiDevice->destroyShader(m_imageTextureVertexShader);
         if (m_panelGlassFragmentShader.isValid())
             m_panelRhiDevice->destroyShader(m_panelGlassFragmentShader);
+        if (m_panelCapsuleFragmentShader.isValid())
+            m_panelRhiDevice->destroyShader(m_panelCapsuleFragmentShader);
         if (m_panelGlassVertexShader.isValid())
             m_panelRhiDevice->destroyShader(m_panelGlassVertexShader);
         if (m_panelSolidFragmentShader.isValid())
@@ -895,6 +921,7 @@ void UIRenderer::destroyPanelRhiResources() {
     }
     m_imageTexturePipeline = {};
     m_panelGlassPipeline = {};
+    m_panelCapsulePipeline = {};
     m_panelSolidPipeline = {};
     m_imageTexturePipelineLayout = {};
     m_panelGlassPipelineLayout = {};
@@ -906,6 +933,7 @@ void UIRenderer::destroyPanelRhiResources() {
     m_imageTextureFragmentShader = {};
     m_imageTextureVertexShader = {};
     m_panelGlassFragmentShader = {};
+    m_panelCapsuleFragmentShader = {};
     m_panelGlassVertexShader = {};
     m_panelSolidFragmentShader = {};
     m_panelSolidVertexShader = {};
@@ -998,6 +1026,7 @@ void UIRenderer::destroyPanelGlassBindGroup() const {
 void UIRenderer::populatePanelRhiContext(UIRenderContext& context) const {
     context.panelQuadVertexBuffer = m_panelQuadVertexBuffer;
     context.panelSolidPipeline = m_panelSolidPipeline;
+    context.panelCapsulePipeline = m_panelCapsulePipeline;
     context.panelGlassPipeline = m_panelGlassPipeline;
     context.panelGlassBindGroup = m_panelGlassBindGroup;
     context.imageTexturePipeline = m_imageTexturePipeline;

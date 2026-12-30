@@ -15,6 +15,7 @@
 #endif
 #include "../save/SaveManager.h"
 #include "../net/ENetTransport.h"
+#include "../ui/core/UIThemePresets.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -473,6 +474,12 @@ bool GameManager::init(int width, int height, const char* title, AppLaunchOption
     m_audioEngine.init();
     m_bgmSystem.init(m_audioEngine);
     m_uiRenderer.init(m_resources, *m_rhiDevice, *m_commandListPool);
+    if (const app::GuiScaleSettingResult guiScale = app::loadGuiScale(); guiScale.isValid && guiScale.scale) {
+        m_uiRenderer.setGUIScale(*guiScale.scale);
+    }
+    if (const app::UiThemeSettingResult uiTheme = app::loadUiTheme(); uiTheme.isValid && uiTheme.theme) {
+        m_uiRenderer.setTheme(*uiTheme.theme == "light" ? UIThemePresets::light() : UIThemePresets::dark());
+    }
     m_localeManager.loadSettings();
     m_uiRenderer.setLocaleManager(&m_localeManager);
     if (!net::ENetTransport::initialize()) {

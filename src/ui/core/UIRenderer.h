@@ -243,6 +243,7 @@ private:
     RhiBufferHandle m_panelQuadVertexBuffer;
     RhiShaderHandle m_panelSolidVertexShader;
     RhiShaderHandle m_panelSolidFragmentShader;
+    RhiShaderHandle m_panelCapsuleFragmentShader;
     RhiShaderHandle m_panelGlassVertexShader;
     RhiShaderHandle m_panelGlassFragmentShader;
     RhiShaderHandle m_imageTextureVertexShader;
@@ -253,6 +254,7 @@ private:
     RhiPipelineLayoutHandle m_panelGlassPipelineLayout;
     RhiPipelineLayoutHandle m_imageTexturePipelineLayout;
     RhiPipelineHandle m_panelSolidPipeline;
+    RhiPipelineHandle m_panelCapsulePipeline;
     RhiPipelineHandle m_panelGlassPipeline;
     RhiPipelineHandle m_imageTexturePipeline;
     RhiSamplerHandle m_panelGlassSampler;
