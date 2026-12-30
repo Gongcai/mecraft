@@ -12,6 +12,7 @@
 /.vs/
 /.idea/
 /.qoder/
+/.commandcode/
 /lighting-system-readme.md
 /build/
 /build/CMakeFiles/
