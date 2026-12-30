@@ -342,11 +342,6 @@ bool RtgiTracePass::ensureCounterBindGroup(RhiDevice& rhiDevice, const RhiTextur
     if (m_counterBindGroup.isValid() && sameHandle(m_boundCounterValidationView, validationView)) {
         return true;
     }
-    if (m_counterBindGroup.isValid()) {
-        rhiDevice.waitIdle();
-        rhiDevice.destroyBindGroup(m_counterBindGroup);
-        m_counterBindGroup = {};
-    }
 
     RhiBindGroupDesc desc;
     desc.layout = m_counterBindGroupLayout;
@@ -359,11 +354,20 @@ bool RtgiTracePass::ensureCounterBindGroup(RhiDevice& rhiDevice, const RhiTextur
     counterEntry.resource.buffer = {m_counterBuffer, 0u,
                                     sizeof(uint32_t) * renderer::contracts::kRtgiTraceCounterWordCount};
     desc.entries.push_back(counterEntry);
-    m_counterBindGroup = rhiDevice.createBindGroup(desc);
-    if (!m_counterBindGroup.isValid()) {
+
+    // Allocate a fresh immutable descriptor set and retire the prior handle
+    // through deferred RHI destruction so in-flight counter dispatches finish
+    // reading the old set without stalling the pipeline via waitIdle().
+    const RhiBindGroupHandle newBindGroup = rhiDevice.createBindGroup(desc);
+    if (!newBindGroup.isValid()) {
         return false;
     }
+    const RhiBindGroupHandle previousBindGroup = m_counterBindGroup;
+    m_counterBindGroup = newBindGroup;
     m_boundCounterValidationView = validationView;
+    if (previousBindGroup.isValid()) {
+        rhiDevice.destroyBindGroup(previousBindGroup);
+    }
     return true;
 }
 
@@ -644,57 +648,30 @@ bool RtgiTracePass::ensurePipeline(RhiDevice& rhiDevice, const RhiBindGroupLayou
         return reject("RTGI trace sampler, uniform buffer, or counter buffers could not be created");
     }
 
+    // All 18 trace bindings are populated at bind-group creation time and never
+    // mutated in place; recreating immutable descriptor sets on view/TLAS
+    // changes avoids update-after-bind layout flags and waitIdle() stalls.
     RhiBindGroupLayoutDesc traceLayoutDesc;
     traceLayoutDesc.debugName = "RTGI.Trace.BindGroupLayout";
-    const RhiCapabilities& capabilities = rhiDevice.capabilities();
-    const RhiBindingFlags partiallyBoundAndUnused =
-        rhiFlag(RhiBindingFlag::PartiallyBound) | rhiFlag(RhiBindingFlag::UpdateUnusedWhilePending);
-    const auto traceBindingFlags = [&](const RhiBindingType type) {
-        bool updateAfterBind = false;
-        switch (type) {
-        case RhiBindingType::UniformBuffer:
-            updateAfterBind = capabilities.descriptorBindingUniformBufferUpdateAfterBind;
-            break;
-        case RhiBindingType::StorageBuffer:
-            updateAfterBind = capabilities.descriptorBindingStorageBufferUpdateAfterBind;
-            break;
-        case RhiBindingType::StorageTexture:
-            updateAfterBind = capabilities.descriptorBindingStorageImageUpdateAfterBind;
-            break;
-        case RhiBindingType::CombinedTextureSampler:
-        case RhiBindingType::SampledTexture:
-            updateAfterBind = capabilities.descriptorBindingSampledImageUpdateAfterBind;
-            break;
-        default: break;
-        }
-        return partiallyBoundAndUnused | (updateAfterBind ? rhiFlag(RhiBindingFlag::UpdateAfterBind) : 0u);
-    };
     for (uint32_t binding = 0u; binding < 4u; ++binding) {
-        traceLayoutDesc.entries.push_back({binding, RhiBindingType::CombinedTextureSampler,
-                                           rhiFlag(RhiShaderStage::Compute), 1u,
-                                           traceBindingFlags(RhiBindingType::CombinedTextureSampler)});
+        traceLayoutDesc.entries.push_back(
+            {binding, RhiBindingType::CombinedTextureSampler, rhiFlag(RhiShaderStage::Compute), 1u});
     }
-    traceLayoutDesc.entries.push_back({4u, RhiBindingType::StorageTexture, rhiFlag(RhiShaderStage::Compute), 1u,
-                                       traceBindingFlags(RhiBindingType::StorageTexture)});
-    traceLayoutDesc.entries.push_back({5u, RhiBindingType::StorageTexture, rhiFlag(RhiShaderStage::Compute), 1u,
-                                       traceBindingFlags(RhiBindingType::StorageTexture)});
-    traceLayoutDesc.entries.push_back({6u, RhiBindingType::StorageBuffer, rhiFlag(RhiShaderStage::Compute), 1u,
-                                       traceBindingFlags(RhiBindingType::StorageBuffer)});
-    traceLayoutDesc.entries.push_back({7u, RhiBindingType::CombinedTextureSampler, rhiFlag(RhiShaderStage::Compute), 1u,
-                                       traceBindingFlags(RhiBindingType::CombinedTextureSampler)});
+    traceLayoutDesc.entries.push_back({4u, RhiBindingType::StorageTexture, rhiFlag(RhiShaderStage::Compute), 1u});
+    traceLayoutDesc.entries.push_back({5u, RhiBindingType::StorageTexture, rhiFlag(RhiShaderStage::Compute), 1u});
+    traceLayoutDesc.entries.push_back({6u, RhiBindingType::StorageBuffer, rhiFlag(RhiShaderStage::Compute), 1u});
+    traceLayoutDesc.entries.push_back(
+        {7u, RhiBindingType::CombinedTextureSampler, rhiFlag(RhiShaderStage::Compute), 1u});
     for (uint32_t binding = 8u; binding <= 10u; ++binding) {
-        traceLayoutDesc.entries.push_back({binding, RhiBindingType::StorageBuffer, rhiFlag(RhiShaderStage::Compute), 1u,
-                                           traceBindingFlags(RhiBindingType::StorageBuffer)});
+        traceLayoutDesc.entries.push_back({binding, RhiBindingType::StorageBuffer, rhiFlag(RhiShaderStage::Compute), 1u});
     }
     for (uint32_t binding = 11u; binding <= 15u; ++binding) {
-        traceLayoutDesc.entries.push_back({binding, RhiBindingType::CombinedTextureSampler,
-                                           rhiFlag(RhiShaderStage::Compute), 1u,
-                                           traceBindingFlags(RhiBindingType::CombinedTextureSampler)});
+        traceLayoutDesc.entries.push_back(
+            {binding, RhiBindingType::CombinedTextureSampler, rhiFlag(RhiShaderStage::Compute), 1u});
     }
-    traceLayoutDesc.entries.push_back({16u, RhiBindingType::UniformBuffer, rhiFlag(RhiShaderStage::Compute), 1u,
-                                       traceBindingFlags(RhiBindingType::UniformBuffer)});
-    traceLayoutDesc.entries.push_back({17u, RhiBindingType::CombinedTextureSampler, rhiFlag(RhiShaderStage::Compute),
-                                       1u, traceBindingFlags(RhiBindingType::CombinedTextureSampler)});
+    traceLayoutDesc.entries.push_back({16u, RhiBindingType::UniformBuffer, rhiFlag(RhiShaderStage::Compute), 1u});
+    traceLayoutDesc.entries.push_back(
+        {17u, RhiBindingType::CombinedTextureSampler, rhiFlag(RhiShaderStage::Compute), 1u});
     m_traceBindGroupLayout = rhiDevice.createBindGroupLayout(traceLayoutDesc);
     if (!m_traceBindGroupLayout.isValid()) {
         destroyRhiResources();
@@ -881,55 +858,21 @@ bool RtgiTracePass::ensureBindGroup(RhiDevice& rhiDevice, const TraceViews& view
     voxelLightEntry.binding = 17u;
     voxelLightEntry.resource.combinedTextureSampler = {views.voxelLight, m_sampler};
     bindGroupDesc.entries.push_back(voxelLightEntry);
-    const RhiBindGroupHandle previousBindGroup = m_traceBindGroup;
-    if (previousBindGroup.isValid()) {
-        // Keep one descriptor set across TLAS and transient-view generations.
-        // This avoids descriptor-pool churn and is legal after the previous
-        // frame has been made idle; the layout flags also cover executable
-        // command lists retained by the command-list pool.
-        rhiDevice.waitIdle();
-        std::vector<RhiBindingResource> resources;
-        resources.reserve(bindGroupDesc.entries.size());
-        for (const RhiBindGroupEntry& entry : bindGroupDesc.entries) {
-            resources.push_back(entry.resource);
-        }
-        std::vector<RhiBindGroupUpdate> updates;
-        updates.reserve(bindGroupDesc.entries.size());
-        for (size_t index = 0u; index < bindGroupDesc.entries.size(); ++index) {
-            updates.push_back({previousBindGroup, bindGroupDesc.entries[index].binding,
-                               bindGroupDesc.entries[index].arrayElement, &resources[index], 1u});
-        }
-        if (rhiDevice.updateBindGroups(updates.data(), static_cast<uint32_t>(updates.size()))) {
-            m_boundViews = boundViews;
-            m_boundSceneBuffers = boundSceneBuffers;
-            m_boundSceneBufferBytes = boundSceneBufferBytes;
-            return true;
-        }
-
-        // The update can be rejected for a lifecycle or resource-contract
-        // reason. Once the device is idle, the old descriptor set is no
-        // longer needed and must be released before allocating its replacement;
-        // otherwise a finite descriptor pool can remain exhausted forever.
-        rhiDevice.destroyBindGroup(previousBindGroup);
-        m_traceBindGroup = {};
-    }
-    RhiBindGroupHandle newBindGroup = rhiDevice.createBindGroup(bindGroupDesc);
-    if (!newBindGroup.isValid()) {
-        // Scene/TLAS revisions can arrive while descriptor allocations from the
-        // previous frame are still being reclaimed. Retry after the idle point.
-        rhiDevice.waitIdle();
-        newBindGroup = rhiDevice.createBindGroup(bindGroupDesc);
-    }
+    // Allocate a fresh immutable descriptor set and retire the previous handle
+    // through deferred RHI destruction (keyed by its lastUseSequence) so
+    // in-flight submissions finish safely without stalling on waitIdle().
+    const RhiBindGroupHandle newBindGroup = rhiDevice.createBindGroup(bindGroupDesc);
     if (!newBindGroup.isValid()) {
         return reject("RHI rejected RTGI bind group creation");
     }
-    if (previousBindGroup.isValid()) {
-        rhiDevice.destroyBindGroup(previousBindGroup);
-    }
+    const RhiBindGroupHandle previousBindGroup = m_traceBindGroup;
     m_traceBindGroup = newBindGroup;
     m_boundViews = boundViews;
     m_boundSceneBuffers = boundSceneBuffers;
     m_boundSceneBufferBytes = boundSceneBufferBytes;
+    if (previousBindGroup.isValid()) {
+        rhiDevice.destroyBindGroup(previousBindGroup);
+    }
     return true;
 }
 

@@ -61,6 +61,9 @@ IMGUI_IMPL_API void     ImGui_ImplGlfw_ScrollCallback(GLFWwindow* window, double
 IMGUI_IMPL_API void     ImGui_ImplGlfw_KeyCallback(GLFWwindow* window, int key, int scancode, int action, int mods);
 IMGUI_IMPL_API void     ImGui_ImplGlfw_CharCallback(GLFWwindow* window, unsigned int c);
 IMGUI_IMPL_API void     ImGui_ImplGlfw_MonitorCallback(GLFWmonitor* monitor, int event);
+IMGUI_IMPL_API void     ImGui_ImplGlfw_WindowSizeCallback(GLFWwindow* window, int width, int height);
+IMGUI_IMPL_API void     ImGui_ImplGlfw_FramebufferSizeCallback(GLFWwindow* window, int width, int height);
+IMGUI_IMPL_API void     ImGui_ImplGlfw_WindowIconifyCallback(GLFWwindow* window, int iconified);
 
 // GLFW helpers
 IMGUI_IMPL_API void     ImGui_ImplGlfw_Sleep(int milliseconds);

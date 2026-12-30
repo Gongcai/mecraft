@@ -170,9 +170,21 @@ private:
                                    uint64_t sceneTlasRevision);
     [[nodiscard]] bool ensurePipeline(RhiDevice& rhiDevice, RhiBindGroupLayoutHandle globalBindlessLayout,
                                       RhiBindGroupLayoutHandle lightingLayout);
+    /// Ensures the immutable trace descriptor set matches the current frame's views and Scene TLAS buffers.
+    /// Allocates a replacement bind group on change and retires the prior handle via deferred RHI destruction
+    /// so in-flight GPU work finishes without CPU/GPU idle stalls.
+    /// @param rhiDevice Active Vulkan RHI device.
+    /// @param views Current frame's G-buffer, material, sky, and trace output texture views.
+    /// @param sceneBuffers Active Scene TLAS storage buffer handles and byte sizes.
+    /// @return True when m_traceBindGroup is valid and bound to the requested resources.
     [[nodiscard]] bool ensureBindGroup(RhiDevice& rhiDevice, const TraceViews& views,
                                        const TraceSceneBuffers& sceneBuffers);
     [[nodiscard]] bool consumeCounterReadback(RhiDevice& rhiDevice);
+    /// Ensures the immutable counter-reduction descriptor set matches the current validation texture view.
+    /// Allocates a replacement bind group on change and retires the prior handle via deferred RHI destruction.
+    /// @param rhiDevice Active Vulkan RHI device.
+    /// @param validationView Storage texture view produced by the trace dispatch.
+    /// @return True when m_counterBindGroup is valid and bound to validationView and m_counterBuffer.
     [[nodiscard]] bool ensureCounterBindGroup(RhiDevice& rhiDevice, RhiTextureViewHandle validationView);
     [[nodiscard]] bool recordCounterReduction(RhiCommandList& commandList, RhiTextureViewHandle validationView,
                                               uint64_t frameIndex, uint32_t logicalWidth, uint32_t logicalHeight,

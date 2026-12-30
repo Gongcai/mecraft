@@ -587,6 +587,200 @@ struct NativeMicromapBuildInput {
     return lhsOffset <= rhsOffset ? lhsSize > rhsOffset - lhsOffset : rhsSize > lhsOffset - rhsOffset;
 }
 
+/// Reports whether the candidate byte range overlaps any backing range tracked on a buffer.
+/// @param buffer Host buffer record whose live and deferred backing ranges are queried.
+/// @param offset Starting byte offset of the candidate range within the buffer.
+/// @param size Byte length of the candidate range.
+/// @param includeDeferred True to include acceleration structures and micromaps awaiting deferred destruction.
+/// @return True when any tracked range overlaps [offset, offset + size).
+[[nodiscard]] bool hasOverlappingBackingRange(const VkRhiDeviceData::Buffer& buffer, const uint64_t offset,
+                                              const uint64_t size, const bool includeDeferred) {
+    const auto overlapsLive = [offset, size](const VkRhiDeviceData::BackingRange& range) {
+        return rangesOverlap(offset, size, range.offset, range.size);
+    };
+    if (std::any_of(buffer.liveAccelerationStructureRanges.begin(), buffer.liveAccelerationStructureRanges.end(),
+                    overlapsLive) ||
+        std::any_of(buffer.liveMicromapRanges.begin(), buffer.liveMicromapRanges.end(), overlapsLive)) {
+        return true;
+    }
+    if (!includeDeferred) {
+        return false;
+    }
+    return std::any_of(buffer.deferredBackingRanges.begin(), buffer.deferredBackingRanges.end(),
+                       [offset, size](const VkRhiDeviceData::DeferredBackingRange& range) {
+                           return rangesOverlap(offset, size, range.offset, range.size);
+                       });
+}
+
+/// Removes one live backing-range entry by its packed handle key using O(1) swap-and-pop.
+/// @param ranges Live backing-range vector owned by the host buffer.
+/// @param key Packed handle key identifying the acceleration structure or micromap.
+void eraseBackingRange(std::vector<VkRhiDeviceData::BackingRange>& ranges, const uint64_t key) {
+    const auto it = std::find_if(ranges.begin(), ranges.end(),
+                                 [key](const VkRhiDeviceData::BackingRange& range) { return range.key == key; });
+    if (it != ranges.end()) {
+        *it = ranges.back();
+        ranges.pop_back();
+    }
+}
+
+/// Removes one deferred backing-range entry by Vulkan object type and native handle using O(1) swap-and-pop.
+/// @param ranges Deferred backing-range vector owned by the host buffer.
+/// @param type Vulkan object type identifying acceleration structure or micromap.
+/// @param object Native Vulkan object handle cast to uint64_t.
+void eraseDeferredBackingRange(std::vector<VkRhiDeviceData::DeferredBackingRange>& ranges, const VkObjectType type,
+                               const uint64_t object) {
+    const auto it = std::find_if(ranges.begin(), ranges.end(),
+                                 [type, object](const VkRhiDeviceData::DeferredBackingRange& range) {
+                                     return range.type == type && range.object == object;
+                                 });
+    if (it != ranges.end()) {
+        *it = ranges.back();
+        ranges.pop_back();
+    }
+}
+
+/// Process-local registry mapping GLFWwindow pointers to VkRhiDeviceData instances for chained window callbacks.
+struct VkRhiWindowRegistry {
+    std::mutex mutex;
+    std::vector<std::pair<GLFWwindow*, VkRhiDeviceData*>> entries;
+};
+
+[[nodiscard]] VkRhiWindowRegistry& vkRhiWindowRegistry() {
+    static VkRhiWindowRegistry registry;
+    return registry;
+}
+
+/// Chained GLFW framebuffer-size callback that refreshes cached swapchain dimensions and marks the swapchain dirty.
+/// @param window GLFW window whose framebuffer was resized.
+/// @param width New framebuffer width in pixels.
+/// @param height New framebuffer height in pixels.
+void vkRhiFramebufferSizeCallback(GLFWwindow* window, const int width, const int height) {
+    GLFWframebuffersizefun previousCallback = nullptr;
+    {
+        auto& registry = vkRhiWindowRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        for (const auto& [registeredWindow, data] : registry.entries) {
+            if (registeredWindow == window && data != nullptr) {
+                data->cachedFramebufferWidth = std::max(width, 0);
+                data->cachedFramebufferHeight = std::max(height, 0);
+                if (width > 0 && height > 0) {
+                    const uint32_t newWidth = static_cast<uint32_t>(width);
+                    const uint32_t newHeight = static_cast<uint32_t>(height);
+                    if (data->swapchainExtent.width != newWidth || data->swapchainExtent.height != newHeight) {
+                        data->swapchainDirty = true;
+                    }
+                }
+                previousCallback = data->previousFramebufferSizeCallback;
+                break;
+            }
+        }
+    }
+    if (previousCallback != nullptr) {
+        previousCallback(window, width, height);
+    }
+}
+
+/// Chained GLFW iconify callback that tracks window minimization state and refreshes dimensions on restore.
+/// @param window GLFW window whose iconification state changed.
+/// @param iconified GLFW_TRUE when minimized, GLFW_FALSE when restored.
+void vkRhiWindowIconifyCallback(GLFWwindow* window, const int iconified) {
+    int refreshedWidth = 0;
+    int refreshedHeight = 0;
+    const bool restored = iconified == GLFW_FALSE;
+    if (restored) {
+        glfwGetFramebufferSize(window, &refreshedWidth, &refreshedHeight);
+    }
+    GLFWwindowiconifyfun previousCallback = nullptr;
+    {
+        auto& registry = vkRhiWindowRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        for (const auto& [registeredWindow, data] : registry.entries) {
+            if (registeredWindow == window && data != nullptr) {
+                data->windowIconified = !restored;
+                if (restored) {
+                    data->cachedFramebufferWidth = std::max(refreshedWidth, 0);
+                    data->cachedFramebufferHeight = std::max(refreshedHeight, 0);
+                    if (refreshedWidth > 0 && refreshedHeight > 0 &&
+                        (data->swapchainExtent.width != static_cast<uint32_t>(refreshedWidth) ||
+                         data->swapchainExtent.height != static_cast<uint32_t>(refreshedHeight))) {
+                        data->swapchainDirty = true;
+                    }
+                }
+                previousCallback = data->previousWindowIconifyCallback;
+                break;
+            }
+        }
+    }
+    if (previousCallback != nullptr) {
+        previousCallback(window, iconified);
+    }
+}
+
+/// Queries initial window framebuffer size and iconified state once and installs chained GLFW callbacks.
+/// @param data Vulkan device state owning the cached framebuffer state.
+void registerVkRhiWindowCallbacks(VkRhiDeviceData& data) {
+    if (data.window == nullptr || data.windowCallbacksRegistered) {
+        return;
+    }
+    int width = 0;
+    int height = 0;
+    glfwGetFramebufferSize(data.window, &width, &height);
+    data.cachedFramebufferWidth = std::max(width, 0);
+    data.cachedFramebufferHeight = std::max(height, 0);
+    data.windowIconified = glfwGetWindowAttrib(data.window, GLFW_ICONIFIED) == GLFW_TRUE;
+
+    {
+        auto& registry = vkRhiWindowRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto existing = std::find_if(registry.entries.begin(), registry.entries.end(),
+                                           [&data](const auto& entry) { return entry.first == data.window; });
+        if (existing != registry.entries.end()) {
+            existing->second = &data;
+        } else {
+            registry.entries.emplace_back(data.window, &data);
+        }
+    }
+
+    const GLFWframebuffersizefun previousFramebuffer =
+        glfwSetFramebufferSizeCallback(data.window, vkRhiFramebufferSizeCallback);
+    const GLFWwindowiconifyfun previousIconify = glfwSetWindowIconifyCallback(data.window, vkRhiWindowIconifyCallback);
+    data.previousFramebufferSizeCallback =
+        previousFramebuffer == vkRhiFramebufferSizeCallback ? nullptr : previousFramebuffer;
+    data.previousWindowIconifyCallback = previousIconify == vkRhiWindowIconifyCallback ? nullptr : previousIconify;
+    data.windowCallbacksRegistered = true;
+}
+
+/// Restores previously registered GLFW callbacks when still at the head of the chain and unregisters the device entry.
+/// @param data Vulkan device state being shut down.
+void unregisterVkRhiWindowCallbacks(VkRhiDeviceData& data) {
+    if (!data.windowCallbacksRegistered) {
+        return;
+    }
+    if (data.window != nullptr) {
+        const GLFWframebuffersizefun currentFramebuffer =
+            glfwSetFramebufferSizeCallback(data.window, data.previousFramebufferSizeCallback);
+        if (currentFramebuffer != vkRhiFramebufferSizeCallback) {
+            glfwSetFramebufferSizeCallback(data.window, currentFramebuffer);
+        }
+        const GLFWwindowiconifyfun currentIconify =
+            glfwSetWindowIconifyCallback(data.window, data.previousWindowIconifyCallback);
+        if (currentIconify != vkRhiWindowIconifyCallback) {
+            glfwSetWindowIconifyCallback(data.window, currentIconify);
+        }
+    }
+    {
+        auto& registry = vkRhiWindowRegistry();
+        const std::lock_guard<std::mutex> lock(registry.mutex);
+        registry.entries.erase(std::remove_if(registry.entries.begin(), registry.entries.end(),
+                                              [&data](const auto& entry) { return entry.second == &data; }),
+                               registry.entries.end());
+    }
+    data.previousFramebufferSizeCallback = nullptr;
+    data.previousWindowIconifyCallback = nullptr;
+    data.windowCallbacksRegistered = false;
+}
+
 [[nodiscard]] bool checkedAdd(const uint64_t lhs, const uint64_t rhs, uint64_t& result) {
     if (rhs > std::numeric_limits<uint64_t>::max() - lhs) {
         return false;
@@ -1157,6 +1351,19 @@ void destroyDeferredObject(VkRhiDeviceData& data, const VkRhiDeviceData::Deferre
     }
 }
 
+/// Destroys a Vulkan object immediately when its last GPU submission has already completed, or defers destruction.
+/// Caller must hold an exclusive lock on data.resourceRegistryMutex.
+/// @param data Owning Vulkan device state.
+/// @param item Native object descriptor and last-use submission sequence.
+void retireOrDeferObject(VkRhiDeviceData& data, const VkRhiDeviceData::DeferredObject& item) {
+    const uint64_t completed = data.completedSubmissionSequence.load(std::memory_order_acquire);
+    if (item.sequence <= completed) {
+        destroyDeferredObject(data, item);
+        return;
+    }
+    enqueueDeferred(data.deferredObjects, item);
+}
+
 void destroySwapchainResources(VkRhiDeviceData& data) {
     for (const VkSemaphore semaphore : data.presentReadySemaphores) {
         if (semaphore != VK_NULL_HANDLE) {
@@ -1326,6 +1533,8 @@ void destroySwapchainResources(VkRhiDeviceData& data) {
     int framebufferWidth = 0;
     int framebufferHeight = 0;
     glfwGetFramebufferSize(data.window, &framebufferWidth, &framebufferHeight);
+    data.cachedFramebufferWidth = std::max(framebufferWidth, 0);
+    data.cachedFramebufferHeight = std::max(framebufferHeight, 0);
     if (framebufferWidth <= 0 || framebufferHeight <= 0) {
         return false;
     }
@@ -1505,6 +1714,8 @@ void destroySwapchainResources(VkRhiDeviceData& data) {
     int width = 0;
     int height = 0;
     glfwGetFramebufferSize(data.window, &width, &height);
+    data.cachedFramebufferWidth = std::max(width, 0);
+    data.cachedFramebufferHeight = std::max(height, 0);
     if (width <= 0 || height <= 0) {
         return false;
     }
@@ -1729,12 +1940,16 @@ bool VkRhiDevice::init(const RhiDeviceDesc& desc) {
         return false;
     }
     m_data = std::make_unique<VkRhiDeviceData>();
+    for (auto& value : m_data->completedQueueTimelineValues) {
+        value.store(0u, std::memory_order_relaxed);
+    }
     m_data->window = static_cast<GLFWwindow*>(desc.nativeWindow);
     m_data->requestedWidth = static_cast<uint32_t>(std::max(desc.width, 1));
     m_data->requestedHeight = static_cast<uint32_t>(std::max(desc.height, 1));
     if (desc.vsyncEnabled.has_value()) {
         m_data->vsyncEnabled = *desc.vsyncEnabled;
     }
+    registerVkRhiWindowCallbacks(*m_data);
 
     uint32_t glfwExtensionCount = 0u;
     const char** glfwExtensions = glfwGetRequiredInstanceExtensions(&glfwExtensionCount);
@@ -2287,6 +2502,7 @@ void VkRhiDevice::shutdown() {
         m_initialized = false;
         return;
     }
+    unregisterVkRhiWindowCallbacks(*m_data);
     if (m_data->device != VK_NULL_HANDLE) {
         const std::lock_guard<std::mutex> registryLock(m_data->commandRegistryMutex);
         if (waitDeviceIdle(*m_data) == VK_SUCCESS && m_initialized) {
@@ -2815,19 +3031,22 @@ RhiTextureHandle VkRhiDevice::createPlacedTexture(const RhiTextureDesc& desc, co
 void VkRhiDevice::destroyTextureMemory(const RhiMemoryHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->textureMemories.find(handleKey(handle));
-        if (it == m_data->textureMemories.end() || !m_data->textureMemoryHandles.release(handle)) {
-            return;
-        }
-        // Placed textures do not stamp per-resource lifetimes onto the block, so
-        // conservatively wait for everything submitted up to this point.
-        enqueueDeferred(m_data->deferredMemories,
-                        VkRhiDeviceData::DeferredMemory{m_lastSubmittedSequence, it->second.allocation});
-        m_data->textureMemories.erase(it);
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const auto it = m_data->textureMemories.find(handleKey(handle));
+    if (it == m_data->textureMemories.end() || !m_data->textureMemoryHandles.release(handle)) {
+        return;
     }
-    reclaimCompletedWork();
+    const VmaAllocation allocation = it->second.allocation;
+    m_data->textureMemories.erase(it);
+    const uint64_t completed = m_data->completedSubmissionSequence.load(std::memory_order_acquire);
+    // Placed textures do not stamp per-resource lifetimes onto the block, so
+    // conservatively wait for everything submitted up to this point and any
+    // pending deferred images that may still alias this allocation.
+    if (m_lastSubmittedSequence <= completed && m_data->deferredImages.empty()) {
+        vmaFreeMemory(m_data->allocator, allocation);
+        return;
+    }
+    enqueueDeferred(m_data->deferredMemories, VkRhiDeviceData::DeferredMemory{m_lastSubmittedSequence, allocation});
 }
 
 bool VkRhiDevice::getBufferDesc(const RhiBufferHandle buffer, RhiBufferDesc& desc) const {
@@ -2874,7 +3093,7 @@ RhiAccelerationStructureHandle VkRhiDevice::createAccelerationStructure(const Rh
         return {};
     }
     const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-    const auto* buffer = findRecord(m_data->buffers, desc.buffer);
+    auto* buffer = findRecord(m_data->buffers, desc.buffer);
     constexpr RhiBufferUsageFlags kRequiredUsages =
         rhiFlag(RhiBufferUsage::DeviceAddress) | rhiFlag(RhiBufferUsage::AccelerationStructureStorage);
     if (buffer == nullptr || !bufferHasUsages(*buffer, kRequiredUsages) ||
@@ -2882,28 +3101,7 @@ RhiAccelerationStructureHandle VkRhiDevice::createAccelerationStructure(const Rh
         !rangeFits(buffer->desc.size, desc.offset, desc.size)) {
         return {};
     }
-    const bool overlaps = std::any_of(
-        m_data->accelerationStructures.begin(), m_data->accelerationStructures.end(), [&](const auto& entry) {
-            const RhiAccelerationStructureDesc& existing = entry.second.desc;
-            return existing.buffer.index == desc.buffer.index && existing.buffer.generation == desc.buffer.generation &&
-                   rangesOverlap(desc.offset, desc.size, existing.offset, existing.size);
-        });
-    const bool overlapsMicromap =
-        std::any_of(m_data->micromaps.begin(), m_data->micromaps.end(), [&](const auto& entry) {
-            const RhiMicromapDesc& existing = entry.second.desc;
-            return existing.buffer.index == desc.buffer.index && existing.buffer.generation == desc.buffer.generation &&
-                   rangesOverlap(desc.offset, desc.size, existing.offset, existing.size);
-        });
-    const bool overlapsDeferred =
-        std::any_of(m_data->deferredObjects.begin(), m_data->deferredObjects.end(), [&](const auto& item) {
-            return (item.type == VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR ||
-                    item.type == VK_OBJECT_TYPE_MICROMAP_EXT) &&
-                   item.accelerationStructureBuffer.index == desc.buffer.index &&
-                   item.accelerationStructureBuffer.generation == desc.buffer.generation &&
-                   rangesOverlap(desc.offset, desc.size, item.accelerationStructureOffset,
-                                 item.accelerationStructureSize);
-        });
-    if (overlaps || overlapsMicromap || overlapsDeferred) {
+    if (hasOverlappingBackingRange(*buffer, desc.offset, desc.size, true)) {
         logRhiError("createAccelerationStructure received an overlapping backing-buffer range");
         return {};
     }
@@ -2920,12 +3118,14 @@ RhiAccelerationStructureHandle VkRhiDevice::createAccelerationStructure(const Rh
     }
 
     const RhiAccelerationStructureHandle handle = m_data->accelerationStructureHandles.allocate();
+    const uint64_t key = handleKey(handle);
     VkRhiDeviceData::AccelerationStructure record;
     record.accelerationStructure = accelerationStructure;
     record.desc = desc;
     record.debugName = desc.debugName != nullptr ? desc.debugName : "";
-    const auto insertion = m_data->accelerationStructures.emplace(handleKey(handle), std::move(record));
+    const auto insertion = m_data->accelerationStructures.emplace(key, std::move(record));
     insertion.first->second.desc.debugName = insertion.first->second.debugName.c_str();
+    buffer->liveAccelerationStructureRanges.push_back({key, desc.offset, desc.size});
     nameObject(*m_data, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, reinterpret_cast<uint64_t>(accelerationStructure),
                desc.debugName);
     return handle;
@@ -2952,7 +3152,7 @@ RhiMicromapHandle VkRhiDevice::createMicromap(const RhiMicromapDesc& desc) {
         return {};
     }
     const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-    const auto* buffer = findRecord(m_data->buffers, desc.buffer);
+    auto* buffer = findRecord(m_data->buffers, desc.buffer);
     constexpr RhiBufferUsageFlags kRequiredUsages =
         rhiFlag(RhiBufferUsage::DeviceAddress) | rhiFlag(RhiBufferUsage::MicromapStorage);
     if (buffer == nullptr || !bufferHasUsages(*buffer, kRequiredUsages) ||
@@ -2960,27 +3160,7 @@ RhiMicromapHandle VkRhiDevice::createMicromap(const RhiMicromapDesc& desc) {
         !rangeFits(buffer->desc.size, desc.offset, desc.size)) {
         return {};
     }
-    const bool overlaps = std::any_of(m_data->micromaps.begin(), m_data->micromaps.end(), [&](const auto& entry) {
-        const RhiMicromapDesc& existing = entry.second.desc;
-        return existing.buffer.index == desc.buffer.index && existing.buffer.generation == desc.buffer.generation &&
-               rangesOverlap(desc.offset, desc.size, existing.offset, existing.size);
-    });
-    const bool overlapsAccelerationStructure = std::any_of(
-        m_data->accelerationStructures.begin(), m_data->accelerationStructures.end(), [&](const auto& entry) {
-            const RhiAccelerationStructureDesc& existing = entry.second.desc;
-            return existing.buffer.index == desc.buffer.index && existing.buffer.generation == desc.buffer.generation &&
-                   rangesOverlap(desc.offset, desc.size, existing.offset, existing.size);
-        });
-    const bool overlapsDeferred =
-        std::any_of(m_data->deferredObjects.begin(), m_data->deferredObjects.end(), [&](const auto& item) {
-            return (item.type == VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR ||
-                    item.type == VK_OBJECT_TYPE_MICROMAP_EXT) &&
-                   item.accelerationStructureBuffer.index == desc.buffer.index &&
-                   item.accelerationStructureBuffer.generation == desc.buffer.generation &&
-                   rangesOverlap(desc.offset, desc.size, item.accelerationStructureOffset,
-                                 item.accelerationStructureSize);
-        });
-    if (overlaps || overlapsAccelerationStructure || overlapsDeferred) {
+    if (hasOverlappingBackingRange(*buffer, desc.offset, desc.size, true)) {
         logRhiError("createMicromap received an overlapping backing-buffer range");
         return {};
     }
@@ -2996,12 +3176,14 @@ RhiMicromapHandle VkRhiDevice::createMicromap(const RhiMicromapDesc& desc) {
     }
 
     const RhiMicromapHandle handle = m_data->micromapHandles.allocate();
+    const uint64_t key = handleKey(handle);
     VkRhiDeviceData::Micromap record;
     record.micromap = micromap;
     record.desc = desc;
     record.debugName = desc.debugName != nullptr ? desc.debugName : "";
-    const auto insertion = m_data->micromaps.emplace(handleKey(handle), std::move(record));
+    const auto insertion = m_data->micromaps.emplace(key, std::move(record));
     insertion.first->second.desc.debugName = insertion.first->second.debugName.c_str();
+    buffer->liveMicromapRanges.push_back({key, desc.offset, desc.size});
     nameObject(*m_data, VK_OBJECT_TYPE_MICROMAP_EXT, reinterpret_cast<uint64_t>(micromap), desc.debugName);
     return handle;
 }
@@ -3098,7 +3280,7 @@ RhiTextureViewHandle VkRhiDevice::createTextureView(const RhiTextureViewDesc& de
     // Exclusive: the texture record pointer is used across the native view
     // creation and the registry insertion below.
     const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-    const auto* texture = m_data != nullptr ? findRecord(m_data->textures, desc.texture) : nullptr;
+    auto* texture = m_data != nullptr ? findRecord(m_data->textures, desc.texture) : nullptr;
     if (texture == nullptr)
         return {};
     const bool texture3D = texture->desc.dimension == RhiTextureDimension::Texture3D;
@@ -3143,6 +3325,7 @@ RhiTextureViewHandle VkRhiDevice::createTextureView(const RhiTextureViewDesc& de
     }
     const RhiTextureViewHandle handle = m_data->textureViewHandles.allocate();
     m_data->textureViews.emplace(handleKey(handle), VkRhiDeviceData::TextureView{view, desc});
+    ++texture->liveViewCount;
     nameObject(*m_data, VK_OBJECT_TYPE_IMAGE_VIEW, reinterpret_cast<uint64_t>(view), texture->debugName.c_str());
     return handle;
 }
@@ -3456,7 +3639,7 @@ RhiPipelineHandle VkRhiDevice::createComputePipeline(const RhiComputePipelineDes
 RhiBindGroupHandle VkRhiDevice::createBindGroup(const RhiBindGroupDesc& desc) {
     // Exclusive: also serializes descriptor-set allocation from the shared
     // descriptor pool, which Vulkan requires to be externally synchronized.
-    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
     const auto* layout = m_data != nullptr ? findRecord(m_data->bindGroupLayouts, desc.layout) : nullptr;
     if (layout == nullptr)
         return {};
@@ -3490,7 +3673,22 @@ RhiBindGroupHandle VkRhiDevice::createBindGroup(const RhiBindGroupDesc& desc) {
     allocateInfo.descriptorSetCount = 1u;
     allocateInfo.pSetLayouts = &layout->layout;
     VkDescriptorSet set = VK_NULL_HANDLE;
-    if (!vkSucceeded(vkAllocateDescriptorSets(m_data->device, &allocateInfo, &set), "vkAllocateDescriptorSets"))
+    VkResult allocateResult = vkAllocateDescriptorSets(m_data->device, &allocateInfo, &set);
+    if ((allocateResult == VK_ERROR_OUT_OF_POOL_MEMORY || allocateResult == VK_ERROR_FRAGMENTED_POOL) &&
+        !m_data->deferredObjects.empty()) {
+        // Release the registry lock before reclaiming to respect lock order (commandRegistryMutex before
+        // resourceRegistryMutex), then retry allocation once completed descriptor sets have been returned to the pool.
+        registryLock.unlock();
+        reclaimCompletedWork();
+        registryLock.lock();
+        layout = findRecord(m_data->bindGroupLayouts, desc.layout);
+        if (layout == nullptr) {
+            return {};
+        }
+        allocateInfo.pSetLayouts = &layout->layout;
+        allocateResult = vkAllocateDescriptorSets(m_data->device, &allocateInfo, &set);
+    }
+    if (!vkSucceeded(allocateResult, "vkAllocateDescriptorSets"))
         return {};
     std::vector<VkWriteDescriptorSet> writes;
     std::vector<VkDescriptorBufferInfo> bufferInfos;
@@ -3692,7 +3890,8 @@ bool VkRhiDevice::updateBindGroups(const RhiBindGroupUpdate* updates, const uint
         const bool partiallyBound = rhiHasBindingFlag(layoutEntry->flags, RhiBindingFlag::PartiallyBound);
         const bool updateAfterBind = rhiHasBindingFlag(layoutEntry->flags, RhiBindingFlag::UpdateAfterBind);
         const bool updateUnused = rhiHasBindingFlag(layoutEntry->flags, RhiBindingFlag::UpdateUnusedWhilePending);
-        const bool pending = group->lifetime.lastUseSequence > m_data->completedSubmissionSequence;
+        const bool pending =
+            group->lifetime.lastUseSequence > m_data->completedSubmissionSequence.load(std::memory_order_acquire);
         const bool recorded = std::binary_search(recordedBindGroups.begin(), recordedBindGroups.end(), groupKey);
         // The RHI cannot prove static descriptor non-use, so pending UpdateUnused writes also require
         // PartiallyBound and rely on the caller to select array elements not dynamically accessed.
@@ -4123,7 +4322,8 @@ void VkRhiDevice::refreshSwapchainCapabilities() {
 bool VkRhiDevice::resizeSwapchain(const uint32_t width, const uint32_t height) {
     if (!m_initialized || width == 0u || height == 0u || m_data->frameAcquired)
         return false;
-    if (m_data->requestedWidth == width && m_data->requestedHeight == height) {
+    if (m_data->requestedWidth == width && m_data->requestedHeight == height &&
+        m_data->swapchainExtent.width == width && m_data->swapchainExtent.height == height) {
         return true;
     }
     m_data->requestedWidth = width;
@@ -4139,10 +4339,7 @@ RhiFrameAcquireResult VkRhiDevice::acquireFrame() {
         result.status = RhiFrameStatus::Error;
         return result;
     }
-    int width = 0;
-    int height = 0;
-    glfwGetFramebufferSize(m_data->window, &width, &height);
-    if (width <= 0 || height <= 0) {
+    if (m_data->windowIconified || m_data->cachedFramebufferWidth <= 0 || m_data->cachedFramebufferHeight <= 0) {
         result.status = RhiFrameStatus::Minimized;
         return result;
     }
@@ -4153,6 +4350,11 @@ RhiFrameAcquireResult VkRhiDevice::acquireFrame() {
         swapchainRecreateMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - recreateStart).count();
         if (!recreated) {
+            if (m_data->windowIconified || m_data->cachedFramebufferWidth <= 0 ||
+                m_data->cachedFramebufferHeight <= 0) {
+                result.status = RhiFrameStatus::Minimized;
+                return result;
+            }
             result.status = m_data->surfaceLost ? RhiFrameStatus::SurfaceLost : RhiFrameStatus::Error;
             return result;
         }
@@ -4179,6 +4381,7 @@ RhiFrameAcquireResult VkRhiDevice::acquireFrame() {
         vkResetFences(m_data->device, 1u, &frame.fence);
         frame.fencePending = false;
     }
+    reclaimCompletedWork();
     const auto nativeAcquireStart = std::chrono::steady_clock::now();
     const VkResult acquireResult =
         acquireMainSwapchainImage(*m_data, UINT64_MAX, frame.imageAvailable, VK_NULL_HANDLE, m_data->acquiredImage);
@@ -4395,214 +4598,226 @@ RhiFrameStatus VkRhiDevice::presentFrame(const RhiPresentInfo& info) {
 void VkRhiDevice::destroyBuffer(const RhiBufferHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->buffers.find(handleKey(handle));
-        const bool hostsAccelerationStructure = std::any_of(
-            m_data->accelerationStructures.begin(), m_data->accelerationStructures.end(), [handle](const auto& entry) {
-                return entry.second.desc.buffer.index == handle.index &&
-                       entry.second.desc.buffer.generation == handle.generation;
-            });
-        const bool hostsMicromap =
-            std::any_of(m_data->micromaps.begin(), m_data->micromaps.end(), [handle](const auto& entry) {
-                return entry.second.desc.buffer.index == handle.index &&
-                       entry.second.desc.buffer.generation == handle.generation;
-            });
-        if (it == m_data->buffers.end() || hostsAccelerationStructure || hostsMicromap ||
-            !m_data->bufferHandles.release(handle))
-            return;
-        enqueueDeferred(m_data->deferredBuffers,
-                        VkRhiDeviceData::DeferredBuffer{it->second.lifetime.lastUseSequence, it->second.buffer,
-                                                        it->second.allocation});
-        m_data->buffers.erase(it);
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const auto it = m_data->buffers.find(handleKey(handle));
+    if (it == m_data->buffers.end() || !it->second.liveAccelerationStructureRanges.empty() ||
+        !it->second.liveMicromapRanges.empty() || !m_data->bufferHandles.release(handle)) {
+        return;
     }
-    reclaimCompletedWork();
+    const uint64_t lastUseSequence = it->second.lifetime.lastUseSequence;
+    const VkBuffer buffer = it->second.buffer;
+    const VmaAllocation allocation = it->second.allocation;
+    const bool hasDeferredBackingRanges = !it->second.deferredBackingRanges.empty();
+    m_data->buffers.erase(it);
+    const uint64_t completed = m_data->completedSubmissionSequence.load(std::memory_order_acquire);
+    if (lastUseSequence <= completed && !hasDeferredBackingRanges) {
+        vmaDestroyBuffer(m_data->allocator, buffer, allocation);
+        return;
+    }
+    enqueueDeferred(m_data->deferredBuffers, VkRhiDeviceData::DeferredBuffer{lastUseSequence, buffer, allocation});
 }
 
 void VkRhiDevice::destroyTexture(const RhiTextureHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->textures.find(handleKey(handle));
-        if (it == m_data->textures.end() || it->second.swapchainOwned)
-            return;
-        if (!m_data->textureHandles.release(handle))
-            return;
-        enqueueDeferred(m_data->deferredImages,
-                        VkRhiDeviceData::DeferredImage{it->second.lifetime.lastUseSequence, handleKey(handle),
-                                                       it->second.image, it->second.allocation});
-        m_data->textures.erase(it);
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const uint64_t key = handleKey(handle);
+    const auto it = m_data->textures.find(key);
+    if (it == m_data->textures.end() || it->second.swapchainOwned)
+        return;
+    if (!m_data->textureHandles.release(handle))
+        return;
+    const uint64_t lastUseSequence = it->second.lifetime.lastUseSequence;
+    const VkImage image = it->second.image;
+    const VmaAllocation allocation = it->second.allocation;
+    const uint32_t liveViewCount = it->second.liveViewCount;
+    m_data->textures.erase(it);
+    const uint64_t completed = m_data->completedSubmissionSequence.load(std::memory_order_acquire);
+    if (lastUseSequence <= completed && liveViewCount == 0u) {
+        vmaDestroyImage(m_data->allocator, image, allocation);
+        return;
     }
-    reclaimCompletedWork();
+    enqueueDeferred(m_data->deferredImages, VkRhiDeviceData::DeferredImage{lastUseSequence, key, image, allocation});
 }
 
 void VkRhiDevice::destroyTextureView(const RhiTextureViewHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->textureViews.find(handleKey(handle));
-        if (it == m_data->textureViews.end() || !m_data->textureViewHandles.release(handle))
-            return;
-        enqueueDeferred(m_data->deferredObjects,
-                        VkRhiDeviceData::DeferredObject{it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_IMAGE_VIEW,
-                                                        reinterpret_cast<uint64_t>(it->second.view)});
-        m_data->textureViews.erase(it);
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const auto it = m_data->textureViews.find(handleKey(handle));
+    if (it == m_data->textureViews.end() || !m_data->textureViewHandles.release(handle))
+        return;
+    auto* texture = findRecord(m_data->textures, it->second.desc.texture);
+    if (texture != nullptr && texture->liveViewCount > 0u) {
+        --texture->liveViewCount;
     }
-    reclaimCompletedWork();
+    const VkRhiDeviceData::DeferredObject item{it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_IMAGE_VIEW,
+                                               reinterpret_cast<uint64_t>(it->second.view)};
+    m_data->textureViews.erase(it);
+    retireOrDeferObject(*m_data, item);
 }
 
 void VkRhiDevice::destroySampler(const RhiSamplerHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->samplers.find(handleKey(handle));
-        if (it == m_data->samplers.end() || !m_data->samplerHandles.release(handle))
-            return;
-        enqueueDeferred(m_data->deferredObjects,
-                        VkRhiDeviceData::DeferredObject{it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_SAMPLER,
-                                                        reinterpret_cast<uint64_t>(it->second.sampler)});
-        m_data->samplers.erase(it);
-    }
-    reclaimCompletedWork();
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const auto it = m_data->samplers.find(handleKey(handle));
+    if (it == m_data->samplers.end() || !m_data->samplerHandles.release(handle))
+        return;
+    const VkRhiDeviceData::DeferredObject item{it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_SAMPLER,
+                                               reinterpret_cast<uint64_t>(it->second.sampler)};
+    m_data->samplers.erase(it);
+    retireOrDeferObject(*m_data, item);
 }
 
 void VkRhiDevice::destroyShader(const RhiShaderHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->shaders.find(handleKey(handle));
-        if (it == m_data->shaders.end() || !m_data->shaderHandles.release(handle))
-            return;
-        enqueueDeferred(m_data->deferredObjects, VkRhiDeviceData::DeferredObject{
-                                                     it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_SHADER_MODULE,
-                                                     reinterpret_cast<uint64_t>(it->second.module)});
-        m_data->shaders.erase(it);
-    }
-    reclaimCompletedWork();
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const auto it = m_data->shaders.find(handleKey(handle));
+    if (it == m_data->shaders.end() || !m_data->shaderHandles.release(handle))
+        return;
+    const VkRhiDeviceData::DeferredObject item{it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_SHADER_MODULE,
+                                               reinterpret_cast<uint64_t>(it->second.module)};
+    m_data->shaders.erase(it);
+    retireOrDeferObject(*m_data, item);
 }
 
 void VkRhiDevice::destroyBindGroupLayout(const RhiBindGroupLayoutHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->bindGroupLayouts.find(handleKey(handle));
-        if (it == m_data->bindGroupLayouts.end() || !m_data->bindGroupLayoutHandles.release(handle))
-            return;
-        enqueueDeferred(m_data->deferredObjects,
-                        VkRhiDeviceData::DeferredObject{it->second.lifetime.lastUseSequence,
-                                                        VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
-                                                        reinterpret_cast<uint64_t>(it->second.layout)});
-        m_data->bindGroupLayouts.erase(it);
-    }
-    reclaimCompletedWork();
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const auto it = m_data->bindGroupLayouts.find(handleKey(handle));
+    if (it == m_data->bindGroupLayouts.end() || !m_data->bindGroupLayoutHandles.release(handle))
+        return;
+    const VkRhiDeviceData::DeferredObject item{it->second.lifetime.lastUseSequence,
+                                               VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
+                                               reinterpret_cast<uint64_t>(it->second.layout)};
+    m_data->bindGroupLayouts.erase(it);
+    retireOrDeferObject(*m_data, item);
 }
 
 void VkRhiDevice::destroyPipelineLayout(const RhiPipelineLayoutHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->pipelineLayouts.find(handleKey(handle));
-        if (it == m_data->pipelineLayouts.end() || !m_data->pipelineLayoutHandles.release(handle))
-            return;
-        enqueueDeferred(m_data->deferredObjects,
-                        VkRhiDeviceData::DeferredObject{it->second.lifetime.lastUseSequence,
-                                                        VK_OBJECT_TYPE_PIPELINE_LAYOUT,
-                                                        reinterpret_cast<uint64_t>(it->second.layout)});
-        m_data->pipelineLayouts.erase(it);
-    }
-    reclaimCompletedWork();
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const auto it = m_data->pipelineLayouts.find(handleKey(handle));
+    if (it == m_data->pipelineLayouts.end() || !m_data->pipelineLayoutHandles.release(handle))
+        return;
+    const VkRhiDeviceData::DeferredObject item{it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_PIPELINE_LAYOUT,
+                                               reinterpret_cast<uint64_t>(it->second.layout)};
+    m_data->pipelineLayouts.erase(it);
+    retireOrDeferObject(*m_data, item);
 }
 
 void VkRhiDevice::destroyPipeline(const RhiPipelineHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->pipelines.find(handleKey(handle));
-        if (it == m_data->pipelines.end() || !m_data->pipelineHandles.release(handle))
-            return;
-        enqueueDeferred(m_data->deferredObjects,
-                        VkRhiDeviceData::DeferredObject{it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_PIPELINE,
-                                                        reinterpret_cast<uint64_t>(it->second.pipeline)});
-        m_data->pipelines.erase(it);
-    }
-    reclaimCompletedWork();
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const auto it = m_data->pipelines.find(handleKey(handle));
+    if (it == m_data->pipelines.end() || !m_data->pipelineHandles.release(handle))
+        return;
+    const VkRhiDeviceData::DeferredObject item{it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_PIPELINE,
+                                               reinterpret_cast<uint64_t>(it->second.pipeline)};
+    m_data->pipelines.erase(it);
+    retireOrDeferObject(*m_data, item);
 }
 
 void VkRhiDevice::destroyBindGroup(const RhiBindGroupHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->bindGroups.find(handleKey(handle));
-        if (it == m_data->bindGroups.end() || !m_data->bindGroupHandles.release(handle))
-            return;
-        enqueueDeferred(m_data->deferredObjects, VkRhiDeviceData::DeferredObject{
-                                                     it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_DESCRIPTOR_SET,
-                                                     reinterpret_cast<uint64_t>(it->second.set)});
-        m_data->bindGroups.erase(it);
-    }
-    reclaimCompletedWork();
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const auto it = m_data->bindGroups.find(handleKey(handle));
+    if (it == m_data->bindGroups.end() || !m_data->bindGroupHandles.release(handle))
+        return;
+    const VkRhiDeviceData::DeferredObject item{it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_DESCRIPTOR_SET,
+                                               reinterpret_cast<uint64_t>(it->second.set)};
+    m_data->bindGroups.erase(it);
+    retireOrDeferObject(*m_data, item);
 }
 
 void VkRhiDevice::destroyQueryPool(const RhiQueryPoolHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->queryPools.find(handleKey(handle));
-        if (it == m_data->queryPools.end() || !m_data->queryPoolHandles.release(handle))
-            return;
-        enqueueDeferred(m_data->deferredObjects,
-                        VkRhiDeviceData::DeferredObject{it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_QUERY_POOL,
-                                                        reinterpret_cast<uint64_t>(it->second.pool)});
-        m_data->queryPools.erase(it);
-    }
-    reclaimCompletedWork();
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const auto it = m_data->queryPools.find(handleKey(handle));
+    if (it == m_data->queryPools.end() || !m_data->queryPoolHandles.release(handle))
+        return;
+    const VkRhiDeviceData::DeferredObject item{it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_QUERY_POOL,
+                                               reinterpret_cast<uint64_t>(it->second.pool)};
+    m_data->queryPools.erase(it);
+    retireOrDeferObject(*m_data, item);
 }
 
 void VkRhiDevice::destroyAccelerationStructure(const RhiAccelerationStructureHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->accelerationStructures.find(handleKey(handle));
-        if (it == m_data->accelerationStructures.end() || !m_data->accelerationStructureHandles.release(handle)) {
-            return;
-        }
-        enqueueDeferred(m_data->deferredObjects,
-                        VkRhiDeviceData::DeferredObject{
-                            it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR,
-                            reinterpret_cast<uint64_t>(it->second.accelerationStructure), it->second.desc.buffer,
-                            it->second.desc.offset, it->second.desc.size});
-        m_data->accelerationStructures.erase(it);
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const uint64_t key = handleKey(handle);
+    const auto it = m_data->accelerationStructures.find(key);
+    if (it == m_data->accelerationStructures.end() || !m_data->accelerationStructureHandles.release(handle)) {
+        return;
     }
-    reclaimCompletedWork();
+    const uint64_t lastUseSequence = it->second.lifetime.lastUseSequence;
+    const VkAccelerationStructureKHR accelerationStructure = it->second.accelerationStructure;
+    const RhiBufferHandle backingBufferHandle = it->second.desc.buffer;
+    const uint64_t offset = it->second.desc.offset;
+    const uint64_t size = it->second.desc.size;
+    m_data->accelerationStructures.erase(it);
+
+    auto* backingBuffer = findRecord(m_data->buffers, backingBufferHandle);
+    if (backingBuffer != nullptr) {
+        eraseBackingRange(backingBuffer->liveAccelerationStructureRanges, key);
+    }
+
+    const uint64_t completed = m_data->completedSubmissionSequence.load(std::memory_order_acquire);
+    if (lastUseSequence <= completed) {
+        m_data->destroyAccelerationStructure(m_data->device, accelerationStructure, nullptr);
+        return;
+    }
+    const uint64_t nativeObject = reinterpret_cast<uint64_t>(accelerationStructure);
+    if (backingBuffer != nullptr) {
+        backingBuffer->deferredBackingRanges.push_back(
+            {VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, nativeObject, offset, size});
+    }
+    enqueueDeferred(m_data->deferredObjects,
+                    VkRhiDeviceData::DeferredObject{lastUseSequence, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR,
+                                                    nativeObject, backingBufferHandle, offset, size});
 }
 
 void VkRhiDevice::destroyMicromap(const RhiMicromapHandle handle) {
     if (m_data == nullptr)
         return;
-    {
-        const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
-        const auto it = m_data->micromaps.find(handleKey(handle));
-        if (it == m_data->micromaps.end() || !m_data->micromapHandles.release(handle)) {
-            return;
-        }
-        enqueueDeferred(
-            m_data->deferredObjects,
-            VkRhiDeviceData::DeferredObject{it->second.lifetime.lastUseSequence, VK_OBJECT_TYPE_MICROMAP_EXT,
-                                            reinterpret_cast<uint64_t>(it->second.micromap), it->second.desc.buffer,
-                                            it->second.desc.offset, it->second.desc.size});
-        m_data->micromaps.erase(it);
+    const std::unique_lock<std::shared_mutex> registryLock(m_data->resourceRegistryMutex);
+    const uint64_t key = handleKey(handle);
+    const auto it = m_data->micromaps.find(key);
+    if (it == m_data->micromaps.end() || !m_data->micromapHandles.release(handle)) {
+        return;
     }
-    reclaimCompletedWork();
+    const uint64_t lastUseSequence = it->second.lifetime.lastUseSequence;
+    const VkMicromapEXT micromap = it->second.micromap;
+    const RhiBufferHandle backingBufferHandle = it->second.desc.buffer;
+    const uint64_t offset = it->second.desc.offset;
+    const uint64_t size = it->second.desc.size;
+    m_data->micromaps.erase(it);
+
+    auto* backingBuffer = findRecord(m_data->buffers, backingBufferHandle);
+    if (backingBuffer != nullptr) {
+        eraseBackingRange(backingBuffer->liveMicromapRanges, key);
+    }
+
+    const uint64_t completed = m_data->completedSubmissionSequence.load(std::memory_order_acquire);
+    if (lastUseSequence <= completed) {
+        m_data->destroyMicromap(m_data->device, micromap, nullptr);
+        return;
+    }
+    const uint64_t nativeObject = reinterpret_cast<uint64_t>(micromap);
+    if (backingBuffer != nullptr) {
+        backingBuffer->deferredBackingRanges.push_back({VK_OBJECT_TYPE_MICROMAP_EXT, nativeObject, offset, size});
+    }
+    enqueueDeferred(m_data->deferredObjects,
+                    VkRhiDeviceData::DeferredObject{lastUseSequence, VK_OBJECT_TYPE_MICROMAP_EXT, nativeObject,
+                                                    backingBufferHandle, offset, size});
 }
 
 std::unique_ptr<RhiCommandListPool> VkRhiDevice::createCommandListPool(const RhiCommandListPoolDesc& desc) {
@@ -4747,10 +4962,16 @@ bool VkRhiDevice::isSubmissionComplete(const RhiSubmissionToken token, bool& com
     if (!validateSubmissionToken(token))
         return false;
     const size_t index = queueTimelineIndex(token.queue);
+    const uint64_t tokenTimelineValue = token.timelineValue();
+    if (token.sequence <= m_data->completedSubmissionSequence.load(std::memory_order_acquire) ||
+        tokenTimelineValue <= m_data->completedQueueTimelineValues[index].load(std::memory_order_acquire)) {
+        complete = true;
+        return true;
+    }
     uint64_t counter = 0u;
     if (vkGetSemaphoreCounterValue(m_data->device, m_data->queueTimelines[index], &counter) != VK_SUCCESS)
         return false;
-    complete = counter >= token.timelineValue();
+    complete = counter >= tokenTimelineValue;
     if (complete)
         reclaimCompletedWork();
     return true;
@@ -4801,15 +5022,15 @@ void VkRhiDevice::reclaimCompletedWorkUnlocked() {
             VK_SUCCESS)
             return;
     }
+    uint64_t completed = m_data->completedSubmissionSequence.load(std::memory_order_relaxed);
     while (!m_data->pendingSubmissions.empty()) {
         const auto& submission = m_data->pendingSubmissions.front();
         const size_t queueIndex = queueTimelineIndex(submission.queue);
         if (queueIndex >= completedQueueValues.size() || completedQueueValues[queueIndex] < submission.queueValue)
             break;
-        m_data->completedSubmissionSequence = submission.sequence;
+        completed = submission.sequence;
         m_data->pendingSubmissions.pop_front();
     }
-    const uint64_t completed = m_data->completedSubmissionSequence;
     for (auto it = m_data->pendingLists.begin(); it != m_data->pendingLists.end();) {
         const size_t queueIndex = queueTimelineIndex(it->queue);
         if (queueIndex < completedQueueValues.size() && completedQueueValues[queueIndex] >= it->queueValue) {
@@ -4822,6 +5043,12 @@ void VkRhiDevice::reclaimCompletedWorkUnlocked() {
     while (!m_data->deferredObjects.empty() && m_data->deferredObjects.front().sequence <= completed) {
         const auto item = m_data->deferredObjects.front();
         destroyDeferredObject(*m_data, item);
+        if (item.type == VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR || item.type == VK_OBJECT_TYPE_MICROMAP_EXT) {
+            auto* backingBuffer = findRecord(m_data->buffers, item.accelerationStructureBuffer);
+            if (backingBuffer != nullptr) {
+                eraseDeferredBackingRange(backingBuffer->deferredBackingRanges, item.type, item.object);
+            }
+        }
         m_data->deferredObjects.pop_front();
     }
     while (!m_data->deferredBuffers.empty() && m_data->deferredBuffers.front().sequence <= completed) {
@@ -4843,6 +5070,12 @@ void VkRhiDevice::reclaimCompletedWorkUnlocked() {
         vmaFreeMemory(m_data->allocator, m_data->deferredMemories.front().allocation);
         m_data->deferredMemories.pop_front();
     }
+    // Publish completed watermarks with release semantics only after pending command lists and deferred destructions
+    // up to those watermarks have been retired, so lock-free queries in isSubmissionComplete observe consistent state.
+    for (size_t index = 0u; index < completedQueueValues.size(); ++index) {
+        m_data->completedQueueTimelineValues[index].store(completedQueueValues[index], std::memory_order_release);
+    }
+    m_data->completedSubmissionSequence.store(completed, std::memory_order_release);
 }
 
 VkRhiCommandListPool::VkRhiCommandListPool(VkRhiDevice& device, const RhiCommandListPoolDesc& desc)
@@ -5884,23 +6117,7 @@ bool VkRhiCommandList::buildAccelerationStructures(const RhiAccelerationStructur
                 return false;
             }
         }
-        const bool overlapsAccelerationStructure =
-            std::any_of(m_device->m_data->accelerationStructures.begin(),
-                        m_device->m_data->accelerationStructures.end(), [&](const auto& entry) {
-                            const RhiAccelerationStructureDesc& accelerationStructure = entry.second.desc;
-                            return accelerationStructure.buffer.index == build.scratchBuffer.index &&
-                                   accelerationStructure.buffer.generation == build.scratchBuffer.generation &&
-                                   rangesOverlap(accelerationStructure.offset, accelerationStructure.size,
-                                                 build.scratchOffset, scratchSize);
-                        });
-        const bool overlapsMicromap =
-            std::any_of(m_device->m_data->micromaps.begin(), m_device->m_data->micromaps.end(), [&](const auto& entry) {
-                const RhiMicromapDesc& micromap = entry.second.desc;
-                return micromap.buffer.index == build.scratchBuffer.index &&
-                       micromap.buffer.generation == build.scratchBuffer.generation &&
-                       rangesOverlap(micromap.offset, micromap.size, build.scratchOffset, scratchSize);
-            });
-        if (overlapsAccelerationStructure || overlapsMicromap) {
+        if (hasOverlappingBackingRange(*scratch, build.scratchOffset, scratchSize, false)) {
             return false;
         }
         scratchRanges.push_back({build.scratchBuffer, build.scratchOffset, scratchSize});
@@ -5992,23 +6209,7 @@ bool VkRhiCommandList::buildMicromaps(const RhiMicromapBuildDesc* builds, const 
                 return false;
             }
         }
-        const bool overlapsMicromap =
-            std::any_of(m_device->m_data->micromaps.begin(), m_device->m_data->micromaps.end(), [&](const auto& entry) {
-                const RhiMicromapDesc& micromap = entry.second.desc;
-                return micromap.buffer.index == build.scratchBuffer.index &&
-                       micromap.buffer.generation == build.scratchBuffer.generation &&
-                       rangesOverlap(micromap.offset, micromap.size, build.scratchOffset, nativeSizes.buildScratchSize);
-            });
-        const bool overlapsAccelerationStructure =
-            std::any_of(m_device->m_data->accelerationStructures.begin(),
-                        m_device->m_data->accelerationStructures.end(), [&](const auto& entry) {
-                            const RhiAccelerationStructureDesc& accelerationStructure = entry.second.desc;
-                            return accelerationStructure.buffer.index == build.scratchBuffer.index &&
-                                   accelerationStructure.buffer.generation == build.scratchBuffer.generation &&
-                                   rangesOverlap(accelerationStructure.offset, accelerationStructure.size,
-                                                 build.scratchOffset, nativeSizes.buildScratchSize);
-                        });
-        if (overlapsMicromap || overlapsAccelerationStructure) {
+        if (hasOverlappingBackingRange(*scratch, build.scratchOffset, nativeSizes.buildScratchSize, false)) {
             return false;
         }
         scratchRanges.push_back({build.scratchBuffer, build.scratchOffset, nativeSizes.buildScratchSize});

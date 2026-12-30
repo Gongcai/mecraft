@@ -76,6 +76,19 @@ private:
 };
 
 struct VkRhiDeviceData {
+    /// Tracks a byte range within a backing buffer occupied by a live acceleration structure or micromap.
+    struct BackingRange {
+        uint64_t key = 0u;
+        uint64_t offset = 0u;
+        uint64_t size = 0u;
+    };
+    /// Tracks a byte range within a backing buffer occupied by a deferred acceleration structure or micromap.
+    struct DeferredBackingRange {
+        VkObjectType type = VK_OBJECT_TYPE_UNKNOWN;
+        uint64_t object = 0u;
+        uint64_t offset = 0u;
+        uint64_t size = 0u;
+    };
     struct Buffer {
         VkBuffer buffer = VK_NULL_HANDLE;
         VmaAllocation allocation = VK_NULL_HANDLE;
@@ -84,6 +97,9 @@ struct VkRhiDeviceData {
         void* mapped = nullptr;
         VkRhiResourceLifetime lifetime{};
         uint64_t allocationBytes = 0u;
+        std::vector<BackingRange> liveAccelerationStructureRanges;
+        std::vector<BackingRange> liveMicromapRanges;
+        std::vector<DeferredBackingRange> deferredBackingRanges;
     };
     struct Texture {
         VkImage image = VK_NULL_HANDLE;
@@ -94,6 +110,7 @@ struct VkRhiDeviceData {
         bool swapchainAttachment = false;
         VkRhiResourceLifetime lifetime{};
         uint64_t allocationBytes = 0u;
+        uint32_t liveViewCount = 0u;
     };
     struct TextureView {
         VkImageView view = VK_NULL_HANDLE;
@@ -220,7 +237,10 @@ struct VkRhiDeviceData {
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
     std::array<VkSemaphore, 3u> queueTimelines{};
     std::array<uint64_t, 3u> lastQueueTimelineValues{};
-    uint64_t completedSubmissionSequence = 0u;
+    /// Highest timeline semaphore value already observed and reclaimed for each logical queue.
+    std::array<std::atomic<uint64_t>, 3u> completedQueueTimelineValues{};
+    /// Highest global submission sequence whose work and deferred destructions have been reclaimed.
+    std::atomic<uint64_t> completedSubmissionSequence{0u};
     VkSemaphore externalFrameCompletionSemaphore = VK_NULL_HANDLE;
     uint64_t externalFrameCompletionValue = 0u;
     bool frameGenerationAcquireLayoutPending = false;
@@ -264,6 +284,13 @@ struct VkRhiDeviceData {
     bool surfaceLost = false;
     uint32_t requestedWidth = 1u;
     uint32_t requestedHeight = 1u;
+    /// Cached framebuffer dimensions maintained by chained GLFW callbacks to avoid per-frame X11 queries.
+    int cachedFramebufferWidth = 0;
+    int cachedFramebufferHeight = 0;
+    bool windowIconified = false;
+    bool windowCallbacksRegistered = false;
+    GLFWframebuffersizefun previousFramebufferSizeCallback = nullptr;
+    GLFWwindowiconifyfun previousWindowIconifyCallback = nullptr;
     RhiHandleAllocator<RhiBufferHandle> bufferHandles;
     RhiHandleAllocator<RhiTextureHandle> textureHandles;
     RhiHandleAllocator<RhiTextureViewHandle> textureViewHandles;

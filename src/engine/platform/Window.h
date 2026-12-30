@@ -48,12 +48,12 @@ public:
     /// Polls pending platform window and input events.
     void pollEvents();
 
-    /// Queries the current logical window size in screen coordinates.
-    /// @return Window dimensions, or {0, 0} when no live window exists.
+    /// Returns the cached logical window size in screen coordinates, updated via GLFW callbacks.
+    /// @return Window dimensions, or {0, 0} when no live window exists or while iconified.
     [[nodiscard]] WindowSize getWindowSize() const;
 
-    /// Queries the current framebuffer size in pixels.
-    /// @return Framebuffer dimensions, or {0, 0} when no live window exists.
+    /// Returns the cached framebuffer size in pixels, updated via GLFW callbacks.
+    /// @return Framebuffer dimensions, or {0, 0} when no live window exists or while iconified.
     [[nodiscard]] FramebufferSize getFramebufferSize() const;
 
     /// Returns the current framebuffer width in pixels.
@@ -78,6 +78,10 @@ public:
     /// @return True while the GLFW window is in fullscreen mode.
     [[nodiscard]] bool isFullscreen() const;
 
+    /// Reports whether the window is currently iconified (minimized).
+    /// @return True when a live window exists and GLFW has reported it as iconified.
+    [[nodiscard]] bool isIconified() const;
+
     /// Reports whether the current GLFW platform can perform a fullscreen state change.
     /// @return True when a live window and a usable monitor mode are available.
     [[nodiscard]] bool fullscreenControlAvailable() const;
@@ -86,11 +90,31 @@ public:
     [[nodiscard]] GLFWwindow* getHandle() const;
 
 private:
+    /// Queries GLFW once to synchronize cached window and framebuffer dimensions.
+    void refreshCachedSizes();
+
+    /// Queries GLFW once to synchronize cached dimensions and iconified state.
+    void refreshCachedMetrics();
+
+    /// GLFW window size callback updating cached logical dimensions and chaining prior handlers.
+    static void windowSizeCallback(GLFWwindow* window, int width, int height);
+
+    /// GLFW framebuffer size callback updating cached pixel dimensions and chaining prior handlers.
+    static void framebufferSizeCallback(GLFWwindow* window, int width, int height);
+
+    /// GLFW iconify callback updating minimized state, refreshing sizes on restore, and chaining prior handlers.
+    static void windowIconifyCallback(GLFWwindow* window, int iconified);
+
     GLFWwindow* m_window = nullptr;
     bool m_platformInitialized = false;
     int m_windowedX = 0;
     int m_windowedY = 0;
     int m_windowedWidth = 0;
     int m_windowedHeight = 0;
+    int m_windowWidth = 0;
+    int m_windowHeight = 0;
+    int m_framebufferWidth = 0;
+    int m_framebufferHeight = 0;
     bool m_fullscreen = false;
+    bool m_iconified = false;
 };

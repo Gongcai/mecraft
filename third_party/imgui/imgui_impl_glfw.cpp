@@ -251,6 +251,12 @@ struct ImGui_ImplGlfw_Data
     GLFWcursor*             LastMouseCursor;
 #endif
     ImVec2                  LastValidMousePos;
+    int                     CachedWindowWidth;
+    int                     CachedWindowHeight;
+    int                     CachedFramebufferWidth;
+    int                     CachedFramebufferHeight;
+    bool                    CachedWindowIconified;
+    bool                    HasCachedWindowMetrics;
     bool                    IsWayland;
     bool                    InstalledCallbacks;
     bool                    CallbacksChainForAllWindows;
@@ -268,6 +274,9 @@ struct ImGui_ImplGlfw_Data
     GLFWkeyfun              PrevUserCallbackKey;
     GLFWcharfun             PrevUserCallbackChar;
     GLFWmonitorfun          PrevUserCallbackMonitor;
+    GLFWwindowsizefun       PrevUserCallbackWindowSize;
+    GLFWframebuffersizefun  PrevUserCallbackFramebufferSize;
+    GLFWwindowiconifyfun    PrevUserCallbackWindowIconify;
 #ifdef _WIN32
     WNDPROC                 PrevWndProc;
 #endif
@@ -663,6 +672,80 @@ void ImGui_ImplGlfw_MonitorCallback(GLFWmonitor*, int)
     // Unused in 'master' branch but 'docking' branch will use this, so we declare it ahead of it so if you have to install callbacks you can install this one too.
 }
 
+// Queries GLFW once to synchronize cached window dimensions, framebuffer dimensions, and iconified state.
+static void ImGui_ImplGlfw_RefreshCachedWindowMetrics(ImGui_ImplGlfw_Data* bd, GLFWwindow* window)
+{
+    glfwGetWindowSize(window, &bd->CachedWindowWidth, &bd->CachedWindowHeight);
+    glfwGetFramebufferSize(window, &bd->CachedFramebufferWidth, &bd->CachedFramebufferHeight);
+#ifdef EMSCRIPTEN_USE_EMBEDDED_GLFW3
+    bd->CachedWindowIconified = false;
+#else
+    bd->CachedWindowIconified = glfwGetWindowAttrib(window, GLFW_ICONIFIED) != 0;
+#endif
+    bd->HasCachedWindowMetrics = true;
+}
+
+void ImGui_ImplGlfw_WindowSizeCallback(GLFWwindow* window, int width, int height)
+{
+#ifdef MECRAFT_DEBUG
+    const auto debug_start = std::chrono::steady_clock::now();
+#endif
+    ImGui_ImplGlfw_Data* bd = ImGui_ImplGlfw_GetBackendData(window);
+    if (bd->PrevUserCallbackWindowSize != nullptr && ImGui_ImplGlfw_ShouldChainCallback(bd, window))
+        bd->PrevUserCallbackWindowSize(window, width, height);
+
+    if (window == bd->Window)
+    {
+        bd->CachedWindowWidth = width;
+        bd->CachedWindowHeight = height;
+    }
+#ifdef MECRAFT_DEBUG
+    ImGui_ImplGlfw_DebugRecordCallback(debug_start);
+#endif
+}
+
+void ImGui_ImplGlfw_FramebufferSizeCallback(GLFWwindow* window, int width, int height)
+{
+#ifdef MECRAFT_DEBUG
+    const auto debug_start = std::chrono::steady_clock::now();
+#endif
+    ImGui_ImplGlfw_Data* bd = ImGui_ImplGlfw_GetBackendData(window);
+    if (bd->PrevUserCallbackFramebufferSize != nullptr && ImGui_ImplGlfw_ShouldChainCallback(bd, window))
+        bd->PrevUserCallbackFramebufferSize(window, width, height);
+
+    if (window == bd->Window)
+    {
+        bd->CachedFramebufferWidth = width;
+        bd->CachedFramebufferHeight = height;
+    }
+#ifdef MECRAFT_DEBUG
+    ImGui_ImplGlfw_DebugRecordCallback(debug_start);
+#endif
+}
+
+void ImGui_ImplGlfw_WindowIconifyCallback(GLFWwindow* window, int iconified)
+{
+#ifdef MECRAFT_DEBUG
+    const auto debug_start = std::chrono::steady_clock::now();
+#endif
+    ImGui_ImplGlfw_Data* bd = ImGui_ImplGlfw_GetBackendData(window);
+    if (bd->PrevUserCallbackWindowIconify != nullptr && ImGui_ImplGlfw_ShouldChainCallback(bd, window))
+        bd->PrevUserCallbackWindowIconify(window, iconified);
+
+    if (window == bd->Window)
+    {
+        bd->CachedWindowIconified = (iconified != 0);
+        if (!bd->CachedWindowIconified)
+        {
+            glfwGetWindowSize(window, &bd->CachedWindowWidth, &bd->CachedWindowHeight);
+            glfwGetFramebufferSize(window, &bd->CachedFramebufferWidth, &bd->CachedFramebufferHeight);
+        }
+    }
+#ifdef MECRAFT_DEBUG
+    ImGui_ImplGlfw_DebugRecordCallback(debug_start);
+#endif
+}
+
 #ifdef EMSCRIPTEN_USE_EMBEDDED_GLFW3
 static EM_BOOL ImGui_ImplEmscripten_WheelCallback(int, const EmscriptenWheelEvent* ev, void* user_data)
 {
@@ -745,6 +828,10 @@ void ImGui_ImplGlfw_InstallCallbacks(GLFWwindow* window)
     bd->PrevUserCallbackKey = glfwSetKeyCallback(window, ImGui_ImplGlfw_KeyCallback);
     bd->PrevUserCallbackChar = glfwSetCharCallback(window, ImGui_ImplGlfw_CharCallback);
     bd->PrevUserCallbackMonitor = glfwSetMonitorCallback(ImGui_ImplGlfw_MonitorCallback);
+    bd->PrevUserCallbackWindowSize = glfwSetWindowSizeCallback(window, ImGui_ImplGlfw_WindowSizeCallback);
+    bd->PrevUserCallbackFramebufferSize = glfwSetFramebufferSizeCallback(window, ImGui_ImplGlfw_FramebufferSizeCallback);
+    bd->PrevUserCallbackWindowIconify = glfwSetWindowIconifyCallback(window, ImGui_ImplGlfw_WindowIconifyCallback);
+    ImGui_ImplGlfw_RefreshCachedWindowMetrics(bd, window);
     bd->InstalledCallbacks = true;
 }
 
@@ -762,7 +849,11 @@ void ImGui_ImplGlfw_RestoreCallbacks(GLFWwindow* window)
     glfwSetKeyCallback(window, bd->PrevUserCallbackKey);
     glfwSetCharCallback(window, bd->PrevUserCallbackChar);
     glfwSetMonitorCallback(bd->PrevUserCallbackMonitor);
+    glfwSetWindowSizeCallback(window, bd->PrevUserCallbackWindowSize);
+    glfwSetFramebufferSizeCallback(window, bd->PrevUserCallbackFramebufferSize);
+    glfwSetWindowIconifyCallback(window, bd->PrevUserCallbackWindowIconify);
     bd->InstalledCallbacks = false;
+    bd->HasCachedWindowMetrics = false;
     bd->PrevUserCallbackWindowFocus = nullptr;
     bd->PrevUserCallbackCursorEnter = nullptr;
     bd->PrevUserCallbackCursorPos = nullptr;
@@ -771,6 +862,9 @@ void ImGui_ImplGlfw_RestoreCallbacks(GLFWwindow* window)
     bd->PrevUserCallbackKey = nullptr;
     bd->PrevUserCallbackChar = nullptr;
     bd->PrevUserCallbackMonitor = nullptr;
+    bd->PrevUserCallbackWindowSize = nullptr;
+    bd->PrevUserCallbackFramebufferSize = nullptr;
+    bd->PrevUserCallbackWindowIconify = nullptr;
 }
 
 // Set to 'true' to enable chaining installed callbacks for all windows (including secondary viewports created by backends or by user).
@@ -1106,17 +1200,31 @@ float ImGui_ImplGlfw_GetContentScaleForMonitor(GLFWmonitor* monitor)
 #endif
 }
 
-static void ImGui_ImplGlfw_GetWindowSizeAndFramebufferScale(GLFWwindow* window, ImVec2* out_size, ImVec2* out_framebuffer_scale)
+static void ImGui_ImplGlfw_GetWindowSizeAndFramebufferScale(ImGui_ImplGlfw_Data* bd, GLFWwindow* window, ImVec2* out_size, ImVec2* out_framebuffer_scale)
 {
-    int w, h;
-    int display_w, display_h;
-    glfwGetWindowSize(window, &w, &h);
-    glfwGetFramebufferSize(window, &display_w, &display_h);
+    int w = 0;
+    int h = 0;
+    int display_w = 0;
+    int display_h = 0;
+    if (bd != nullptr && bd->Window == window && bd->HasCachedWindowMetrics)
+    {
+        if (!bd->CachedWindowIconified)
+        {
+            w = bd->CachedWindowWidth;
+            h = bd->CachedWindowHeight;
+            display_w = bd->CachedFramebufferWidth;
+            display_h = bd->CachedFramebufferHeight;
+        }
+    }
+    else
+    {
+        glfwGetWindowSize(window, &w, &h);
+        glfwGetFramebufferSize(window, &display_w, &display_h);
+    }
     float fb_scale_x = (w > 0) ? (float)display_w / (float)w : 1.0f;
     float fb_scale_y = (h > 0) ? (float)display_h / (float)h : 1.0f;
 #if GLFW_HAS_WAYLAND
-    ImGui_ImplGlfw_Data* bd = ImGui_ImplGlfw_GetBackendData(window);
-    if (!bd->IsWayland)
+    if (bd != nullptr && !bd->IsWayland)
         fb_scale_x = fb_scale_y = 1.0f;
 #endif
     if (out_size != nullptr)
@@ -1131,8 +1239,8 @@ void ImGui_ImplGlfw_NewFrame()
     ImGui_ImplGlfw_Data* bd = ImGui_ImplGlfw_GetBackendData();
     IM_ASSERT(bd != nullptr && "Context or backend not initialized! Did you call ImGui_ImplGlfw_InitForXXX()?");
 
-    // Setup main viewport size (every frame to accommodate for window resizing)
-    ImGui_ImplGlfw_GetWindowSizeAndFramebufferScale(bd->Window, &io.DisplaySize, &io.DisplayFramebufferScale);
+    // Setup main viewport size from event-cached window metrics to avoid per-frame platform queries.
+    ImGui_ImplGlfw_GetWindowSizeAndFramebufferScale(bd, bd->Window, &io.DisplaySize, &io.DisplayFramebufferScale);
 
     // Setup time step
     // (Accept glfwGetTime() not returning a monotonically increasing value. Seems to happens on disconnecting peripherals and probably on VMs and Emscripten, see #6491, #6189, #6114, #3644)
