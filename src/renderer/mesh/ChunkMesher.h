@@ -28,39 +28,28 @@ struct WireContainerMeshingEntry {
 };
 
 // Snapshot of a single SubChunk for meshing.
-// Contains the 16x16x16 block/light data plus 6-direction border slices.
+// Contains the 16x16x16 interior data, the 18x18x18 neighbor halo, and legacy
+// border slices still inspected by unit tests.
 struct SubChunkMeshingSnapshot {
     // Core data (16x16x16)
-    std::array<BlockStateId, SC_BLOCK_COUNT> blocks{};
-    std::array<BlockStateId, SC_BLOCK_COUNT> fluidBlocks{};
-    std::array<uint8_t, SC_BLOCK_COUNT> lightMap{};
-    std::array<BlockStateId, SC_HALO_BLOCK_COUNT> haloBlocks{};
-    std::array<BlockStateId, SC_HALO_BLOCK_COUNT> haloFluidBlocks{};
-    std::array<uint8_t, SC_HALO_BLOCK_COUNT> haloLightMap{};
+    std::array<BlockStateId, SC_BLOCK_COUNT> blocks;
+    std::array<BlockStateId, SC_BLOCK_COUNT> fluidBlocks;
+    // 18x18x18 padded halo covering [-1, 16]^3 (blocks, effective fluid states, packed light)
+    std::array<BlockStateId, SC_HALO_BLOCK_COUNT> haloBlocks;
+    std::array<BlockStateId, SC_HALO_BLOCK_COUNT> haloFluidBlocks;
+    std::array<uint8_t, SC_HALO_BLOCK_COUNT> haloLightMap;
     std::vector<WireContainerMeshingEntry> wireContainers;
 
-    // Horizontal borders (same as before, but now per-sub-chunk height slice)
-    std::array<BlockStateId, SC_BORDER_SIZE> posXBorder{};
-    std::array<BlockStateId, SC_BORDER_SIZE> negXBorder{};
-    std::array<BlockStateId, SC_BORDER_SIZE> posZBorder{};
-    std::array<BlockStateId, SC_BORDER_SIZE> negZBorder{};
-    std::array<uint8_t, SC_BORDER_SIZE> posXLightBorder{};
-    std::array<uint8_t, SC_BORDER_SIZE> negXLightBorder{};
-    std::array<uint8_t, SC_BORDER_SIZE> posZLightBorder{};
-    std::array<uint8_t, SC_BORDER_SIZE> negZLightBorder{};
-
-    // Vertical borders (+Y and -Y) — new in Phase 2
-    std::array<BlockStateId, SC_BORDER_SIZE> posYBorder{};
-    std::array<BlockStateId, SC_BORDER_SIZE> negYBorder{};
-    std::array<uint8_t, SC_BORDER_SIZE> posYLightBorder{};
-    std::array<uint8_t, SC_BORDER_SIZE> negYLightBorder{};
+    // Mirrored border slices kept for snapshot contract tests (+X blocks, +Y packed light).
+    std::array<BlockStateId, SC_BORDER_SIZE> posXBorder;
+    std::array<uint8_t, SC_BORDER_SIZE> posYLightBorder;
 
     // Column-relative Y base (scy * 16)
     int yBase = 0;
     int worldOffsetX = 0;
     int worldOffsetZ = 0;
     const IWorldView* worldView = nullptr;
-    // Sub-chunk index within the column (0..15)
+    // Sub-chunk index within the column (0..23)
     int scy = 0;
     // Whether this is the topmost sub-chunk (for sky light at y=Chunk::SIZE_Y)
     bool isTopSection = false;
@@ -69,6 +58,9 @@ struct SubChunkMeshingSnapshot {
     // Builds a topology-conforming opaque surface for hardware ray tracing.
     // Raster geometry remains greedily merged independently of this surface.
     bool buildRayTracingGeometry = false;
+    // Tracks whether fluidBlocks contains any non-null entries so pooled snapshots
+    // can skip clearing 32 KB on sections without a waterlogged fluid layer.
+    bool fluidLayerPopulated = false;
 };
 
 using SubChunkMeshingSnapshotPtr = std::shared_ptr<SubChunkMeshingSnapshot>;

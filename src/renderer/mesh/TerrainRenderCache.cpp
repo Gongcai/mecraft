@@ -8,8 +8,32 @@
 #include <algorithm>
 #include <chrono>
 #include <utility>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 namespace {
+
+/// Returns the index of the lowest set bit in a non-zero 32-bit mask.
+/// @param mask Non-zero bitmask.
+/// @return Zero-based bit position in [0, 31].
+int countTrailingZeros32(const uint32_t mask) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(mask);
+#elif defined(_MSC_VER)
+    unsigned long index = 0;
+    _BitScanForward(&index, mask);
+    return static_cast<int>(index);
+#else
+    int bit = 0;
+    uint32_t value = mask;
+    while ((value & 1u) == 0u) {
+        value >>= 1u;
+        ++bit;
+    }
+    return bit;
+#endif
+}
 
 // Integer floor division: rounds toward negative infinity.
 int floorDiv(const int value, const int divisor) {
@@ -20,24 +44,6 @@ int floorDiv(const int value, const int divisor) {
     }
     return q;
 }
-
-// Candidate entry for distance-sorted meshing job submission.
-struct MeshingCandidate {
-    int64_t chunkKey = 0;
-    Chunk* chunk = nullptr;
-    int scy = 0; // Sub-chunk index
-    bool interactiveLightDirty = false;
-    float distanceSq = 0.0f;
-    std::shared_ptr<Chunk> chunkRef;
-    std::shared_ptr<Chunk> neighborPosX;
-    std::shared_ptr<Chunk> neighborNegX;
-    std::shared_ptr<Chunk> neighborPosZ;
-    std::shared_ptr<Chunk> neighborNegZ;
-    std::shared_ptr<Chunk> neighborPosXPosZ;
-    std::shared_ptr<Chunk> neighborPosXNegZ;
-    std::shared_ptr<Chunk> neighborNegXPosZ;
-    std::shared_ptr<Chunk> neighborNegXNegZ;
-};
 
 // Expand an AABB to include a candidate bounding box.
 void expandBounds(glm::vec3& minBounds, glm::vec3& maxBounds, bool& hasBounds, const glm::vec3& candidateMin,
@@ -104,10 +110,15 @@ void TerrainRenderCache::shutdown() {
     m_chunkRenderColumnsRegionSize = 0;
     m_frameSerial = 0;
     m_mdiMeshAllocations.clear();
+    m_mdiAllocatedChunks.clear();
+    m_mdiAllocatedChunkIndices.clear();
     m_mdiAllocationSweepInitialized = false;
+    m_lastMdiAllocationSweepWorldView = nullptr;
     m_lastMdiAllocationSweepActiveRevision = 0;
+    m_lastMdiAllocationSweepActiveCount = 0;
     m_localShadowGeometryRevision = 1u;
     m_meshingInFlight.clear();
+    m_meshingCandidatesScratch.clear();
     m_deferredMeshResults.clear();
     m_deferredTransparentBatch.clear();
     m_transparentPassPlan.clear();
@@ -327,6 +338,59 @@ void TerrainRenderCache::refreshChunkRenderColumnCache(ChunkRenderColumnCache& c
 // MDI allocation management
 // ---------------------------------------------------------------------------
 
+void TerrainRenderCache::recordMdiAllocation(const SubChunkGpuKey& key, const Chunk& chunk, const WorldGpuMesh& mesh) {
+    m_mdiMeshAllocations[key] = MdiMeshAllocation{mesh};
+
+    const uint32_t bit = 1u << key.scy;
+    const auto indexIt = m_mdiAllocatedChunkIndices.find(key.chunkKey);
+    if (indexIt == m_mdiAllocatedChunkIndices.end()) {
+        AllocatedChunkMdiState state;
+        state.chunkKey = key.chunkKey;
+        state.chunkPtr = &chunk;
+        state.renderStateRevision = chunk.getRenderStateRevision();
+        state.allocatedSubChunkMask = bit;
+        m_mdiAllocatedChunkIndices.emplace(key.chunkKey, m_mdiAllocatedChunks.size());
+        m_mdiAllocatedChunks.push_back(state);
+    } else {
+        AllocatedChunkMdiState& state = m_mdiAllocatedChunks[indexIt->second];
+        state.chunkPtr = &chunk;
+        state.allocatedSubChunkMask |= bit;
+        state.renderStateRevision = chunk.getRenderStateRevision();
+    }
+}
+
+void TerrainRenderCache::untrackMdiAllocationBit(const int64_t chunkKey, const int scy) {
+    const auto indexIt = m_mdiAllocatedChunkIndices.find(chunkKey);
+    if (indexIt == m_mdiAllocatedChunkIndices.end()) {
+        return;
+    }
+
+    const size_t idx = indexIt->second;
+    AllocatedChunkMdiState& state = m_mdiAllocatedChunks[idx];
+    state.allocatedSubChunkMask &= ~(1u << scy);
+    if (state.allocatedSubChunkMask != 0u) {
+        return;
+    }
+
+    const size_t lastIdx = m_mdiAllocatedChunks.size() - 1u;
+    if (idx != lastIdx) {
+        m_mdiAllocatedChunks[idx] = m_mdiAllocatedChunks[lastIdx];
+        m_mdiAllocatedChunkIndices[m_mdiAllocatedChunks[idx].chunkKey] = idx;
+    }
+    m_mdiAllocatedChunks.pop_back();
+    m_mdiAllocatedChunkIndices.erase(indexIt);
+}
+
+void TerrainRenderCache::updateMdiAllocatedChunkRevision(const int64_t chunkKey, const Chunk& chunk) {
+    const auto indexIt = m_mdiAllocatedChunkIndices.find(chunkKey);
+    if (indexIt == m_mdiAllocatedChunkIndices.end()) {
+        return;
+    }
+    AllocatedChunkMdiState& state = m_mdiAllocatedChunks[indexIt->second];
+    state.chunkPtr = &chunk;
+    state.renderStateRevision = chunk.getRenderStateRevision();
+}
+
 void TerrainRenderCache::releaseMdiAllocationOnly(const SubChunkGpuKey& key) {
     const auto it = m_mdiMeshAllocations.find(key);
     if (it == m_mdiMeshAllocations.end()) {
@@ -338,6 +402,7 @@ void TerrainRenderCache::releaseMdiAllocationOnly(const SubChunkGpuKey& key) {
         m_worldRenderBuffer->free(it->second.mesh);
     }
     m_mdiMeshAllocations.erase(it);
+    untrackMdiAllocationBit(key.chunkKey, key.scy);
 }
 
 void TerrainRenderCache::advanceLocalShadowGeometryRevision() {
@@ -373,50 +438,137 @@ void TerrainRenderCache::releaseMdiAllocation(const SubChunkGpuKey& key) {
 }
 
 void TerrainRenderCache::releaseStaleMdiAllocations(const IWorldView& worldView) {
+    const uint64_t activeChunkRevision = worldView.getActiveChunkRevision();
+    const auto& activeChunks = worldView.getActiveChunks();
+    const size_t activeChunkCount = activeChunks.size();
+
     if (m_mdiMeshAllocations.empty()) {
         m_mdiAllocationSweepInitialized = true;
-        m_lastMdiAllocationSweepActiveRevision = worldView.getActiveChunkRevision();
+        m_lastMdiAllocationSweepWorldView = &worldView;
+        m_lastMdiAllocationSweepActiveRevision = activeChunkRevision;
+        m_lastMdiAllocationSweepActiveCount = activeChunkCount;
         return;
     }
 
-    const uint64_t activeChunkRevision = worldView.getActiveChunkRevision();
-    if (m_mdiAllocationSweepInitialized && m_lastMdiAllocationSweepActiveRevision == activeChunkRevision) {
-        return;
+    if (m_mdiAllocationSweepInitialized && m_lastMdiAllocationSweepWorldView == &worldView) {
+        if (m_lastMdiAllocationSweepActiveRevision == activeChunkRevision) {
+            return;
+        }
+        // Every pure chunk insertion increments both activeChunkRevision and activeChunks.size() by 1.
+        // Any unload or replacement causes deltaCount < deltaRevision, so equality proves no resident
+        // chunk was removed or replaced since the last sweep.
+        if (activeChunkRevision > m_lastMdiAllocationSweepActiveRevision &&
+            activeChunkCount > m_lastMdiAllocationSweepActiveCount) {
+            const uint64_t deltaRevision = activeChunkRevision - m_lastMdiAllocationSweepActiveRevision;
+            const uint64_t deltaCount = static_cast<uint64_t>(activeChunkCount - m_lastMdiAllocationSweepActiveCount);
+            if (deltaCount == deltaRevision) {
+                m_lastMdiAllocationSweepActiveRevision = activeChunkRevision;
+                m_lastMdiAllocationSweepActiveCount = activeChunkCount;
+                return;
+            }
+        }
     }
 
-    const auto& activeChunks = worldView.getActiveChunks();
     bool rasterGeometryChanged = false;
-    for (auto it = m_mdiMeshAllocations.begin(); it != m_mdiMeshAllocations.end();) {
-        const auto chunkIt = activeChunks.find(it->first.chunkKey);
-        bool release = (chunkIt == activeChunks.end() || !chunkIt->second);
-        if (!release) {
-            const SubChunk* sc = chunkIt->second->getSubChunk(it->first.scy);
-            if (sc == nullptr || !sc->getMesh().inGlobalPool) {
-                release = true;
-            } else {
+    auto freeSubChunkAllocation = [&](const SubChunkGpuKey& key) {
+        const auto allocIt = m_mdiMeshAllocations.find(key);
+        if (allocIt == m_mdiMeshAllocations.end()) {
+            return;
+        }
+        m_worldRenderBuffer->free(allocIt->second.mesh);
+        m_blasCache.remove(key);
+        m_mdiMeshAllocations.erase(allocIt);
+        rasterGeometryChanged = true;
+    };
+
+    for (size_t idx = 0; idx < m_mdiAllocatedChunks.size();) {
+        AllocatedChunkMdiState& entry = m_mdiAllocatedChunks[idx];
+        const auto chunkIt = activeChunks.find(entry.chunkKey);
+        const bool chunkRemovedOrReplaced =
+            (chunkIt == activeChunks.end() || !chunkIt->second || chunkIt->second.get() != entry.chunkPtr);
+
+        if (chunkRemovedOrReplaced) {
+            uint32_t mask = entry.allocatedSubChunkMask;
+            while (mask != 0u) {
+                const int scy = countTrailingZeros32(mask);
+                mask &= (mask - 1u);
+                freeSubChunkAllocation(SubChunkGpuKey{entry.chunkKey, scy});
+            }
+
+            const int64_t removedKey = entry.chunkKey;
+            const size_t lastIdx = m_mdiAllocatedChunks.size() - 1u;
+            if (idx != lastIdx) {
+                m_mdiAllocatedChunks[idx] = m_mdiAllocatedChunks[lastIdx];
+                m_mdiAllocatedChunkIndices[m_mdiAllocatedChunks[idx].chunkKey] = idx;
+            }
+            m_mdiAllocatedChunks.pop_back();
+            m_mdiAllocatedChunkIndices.erase(removedKey);
+            continue;
+        }
+
+        const Chunk& chunk = *chunkIt->second;
+        const uint64_t currentRenderRev = chunk.getRenderStateRevision();
+        if (currentRenderRev == entry.renderStateRevision) {
+            ++idx;
+            continue;
+        }
+
+        uint32_t remainingMask = entry.allocatedSubChunkMask;
+        uint32_t mask = remainingMask;
+        while (mask != 0u) {
+            const int scy = countTrailingZeros32(mask);
+            mask &= (mask - 1u);
+            const SubChunkGpuKey key{entry.chunkKey, scy};
+            const auto allocIt = m_mdiMeshAllocations.find(key);
+            if (allocIt == m_mdiMeshAllocations.end()) {
+                remainingMask &= ~(1u << scy);
+                continue;
+            }
+
+            const SubChunk* sc = chunk.getSubChunk(scy);
+            bool release = (sc == nullptr || !sc->getMesh().inGlobalPool);
+            if (!release) {
                 const SubChunkMesh& current = sc->getMesh();
-                release = current.opaqueRange.generation != it->second.mesh.opaque.generation ||
-                          current.cutoutRange.generation != it->second.mesh.cutout.generation ||
-                          current.cutoutDistanceRange.generation != it->second.mesh.cutoutDistance.generation ||
-                          current.transparentRange.generation != it->second.mesh.transparent.generation ||
-                          current.waterRange.generation != it->second.mesh.water.generation;
+                const WorldGpuMesh& tracked = allocIt->second.mesh;
+                release = current.opaqueRange.generation != tracked.opaque.generation ||
+                          current.cutoutRange.generation != tracked.cutout.generation ||
+                          current.cutoutDistanceRange.generation != tracked.cutoutDistance.generation ||
+                          current.transparentRange.generation != tracked.transparent.generation ||
+                          current.waterRange.generation != tracked.water.generation;
+            }
+
+            if (release) {
+                m_worldRenderBuffer->free(allocIt->second.mesh);
+                m_blasCache.remove(key);
+                m_mdiMeshAllocations.erase(allocIt);
+                remainingMask &= ~(1u << scy);
+                rasterGeometryChanged = true;
             }
         }
 
-        if (release) {
-            m_worldRenderBuffer->free(it->second.mesh);
-            m_blasCache.remove(it->first);
-            it = m_mdiMeshAllocations.erase(it);
-            rasterGeometryChanged = true;
+        if (remainingMask == 0u) {
+            const int64_t removedKey = entry.chunkKey;
+            const size_t lastIdx = m_mdiAllocatedChunks.size() - 1u;
+            if (idx != lastIdx) {
+                m_mdiAllocatedChunks[idx] = m_mdiAllocatedChunks[lastIdx];
+                m_mdiAllocatedChunkIndices[m_mdiAllocatedChunks[idx].chunkKey] = idx;
+            }
+            m_mdiAllocatedChunks.pop_back();
+            m_mdiAllocatedChunkIndices.erase(removedKey);
         } else {
-            ++it;
+            entry.allocatedSubChunkMask = remainingMask;
+            entry.renderStateRevision = currentRenderRev;
+            ++idx;
         }
     }
+
     if (rasterGeometryChanged) {
         advanceLocalShadowGeometryRevision();
     }
     m_mdiAllocationSweepInitialized = true;
+    m_lastMdiAllocationSweepWorldView = &worldView;
     m_lastMdiAllocationSweepActiveRevision = activeChunkRevision;
+    m_lastMdiAllocationSweepActiveCount = activeChunkCount;
 }
 
 // ---------------------------------------------------------------------------
@@ -425,13 +577,13 @@ void TerrainRenderCache::releaseStaleMdiAllocations(const IWorldView& worldView)
 
 void TerrainRenderCache::submitMeshingJobs(const IWorldView& worldView, const glm::vec3& cameraPos) {
     refreshRayTracingMeshRevisions(worldView);
-    std::vector<MeshingCandidate> candidates;
+    m_meshingCandidatesScratch.clear();
     const auto& activeChunks = worldView.getActiveChunks();
 
-    auto findSharedByCoords = [&](const int cx, const int cz) -> std::shared_ptr<Chunk> {
+    auto findChunkPtrByCoords = [&](const int cx, const int cz) -> const Chunk* {
         const int64_t key = IWorldView::chunkKey(cx, cz);
-        auto it = activeChunks.find(key);
-        return (it != activeChunks.end()) ? it->second : nullptr;
+        const auto it = activeChunks.find(key);
+        return (it != activeChunks.end()) ? it->second.get() : nullptr;
     };
 
     // Build sub-chunk key for in-flight tracking: pack chunkKey + scy
@@ -453,14 +605,26 @@ void TerrainRenderCache::submitMeshingJobs(const IWorldView& worldView, const gl
     };
 
     for (const auto& pair : activeChunks) {
-        const int64_t chunkKey = pair.first;
+        if (!pair.second) {
+            continue;
+        }
         Chunk& chunk = *pair.second;
+        uint32_t dirtyMask = chunk.dirtySubChunkMask();
+        if (dirtyMask == 0u) {
+            continue;
+        }
 
-        // Check each sub-chunk individually
-        for (int scy = 0; scy < Chunk::NUM_SUB_CHUNKS; ++scy) {
-            // Skip if not dirty
-            if (!chunk.isSubChunkDirty(scy))
-                continue;
+        const int64_t chunkKey = pair.first;
+        const glm::ivec3 offset = chunk.getWorldOffset();
+        const float centerX = static_cast<float>(offset.x) + Chunk::SIZE_X * 0.5f;
+        const float centerZ = static_cast<float>(offset.z) + Chunk::SIZE_Z * 0.5f;
+        const float dx = centerX - cameraPos.x;
+        const float dz = centerZ - cameraPos.z;
+        const float distanceSq = dx * dx + dz * dz;
+
+        while (dirtyMask != 0u) {
+            const int scy = countTrailingZeros32(dirtyMask);
+            dirtyMask &= (dirtyMask - 1u);
 
             // Skip if already in flight
             const int64_t flightKey = subChunkFlightKey(chunkKey, scy);
@@ -475,38 +639,23 @@ void TerrainRenderCache::submitMeshingJobs(const IWorldView& worldView, const gl
                 continue;
             }
 
-            const glm::ivec3 offset = chunk.getWorldOffset();
-            const float centerX = static_cast<float>(offset.x) + Chunk::SIZE_X * 0.5f;
-            const float centerZ = static_cast<float>(offset.z) + Chunk::SIZE_Z * 0.5f;
-            const float dx = centerX - cameraPos.x;
-            const float dz = centerZ - cameraPos.z;
-
             MeshingCandidate candidate;
             candidate.chunkKey = chunkKey;
             candidate.chunk = &chunk;
             candidate.scy = scy;
             candidate.interactiveLightDirty = chunk.isInteractiveLightSubChunkDirty(scy);
-            candidate.distanceSq = dx * dx + dz * dz;
-            candidate.chunkRef = pair.second;
-            candidate.neighborPosX = findSharedByCoords(chunk.m_chunkX + 1, chunk.m_chunkZ);
-            candidate.neighborNegX = findSharedByCoords(chunk.m_chunkX - 1, chunk.m_chunkZ);
-            candidate.neighborPosZ = findSharedByCoords(chunk.m_chunkX, chunk.m_chunkZ + 1);
-            candidate.neighborNegZ = findSharedByCoords(chunk.m_chunkX, chunk.m_chunkZ - 1);
-            candidate.neighborPosXPosZ = findSharedByCoords(chunk.m_chunkX + 1, chunk.m_chunkZ + 1);
-            candidate.neighborPosXNegZ = findSharedByCoords(chunk.m_chunkX + 1, chunk.m_chunkZ - 1);
-            candidate.neighborNegXPosZ = findSharedByCoords(chunk.m_chunkX - 1, chunk.m_chunkZ + 1);
-            candidate.neighborNegXNegZ = findSharedByCoords(chunk.m_chunkX - 1, chunk.m_chunkZ - 1);
-            candidates.push_back(std::move(candidate));
+            candidate.distanceSq = distanceSq;
+            m_meshingCandidatesScratch.push_back(candidate);
         }
     }
 
     const int availableInFlightSlots = std::max(0, m_meshingMaxInFlight - static_cast<int>(m_meshingInFlight.size()));
-    const int interactiveCandidateCount =
-        static_cast<int>(std::count_if(candidates.begin(), candidates.end(), [](const MeshingCandidate& candidate) {
-            return candidate.interactiveLightDirty;
-        }));
+    const int interactiveCandidateCount = static_cast<int>(
+        std::count_if(m_meshingCandidatesScratch.begin(), m_meshingCandidatesScratch.end(),
+                      [](const MeshingCandidate& candidate) { return candidate.interactiveLightDirty; }));
     const int submitBudget = std::max(m_meshingSubmitBudget, interactiveCandidateCount);
-    const int submitCount = std::min({submitBudget, availableInFlightSlots, static_cast<int>(candidates.size())});
+    const int submitCount =
+        std::min({submitBudget, availableInFlightSlots, static_cast<int>(m_meshingCandidatesScratch.size())});
     if (submitCount <= 0) {
         return;
     }
@@ -523,13 +672,14 @@ void TerrainRenderCache::submitMeshingJobs(const IWorldView& worldView, const gl
         }
         return lhs.scy < rhs.scy;
     };
-    std::partial_sort(candidates.begin(), candidates.begin() + submitCount, candidates.end(), candidateLess);
+    std::partial_sort(m_meshingCandidatesScratch.begin(), m_meshingCandidatesScratch.begin() + submitCount,
+                      m_meshingCandidatesScratch.end(), candidateLess);
 
     const auto submitStartTime = std::chrono::steady_clock::now();
     for (int index = 0; index < submitCount; ++index) {
         const double elapsedMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submitStartTime).count();
-        const MeshingCandidate& candidate = candidates[static_cast<size_t>(index)];
+        const MeshingCandidate& candidate = m_meshingCandidatesScratch[static_cast<size_t>(index)];
         if (!candidate.interactiveLightDirty && elapsedMs >= static_cast<double>(m_meshingSubmitTimeBudgetMs)) {
             break;
         }
@@ -538,19 +688,45 @@ void TerrainRenderCache::submitMeshingJobs(const IWorldView& worldView, const gl
             continue;
         }
 
+        Chunk& chunk = *candidate.chunk;
+        // Resolve cardinal and diagonal neighbors only for the selected candidates.
+        const Chunk* neighborPosX =
+            chunk.neighbors[0] ? chunk.neighbors[0] : findChunkPtrByCoords(chunk.m_chunkX + 1, chunk.m_chunkZ);
+        const Chunk* neighborNegX =
+            chunk.neighbors[1] ? chunk.neighbors[1] : findChunkPtrByCoords(chunk.m_chunkX - 1, chunk.m_chunkZ);
+        const Chunk* neighborPosZ =
+            chunk.neighbors[2] ? chunk.neighbors[2] : findChunkPtrByCoords(chunk.m_chunkX, chunk.m_chunkZ + 1);
+        const Chunk* neighborNegZ =
+            chunk.neighbors[3] ? chunk.neighbors[3] : findChunkPtrByCoords(chunk.m_chunkX, chunk.m_chunkZ - 1);
+        const Chunk* neighborPosXPosZ =
+            (neighborPosX && neighborPosX->neighbors[2])
+                ? neighborPosX->neighbors[2]
+                : findChunkPtrByCoords(chunk.m_chunkX + 1, chunk.m_chunkZ + 1);
+        const Chunk* neighborPosXNegZ =
+            (neighborPosX && neighborPosX->neighbors[3])
+                ? neighborPosX->neighbors[3]
+                : findChunkPtrByCoords(chunk.m_chunkX + 1, chunk.m_chunkZ - 1);
+        const Chunk* neighborNegXPosZ =
+            (neighborNegX && neighborNegX->neighbors[2])
+                ? neighborNegX->neighbors[2]
+                : findChunkPtrByCoords(chunk.m_chunkX - 1, chunk.m_chunkZ + 1);
+        const Chunk* neighborNegXNegZ =
+            (neighborNegX && neighborNegX->neighbors[3])
+                ? neighborNegX->neighbors[3]
+                : findChunkPtrByCoords(chunk.m_chunkX - 1, chunk.m_chunkZ - 1);
+
         SubChunkMeshingJob job;
         job.chunkKey = candidate.chunkKey;
         job.scy = candidate.scy;
-        job.revision = candidate.chunk->getSubChunkMeshRevision(candidate.scy);
+        job.revision = chunk.getSubChunkMeshRevision(candidate.scy);
         job.snapshot = ChunkMesher::captureSubChunkSnapshot(
-            *candidate.chunk, candidate.scy, candidate.neighborPosX.get(), candidate.neighborNegX.get(),
-            candidate.neighborPosZ.get(), candidate.neighborNegZ.get(), &worldView,
-            candidate.neighborPosXPosZ.get(), candidate.neighborPosXNegZ.get(),
-            candidate.neighborNegXPosZ.get(), candidate.neighborNegXNegZ.get());
+            chunk, candidate.scy, neighborPosX, neighborNegX, neighborPosZ, neighborNegZ, &worldView,
+            neighborPosXPosZ, neighborPosXNegZ, neighborNegXPosZ, neighborNegXNegZ);
         if (!job.snapshot) {
             continue;
         }
         job.snapshot->buildRayTracingGeometry = m_blasCache.supported() && m_blasCache.enabled();
+        chunk.markSubChunkMeshJobSubmitted(candidate.scy);
 
         const int priority = candidate.interactiveLightDirty ? (-1000000000 + static_cast<int>(candidate.distanceSq))
                                                              : static_cast<int>(candidate.distanceSq);
@@ -575,10 +751,8 @@ bool TerrainRenderCache::isMeshingSettled(const IWorldView& worldView) const {
         if (!entry.second) {
             continue;
         }
-        for (int scy = 0; scy < Chunk::NUM_SUB_CHUNKS; ++scy) {
-            if (entry.second->isSubChunkDirty(scy)) {
-                return false;
-            }
+        if (entry.second->dirtySubChunkMask() != 0u) {
+            return false;
         }
     }
     return true;
@@ -782,8 +956,9 @@ bool TerrainRenderCache::drainMeshingResults(const IWorldView& worldView, RhiCom
             }
 
             releaseMdiAllocationOnly(gpuKey);
-            m_mdiMeshAllocations[gpuKey] = MdiMeshAllocation{gpu};
+            recordMdiAllocation(gpuKey, chunk, gpu);
             chunk.setSubChunkMesh(result.scy, mesh);
+            updateMdiAllocatedChunkRevision(result.chunkKey, chunk);
             advanceLocalShadowGeometryRevision();
             recycleResultMeshData();
 

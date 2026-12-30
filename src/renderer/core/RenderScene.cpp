@@ -924,7 +924,7 @@ bool RenderScene::publishActiveSceneTlas() {
         MECRAFT_LOG_STREAM(std::cerr << "[RenderScene] Global Bindless Set is not initialized on Vulkan\n");
         return false;
     }
-    const std::optional<renderer::rt::SceneTlasView> activeTlas = m_sceneTlasCache.activeView();
+    const std::optional<renderer::rt::SceneTlasViewSummary> activeTlas = m_sceneTlasCache.activeViewSummary();
     if (!activeTlas.has_value()) {
         m_publishedSceneTlasRevision = 0u;
         return true;

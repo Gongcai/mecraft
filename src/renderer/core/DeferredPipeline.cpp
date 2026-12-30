@@ -670,6 +670,7 @@ void DeferredPipeline::init(SharedRenderResources& shared) {
     m_accelerationStructureFrameSequence = 0u;
     m_sceneTlasPrepareCpuMs = 0.0;
     m_rtgiSceneTlasBootstrapCpuMs = 0.0;
+    m_sceneTlasPreparedSignature = {};
 
     // Extract GameResources and ShadowRenderer from shared resources
     if (shared.resources) {
@@ -798,6 +799,7 @@ void DeferredPipeline::shutdown() {
     m_accelerationStructureFrameSequence = 0u;
     m_sceneTlasPrepareCpuMs = 0.0;
     m_rtgiSceneTlasBootstrapCpuMs = 0.0;
+    m_sceneTlasPreparedSignature = {};
 }
 
 bool DeferredPipeline::ensureRtgiValidationOutputTextures(RhiDevice& rhiDevice, const uint32_t width,
@@ -3579,7 +3581,7 @@ bool DeferredPipeline::bootstrapSceneTlasForRtgi(RenderDebugService* const debug
 
     RhiDevice& rhiDevice = *m_shared->rhiDevice;
     renderer::rt::SceneTlasCache& cache = *m_shared->sceneTlasCache;
-    std::optional<renderer::rt::SceneTlasView> activeTlas = cache.activeView();
+    std::optional<renderer::rt::SceneTlasViewSummary> activeTlas = cache.activeViewSummary();
     if (!activeTlas.has_value()) {
         const auto bootstrapCpuStart = std::chrono::steady_clock::now();
         RenderGraph bootstrapGraph;
@@ -3628,7 +3630,7 @@ bool DeferredPipeline::bootstrapSceneTlasForRtgi(RenderDebugService* const debug
             MECRAFT_LOG_STREAM(std::cerr << "[DeferredPipeline] " << cache.lastError() << '\n');
             return false;
         }
-        activeTlas = cache.activeView();
+        activeTlas = cache.activeViewSummary();
     }
     if (!activeTlas.has_value()) {
         MECRAFT_LOG_STREAM(std::cerr << "[DeferredPipeline] RTGI requires a completed Active TLAS\n");
@@ -3647,33 +3649,92 @@ bool DeferredPipeline::bootstrapSceneTlasForRtgi(RenderDebugService* const debug
 
 bool DeferredPipeline::prepareSceneTlas(const glm::vec3& cameraPosition) {
     if (m_shared == nullptr || m_shared->sceneTlasCache == nullptr) {
+        m_sceneTlasPreparedSignature.valid = false;
         return true;
     }
     renderer::rt::SceneTlasCache& cache = *m_shared->sceneTlasCache;
     if (!cache.supported() || !cache.enabled()) {
+        m_sceneTlasPreparedSignature.valid = false;
         return true;
     }
     if (!cache.healthy()) {
+        m_sceneTlasPreparedSignature.valid = false;
         MECRAFT_LOG_STREAM(std::cerr << "[DeferredPipeline] " << cache.lastError() << '\n');
         return false;
     }
     const std::optional<glm::vec3> sceneOrigin = renderer::rt::SceneTlasCache::sceneOriginForCamera(cameraPosition);
     if (!sceneOrigin.has_value()) {
+        m_sceneTlasPreparedSignature.valid = false;
         MECRAFT_LOG_STREAM(std::cerr << "[DeferredPipeline] Camera position is invalid for RT scene rebasing\n");
         return false;
     }
 
     std::vector<renderer::rt::SceneTlasInstanceInput> instances;
-    if (m_shared->deferredGeometryProvider != nullptr) {
+    SceneTlasPreparedSignature currentSignature;
+    const bool externalGeometry = m_shared->deferredGeometryProvider != nullptr;
+    if (externalGeometry) {
+        m_sceneTlasPreparedSignature.valid = false;
         std::string error;
         if (!m_shared->deferredGeometryProvider->collectRayTracingInstances(instances, error)) {
             MECRAFT_LOG_STREAM(std::cerr << "[DeferredPipeline] " << error << '\n');
             return false;
         }
     } else {
+        currentSignature.cache = &cache;
+        currentSignature.terrainCache = m_shared->terrainCache;
+        currentSignature.staticMeshRenderer = m_shared->staticMeshRenderer;
+        currentSignature.tlasDesiredRevision = cache.desiredRevision();
+        currentSignature.terrainActiveRevision =
+            m_shared->terrainCache != nullptr ? m_shared->terrainCache->blasCache().activeRevision() : 0u;
+        currentSignature.sceneOrigin = *sceneOrigin;
+        if (m_shared->staticMeshRenderer != nullptr) {
+            const renderer::rt::StaticMeshBlasStats& blasStats = m_shared->staticMeshRenderer->staticBlasStats();
+            currentSignature.hasStaticMesh = blasStats.geometryCount != 0u;
+            if (currentSignature.hasStaticMesh) {
+                const renderer::rt::SceneBlasResourcePtr& blas = m_shared->staticMeshRenderer->staticBlasResource();
+                currentSignature.staticMeshResident = blasStats.resident;
+                currentSignature.staticMeshOpaque = blasStats.containsOpaque;
+                currentSignature.staticMeshCutout = blasStats.containsCutout;
+                currentSignature.staticMeshDoubleSided = blasStats.containsDoubleSided;
+                currentSignature.staticMeshObjectId = m_shared->staticMeshRenderer->stableObjectId().value;
+                currentSignature.staticMeshBlas = blas.get();
+                currentSignature.staticMeshBlasAddress = blas != nullptr ? blas->deviceAddress() : 0u;
+                currentSignature.staticMeshBlasBytes = blas != nullptr ? blas->blasBytes() : 0u;
+                currentSignature.staticMeshHitData = m_shared->staticMeshRenderer->staticRayTracingResource().get();
+                currentSignature.staticMeshTransform = m_shared->staticMeshRenderer->instanceTransform();
+            }
+        }
+
+        const bool unchanged =
+            m_sceneTlasPreparedSignature.valid && !cache.hasRecordedPending() &&
+            m_sceneTlasPreparedSignature.cache == currentSignature.cache &&
+            m_sceneTlasPreparedSignature.terrainCache == currentSignature.terrainCache &&
+            m_sceneTlasPreparedSignature.staticMeshRenderer == currentSignature.staticMeshRenderer &&
+            m_sceneTlasPreparedSignature.tlasDesiredRevision == currentSignature.tlasDesiredRevision &&
+            m_sceneTlasPreparedSignature.terrainActiveRevision == currentSignature.terrainActiveRevision &&
+            m_sceneTlasPreparedSignature.sceneOrigin.x == currentSignature.sceneOrigin.x &&
+            m_sceneTlasPreparedSignature.sceneOrigin.y == currentSignature.sceneOrigin.y &&
+            m_sceneTlasPreparedSignature.sceneOrigin.z == currentSignature.sceneOrigin.z &&
+            m_sceneTlasPreparedSignature.hasStaticMesh == currentSignature.hasStaticMesh &&
+            (!currentSignature.hasStaticMesh ||
+             (m_sceneTlasPreparedSignature.staticMeshResident == currentSignature.staticMeshResident &&
+              m_sceneTlasPreparedSignature.staticMeshOpaque == currentSignature.staticMeshOpaque &&
+              m_sceneTlasPreparedSignature.staticMeshCutout == currentSignature.staticMeshCutout &&
+              m_sceneTlasPreparedSignature.staticMeshDoubleSided == currentSignature.staticMeshDoubleSided &&
+              m_sceneTlasPreparedSignature.staticMeshObjectId == currentSignature.staticMeshObjectId &&
+              m_sceneTlasPreparedSignature.staticMeshBlas == currentSignature.staticMeshBlas &&
+              m_sceneTlasPreparedSignature.staticMeshBlasAddress == currentSignature.staticMeshBlasAddress &&
+              m_sceneTlasPreparedSignature.staticMeshBlasBytes == currentSignature.staticMeshBlasBytes &&
+              m_sceneTlasPreparedSignature.staticMeshHitData == currentSignature.staticMeshHitData &&
+              std::memcmp(&m_sceneTlasPreparedSignature.staticMeshTransform, &currentSignature.staticMeshTransform,
+                          sizeof(glm::mat4)) == 0));
+        if (unchanged) {
+            return true;
+        }
+
         if (m_shared->terrainCache != nullptr) {
-            const std::vector<TerrainBlasView> terrainViews = m_shared->terrainCache->blasCache().activeViews();
-            instances.reserve(terrainViews.size() + (m_shared->staticMeshRenderer != nullptr ? 1u : 0u));
+            const std::vector<TerrainBlasView>& terrainViews = m_shared->terrainCache->blasCache().activeViewsRef();
+            instances.reserve(terrainViews.size() + (currentSignature.hasStaticMesh ? 1u : 0u));
             for (const TerrainBlasView& terrain : terrainViews) {
                 uint8_t mask = renderer::rt::sceneTlasMaskBit(renderer::rt::SceneTlasInstanceMask::ShadowCaster) |
                                renderer::rt::sceneTlasMaskBit(renderer::rt::SceneTlasInstanceMask::ReflectionVisible);
@@ -3694,40 +3755,40 @@ bool DeferredPipeline::prepareSceneTlas(const glm::vec3& cameraPosition) {
                                      {}});
             }
         }
-        if (m_shared->staticMeshRenderer != nullptr) {
+        if (currentSignature.hasStaticMesh) {
             const renderer::rt::StaticMeshBlasStats& blasStats = m_shared->staticMeshRenderer->staticBlasStats();
-            if (blasStats.geometryCount != 0u) {
-                const renderer::rt::SceneBlasResourcePtr& blas = m_shared->staticMeshRenderer->staticBlasResource();
-                if (blas == nullptr || !blasStats.resident) {
-                    MECRAFT_LOG_STREAM(std::cerr
-                                       << "[DeferredPipeline] Gameplay static mesh has no resident asset-level BLAS\n");
-                    return false;
-                }
-                uint8_t mask = renderer::rt::sceneTlasMaskBit(renderer::rt::SceneTlasInstanceMask::ShadowCaster) |
-                               renderer::rt::sceneTlasMaskBit(renderer::rt::SceneTlasInstanceMask::ReflectionVisible);
-                if (blasStats.containsOpaque) {
-                    mask |= renderer::rt::sceneTlasMaskBit(renderer::rt::SceneTlasInstanceMask::GiOpaque);
-                }
-                if (blasStats.containsCutout) {
-                    mask |= renderer::rt::sceneTlasMaskBit(renderer::rt::SceneTlasInstanceMask::GiCutout);
-                }
-                const renderer::contracts::StableObjectId objectId = m_shared->staticMeshRenderer->stableObjectId();
-                const renderer::rt::StaticMeshRayTracingResourcePtr& hitData =
-                    m_shared->staticMeshRenderer->staticRayTracingResource();
-                if (hitData == nullptr) {
-                    MECRAFT_LOG_STREAM(std::cerr
-                                       << "[DeferredPipeline] Gameplay static mesh has no ray-tracing hit data\n");
-                    return false;
-                }
-                instances.push_back(
-                    {{renderer::rt::SceneTlasInstanceKind::StaticMesh, static_cast<int64_t>(objectId.value), 0},
-                     blas,
-                     m_shared->staticMeshRenderer->instanceTransform(),
-                     mask,
-                     blasStats.containsDoubleSided,
-                     std::nullopt,
-                     hitData});
+            const renderer::rt::SceneBlasResourcePtr& blas = m_shared->staticMeshRenderer->staticBlasResource();
+            if (blas == nullptr || !blasStats.resident) {
+                m_sceneTlasPreparedSignature.valid = false;
+                MECRAFT_LOG_STREAM(std::cerr
+                                   << "[DeferredPipeline] Gameplay static mesh has no resident asset-level BLAS\n");
+                return false;
             }
+            uint8_t mask = renderer::rt::sceneTlasMaskBit(renderer::rt::SceneTlasInstanceMask::ShadowCaster) |
+                           renderer::rt::sceneTlasMaskBit(renderer::rt::SceneTlasInstanceMask::ReflectionVisible);
+            if (blasStats.containsOpaque) {
+                mask |= renderer::rt::sceneTlasMaskBit(renderer::rt::SceneTlasInstanceMask::GiOpaque);
+            }
+            if (blasStats.containsCutout) {
+                mask |= renderer::rt::sceneTlasMaskBit(renderer::rt::SceneTlasInstanceMask::GiCutout);
+            }
+            const renderer::contracts::StableObjectId objectId = m_shared->staticMeshRenderer->stableObjectId();
+            const renderer::rt::StaticMeshRayTracingResourcePtr& hitData =
+                m_shared->staticMeshRenderer->staticRayTracingResource();
+            if (hitData == nullptr) {
+                m_sceneTlasPreparedSignature.valid = false;
+                MECRAFT_LOG_STREAM(std::cerr
+                                   << "[DeferredPipeline] Gameplay static mesh has no ray-tracing hit data\n");
+                return false;
+            }
+            instances.push_back(
+                {{renderer::rt::SceneTlasInstanceKind::StaticMesh, static_cast<int64_t>(objectId.value), 0},
+                 blas,
+                 m_shared->staticMeshRenderer->instanceTransform(),
+                 mask,
+                 blasStats.containsDoubleSided,
+                 std::nullopt,
+                 hitData});
         }
     }
 
@@ -3735,8 +3796,17 @@ bool DeferredPipeline::prepareSceneTlas(const glm::vec3& cameraPosition) {
     switch (result) {
     case renderer::rt::SceneTlasSetResult::Accepted:
     case renderer::rt::SceneTlasSetResult::Unchanged:
-    case renderer::rt::SceneTlasSetResult::Unsupported: return true;
+        if (!externalGeometry) {
+            currentSignature.tlasDesiredRevision = cache.desiredRevision();
+            currentSignature.valid = true;
+            m_sceneTlasPreparedSignature = currentSignature;
+        }
+        return true;
+    case renderer::rt::SceneTlasSetResult::Unsupported:
+        m_sceneTlasPreparedSignature.valid = false;
+        return true;
     case renderer::rt::SceneTlasSetResult::InvalidInstance:
+        m_sceneTlasPreparedSignature.valid = false;
         MECRAFT_LOG_STREAM(std::cerr << "[DeferredPipeline] " << cache.lastError() << '\n');
         return false;
     }

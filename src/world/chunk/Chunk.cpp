@@ -129,8 +129,12 @@ void Chunk::recycleSubChunk(const int scy) {
         subChunk->neighbors[direction] = nullptr;
     }
 
-    m_dirtySubChunkMask &= ~(1u << scy);
+    const uint32_t bit = 1u << scy;
+    m_dirtySubChunkMask &= ~bit;
+    m_submittedSubChunkMask &= ~bit;
+    m_interactiveLightDirtySubChunkMask &= ~bit;
     m_dirty = m_dirtySubChunkMask != 0u;
+    ++m_renderStateRevision;
 
     m_subChunks[scy].reset();
 }
@@ -154,6 +158,7 @@ SubChunk* Chunk::getOrCreateSubChunk(const int scy) {
         sc->m_subChunkY = scy;
         initializeSubChunkLightDefaults(*sc);
         m_dirtySubChunkMask |= (1u << scy);
+        m_submittedSubChunkMask &= ~(1u << scy);
         m_dirty = true;
 
         if (SubChunk* above = getSubChunk(scy + 1)) {
@@ -448,13 +453,7 @@ void Chunk::setBlockImpl(const int x, const int y, const int z, const BlockState
     }
 
     SubChunk* sc = getOrCreateSubChunk(scy);
-    if (markMeshDirty) {
-        sc->setBlock(x, localY, z, stateId);
-        m_dirtySubChunkMask |= (1u << scy);
-        m_dirty = true;
-    } else {
-        sc->setBlockWithoutMeshDirty(x, localY, z, stateId);
-    }
+    sc->setBlockWithoutMeshDirty(x, localY, z, stateId);
     tryRecycleSubChunk(scy);
 
     if (previousState != stateId) {
@@ -657,14 +656,17 @@ void Chunk::setSubChunkMesh(const int scy, const SubChunkMesh& mesh) {
     SubChunk* sc = getOrCreateSubChunk(scy);
     sc->setMesh(mesh);
     ++m_renderStateRevision;
-    m_dirtySubChunkMask &= ~(1u << scy);
-    m_interactiveLightDirtySubChunkMask &= ~(1u << scy);
+    const uint32_t bit = 1u << scy;
+    m_dirtySubChunkMask &= ~bit;
+    m_submittedSubChunkMask &= ~bit;
+    m_interactiveLightDirtySubChunkMask &= ~bit;
     m_dirty = m_dirtySubChunkMask != 0u;
 }
 
 void Chunk::markMeshClean() {
     m_dirty = false;
     m_dirtySubChunkMask = 0;
+    m_submittedSubChunkMask = 0;
     m_interactiveLightDirtySubChunkMask = 0;
     for (int scy = 0; scy < NUM_SUB_CHUNKS; ++scy) {
         if (m_subChunks[scy]) {
@@ -679,14 +681,26 @@ void Chunk::markSubChunkDirty(const int scy) {
         return;
     }
 
-    sc->markDirty();
-    ++m_renderStateRevision;
-    if ((m_dirtySubChunkMask & (1u << scy)) != 0u) {
+    const uint32_t bit = 1u << scy;
+    // Skip redundant revision bumps when the section is already queued dirty and
+    // no meshing job has captured the current revision yet. If a job is already
+    // in flight (submitted bit set), we must advance the revision so stale results
+    // from that job are rejected on drain.
+    if ((m_dirtySubChunkMask & bit) != 0u && (m_submittedSubChunkMask & bit) == 0u) {
         return;
     }
 
-    m_dirtySubChunkMask |= (1u << scy);
+    sc->markDirty();
+    m_dirtySubChunkMask |= bit;
+    m_submittedSubChunkMask &= ~bit;
     m_dirty = true;
+}
+
+void Chunk::markSubChunkMeshJobSubmitted(const int scy) {
+    if (scy < 0 || scy >= NUM_SUB_CHUNKS) {
+        return;
+    }
+    m_submittedSubChunkMask |= (1u << scy);
 }
 
 void Chunk::markInteractiveLightSubChunkDirty(const int scy) {

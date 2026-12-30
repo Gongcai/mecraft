@@ -46,7 +46,12 @@ public:
             return false;
         return (m_dirtySubChunkMask & (1u << scy)) != 0u;
     }
+    [[nodiscard]] uint32_t dirtySubChunkMask() const { return m_dirtySubChunkMask; }
     void markSubChunkDirty(int scy);
+    /// Records that a meshing job snapshot has been captured for the current revision of scy.
+    /// Subsequent markSubChunkDirty() calls will advance the mesh revision to reject stale jobs.
+    /// @param scy Sub-chunk Y index in [0, NUM_SUB_CHUNKS).
+    void markSubChunkMeshJobSubmitted(int scy);
     void markInteractiveLightSubChunkDirty(int scy);
     void markInteractiveLightSubChunksDirty(uint32_t subChunkMask);
     [[nodiscard]] bool isInteractiveLightSubChunkDirty(int scy) const {
@@ -90,6 +95,15 @@ public:
     [[nodiscard]] SubChunk* getOrCreateSubChunk(int scy);
 
     [[nodiscard]] uint8_t getPackedLight(int x, int y, int z) const;
+    /// Returns implicit packed light for an unallocated air sub-chunk at validated coordinates.
+    /// @param x Local X coordinate in [0, SIZE_X).
+    /// @param y Column Y coordinate in [0, SIZE_Y).
+    /// @param z Local Z coordinate in [0, SIZE_Z).
+    /// @return 0xF0 when at or above the column height map, otherwise 0x00.
+    [[nodiscard]] uint8_t getImplicitPackedLightUnchecked(int x, int y, int z) const {
+        return static_cast<uint8_t>(
+            y >= m_heightMap[static_cast<std::size_t>(x) + static_cast<std::size_t>(z) * SIZE_X] ? 0xF0 : 0);
+    }
     // Copies block IDs in x + z * SIZE_X + y * SIZE_X * SIZE_Z order.
     // Destination must hold BLOCK_COUNT entries; each section palette is resolved once.
     void copyBlockIdsTo(BlockID* destination) const;
@@ -143,6 +157,7 @@ private:
 
     bool m_dirty = true;
     uint32_t m_dirtySubChunkMask = 0;
+    uint32_t m_submittedSubChunkMask = 0;
     uint32_t m_interactiveLightDirtySubChunkMask = 0;
     uint64_t m_renderStateRevision = 1;
     uint64_t m_blockContentRevision = 1;

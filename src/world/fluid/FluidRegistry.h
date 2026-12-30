@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #include "../block/Block.h"
@@ -29,7 +30,7 @@ public:
     [[nodiscard]] static uint64_t defaultTickDelay();
 
 private:
-    static bool s_initialized;
+    static std::atomic<bool> s_initialized;
     static FluidDesc s_none;
     static FluidDesc s_water;
 };

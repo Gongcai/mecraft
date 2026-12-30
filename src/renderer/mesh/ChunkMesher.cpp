@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -226,92 +227,7 @@ std::size_t toBorderXZIndex(const int x, const int z) {
     return static_cast<std::size_t>(x) + static_cast<std::size_t>(z) * SubChunk::SIZE;
 }
 
-// ======================== Neighbor-aware block/light lookup (sub-chunk) ========================
-
-BlockStateId getNeighborAwareBlockSC(const SubChunkMeshingSnapshot& snapshot, int x, int y, int z) {
-    // Out of Y range — above top = air, below bottom = stone/air
-    if (y < 0) {
-        if (snapshot.isBottomSection)
-            return NULL_BLOCK_STATE;
-        if (x < 0 || x >= SubChunk::SIZE || z < 0 || z >= SubChunk::SIZE)
-            return NULL_BLOCK_STATE;
-        return snapshot.negYBorder[toBorderXZIndex(x, z)];
-    }
-    if (y >= SubChunk::SIZE) {
-        if (snapshot.isTopSection)
-            return NULL_BLOCK_STATE; // Above world = air
-        if (x < 0 || x >= SubChunk::SIZE || z < 0 || z >= SubChunk::SIZE)
-            return NULL_BLOCK_STATE;
-        return snapshot.posYBorder[toBorderXZIndex(x, z)];
-    }
-
-    // X borders
-    if (x < 0) {
-        if (z < 0 || z >= SubChunk::SIZE)
-            return NULL_BLOCK_STATE;
-        return snapshot.negXBorder[toBorderXZIndex(y, z)];
-    }
-    if (x >= SubChunk::SIZE) {
-        if (z < 0 || z >= SubChunk::SIZE)
-            return NULL_BLOCK_STATE;
-        return snapshot.posXBorder[toBorderXZIndex(y, z)];
-    }
-
-    // Z borders
-    if (z < 0) {
-        return snapshot.negZBorder[toBorderXZIndex(y, x)];
-    }
-    if (z >= SubChunk::SIZE) {
-        return snapshot.posZBorder[toBorderXZIndex(y, x)];
-    }
-
-    return snapshot.blocks[scToIndex(x, y, z)];
-}
-
-uint8_t getNeighborAwareLightSC(const SubChunkMeshingSnapshot& snapshot, int x, int y, int z) {
-    if (y < 0) {
-        if (snapshot.isBottomSection)
-            return 0;
-        if (x < 0 || x >= SubChunk::SIZE || z < 0 || z >= SubChunk::SIZE)
-            return 0;
-        return snapshot.negYLightBorder[toBorderXZIndex(x, z)];
-    }
-    if (y >= SubChunk::SIZE) {
-        if (snapshot.isTopSection)
-            return 0;
-        if (x < 0 || x >= SubChunk::SIZE || z < 0 || z >= SubChunk::SIZE)
-            return 0;
-        return snapshot.posYLightBorder[toBorderXZIndex(x, z)];
-    }
-
-    if (x < 0) {
-        if (z < 0 || z >= SubChunk::SIZE)
-            return 0;
-        return snapshot.negXLightBorder[toBorderXZIndex(y, z)];
-    }
-    if (x >= SubChunk::SIZE) {
-        if (z < 0 || z >= SubChunk::SIZE)
-            return 0;
-        return snapshot.posXLightBorder[toBorderXZIndex(y, z)];
-    }
-
-    if (z < 0) {
-        return snapshot.negZLightBorder[toBorderXZIndex(y, x)];
-    }
-    if (z >= SubChunk::SIZE) {
-        return snapshot.posZLightBorder[toBorderXZIndex(y, x)];
-    }
-
-    return snapshot.lightMap[scToIndex(x, y, z)];
-}
-
-uint8_t getNeighborSunlightSC(const SubChunkMeshingSnapshot& snapshot, int x, int y, int z) {
-    return static_cast<uint8_t>((getNeighborAwareLightSC(snapshot, x, y, z) >> 4) & 0x0F);
-}
-
-uint8_t getNeighborBlockLightSC(const SubChunkMeshingSnapshot& snapshot, int x, int y, int z) {
-    return static_cast<uint8_t>(getNeighborAwareLightSC(snapshot, x, y, z) & 0x0F);
-}
+// ======================== Halo block/fluid/light lookup (sub-chunk) ========================
 
 MECRAFT_FORCEINLINE BlockStateId getResolvedBlockSC(const SubChunkMeshingSnapshot& snapshot, int x, int y, int z) {
     if (x < -1 || x > SubChunk::SIZE || y < -1 || y > SubChunk::SIZE || z < -1 || z > SubChunk::SIZE) {
@@ -320,19 +236,13 @@ MECRAFT_FORCEINLINE BlockStateId getResolvedBlockSC(const SubChunkMeshingSnapsho
     return snapshot.haloBlocks[haloToIndex(x, y, z)];
 }
 
-BlockStateId getResolvedFluidSC(const SubChunkMeshingSnapshot& snapshot, int x, int y, int z) {
+MECRAFT_FORCEINLINE BlockStateId getResolvedFluidSC(const SubChunkMeshingSnapshot& snapshot, int x, int y, int z) {
     if (x < -1 || x > SubChunk::SIZE || y < -1 || y > SubChunk::SIZE || z < -1 || z > SubChunk::SIZE) {
         return NULL_BLOCK_STATE;
     }
-    const BlockStateId fluidState = snapshot.haloFluidBlocks[haloToIndex(x, y, z)];
-    if (fluidState != NULL_BLOCK_STATE) {
-        return fluidState;
-    }
-    const BlockStateId blockState = snapshot.haloBlocks[haloToIndex(x, y, z)];
-    if (FluidState::decode(blockState).kind != FluidKind::None) {
-        return blockState;
-    }
-    return NULL_BLOCK_STATE;
+    // haloFluidBlocks already stores the resolved effective fluid state (separate
+    // waterlogged fluid layer with block-layer fluid fallback) captured once per voxel.
+    return snapshot.haloFluidBlocks[haloToIndex(x, y, z)];
 }
 
 MECRAFT_FORCEINLINE uint8_t getResolvedLightSC(const SubChunkMeshingSnapshot& snapshot, int x, int y, int z) {
@@ -719,6 +629,7 @@ struct SubChunkMeshClassPresence {
 
 SubChunkMeshClassPresence scanMeshClassPresence(const SubChunkMeshingSnapshot& snapshot) {
     SubChunkMeshClassPresence presence;
+    const bool scanFluidLayer = snapshot.fluidLayerPopulated;
     for (std::size_t i = 0; i < SC_BLOCK_COUNT; ++i) {
         const BlockStateId stateId = snapshot.blocks[i];
         if (stateId != NULL_BLOCK_STATE) {
@@ -741,11 +652,13 @@ SubChunkMeshClassPresence scanMeshClassPresence(const SubChunkMeshingSnapshot& s
             }
         }
 
-        const BlockStateId fluidState = snapshot.fluidBlocks[i];
-        if (fluidState != NULL_BLOCK_STATE) {
-            presence.hasFluidLayer = true;
-            if (FluidState::isWater(fluidState)) {
-                presence.hasAnyWater = true;
+        if (scanFluidLayer) {
+            const BlockStateId fluidState = snapshot.fluidBlocks[i];
+            if (fluidState != NULL_BLOCK_STATE) {
+                presence.hasFluidLayer = true;
+                if (FluidState::isWater(fluidState)) {
+                    presence.hasAnyWater = true;
+                }
             }
         }
     }
@@ -790,7 +703,62 @@ MECRAFT_FORCEINLINE bool shouldRenderOpaqueCubeFace(const SubChunkMeshingSnapsho
     return !neighborInfo.isSolid || neighborInfo.isTransparent;
 }
 
-// ======================== Snapshot capture helpers ========================
+// ======================== Snapshot pool and capture helpers ========================
+
+/// Thread-safe bounded pool for reusing SubChunkMeshingSnapshot buffers across
+/// main-thread capture and worker-thread meshing without per-job heap churn.
+struct SubChunkSnapshotPool {
+    static constexpr std::size_t kMaxPooledSnapshots = 128;
+    std::mutex mutex;
+    std::vector<SubChunkMeshingSnapshot*> freeList;
+
+    ~SubChunkSnapshotPool() {
+        for (SubChunkMeshingSnapshot* snapshot : freeList) {
+            delete snapshot;
+        }
+    }
+};
+
+const std::shared_ptr<SubChunkSnapshotPool>& getSnapshotPool() {
+    static const std::shared_ptr<SubChunkSnapshotPool> pool = std::make_shared<SubChunkSnapshotPool>();
+    return pool;
+}
+
+/// Acquires a snapshot from the bounded pool (or allocates a new one on miss)
+/// with a custom shared_ptr deleter that returns it to the pool when released.
+/// @return Shared pointer owning a ready-to-populate snapshot.
+SubChunkMeshingSnapshotPtr acquireSnapshotFromPool() {
+    const std::shared_ptr<SubChunkSnapshotPool>& pool = getSnapshotPool();
+    SubChunkMeshingSnapshot* raw = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(pool->mutex);
+        if (!pool->freeList.empty()) {
+            raw = pool->freeList.back();
+            pool->freeList.pop_back();
+        }
+    }
+
+    if (raw == nullptr) {
+        raw = new SubChunkMeshingSnapshot();
+    }
+    raw->wireContainers.clear();
+    raw->buildRayTracingGeometry = false;
+
+    std::weak_ptr<SubChunkSnapshotPool> weakPool = pool;
+    return SubChunkMeshingSnapshotPtr(raw, [weakPool](SubChunkMeshingSnapshot* snapshot) {
+        if (snapshot == nullptr) {
+            return;
+        }
+        if (const std::shared_ptr<SubChunkSnapshotPool> lockedPool = weakPool.lock()) {
+            std::lock_guard<std::mutex> lock(lockedPool->mutex);
+            if (lockedPool->freeList.size() < SubChunkSnapshotPool::kMaxPooledSnapshots) {
+                lockedPool->freeList.push_back(snapshot);
+                return;
+            }
+        }
+        delete snapshot;
+    });
+}
 
 struct HaloChunkNeighbors {
     const Chunk* posX = nullptr;
@@ -803,214 +771,344 @@ struct HaloChunkNeighbors {
     const Chunk* negXNegZ = nullptr;
 };
 
-const Chunk* getDirectHorizontalNeighbor(const int dx, const int dz, const HaloChunkNeighbors& neighbors) {
-    if (dx > 0)
-        return neighbors.posX;
-    if (dx < 0)
-        return neighbors.negX;
-    if (dz > 0)
-        return neighbors.posZ;
-    if (dz < 0)
-        return neighbors.negZ;
-    return nullptr;
-}
+/// Pre-resolved metadata for sampling one neighbor SubChunk face, edge, or corner
+/// without per-voxel bounds checks, sub-chunk lookups, or redundant fluid decoding.
+struct SubChunkSampleView {
+    const Chunk* chunk = nullptr;
+    const SubChunk* sc = nullptr;
+    int yBase = 0;
+    bool hasFluidLayer = false;
+    bool hasBlockFluid = false;
+    bool uniformBlock = false;
+    BlockStateId singleBlock = NULL_BLOCK_STATE;
+    BlockStateId singleBlockFluid = NULL_BLOCK_STATE;
+};
 
-uint8_t maxPackedLightComponents(const uint8_t lhs, const uint8_t rhs) {
+MECRAFT_FORCEINLINE uint8_t maxPackedLightComponents(const uint8_t lhs, const uint8_t rhs) {
     const uint8_t sky = std::max(static_cast<uint8_t>((lhs >> 4) & 0x0F), static_cast<uint8_t>((rhs >> 4) & 0x0F));
     const uint8_t block = std::max(static_cast<uint8_t>(lhs & 0x0F), static_cast<uint8_t>(rhs & 0x0F));
     return static_cast<uint8_t>((sky << 4) | block);
 }
 
-/// Resolves a halo coordinate to its cardinal or diagonal chunk and local edge coordinate.
-/// @param localX Halo X coordinate relative to the center chunk.
-/// @param localZ Halo Z coordinate relative to the center chunk.
-/// @param neighbors Captured cardinal and diagonal chunk pointers.
-/// @param outLocalX Receives the corresponding local X coordinate in the resolved chunk.
-/// @param outLocalZ Receives the corresponding local Z coordinate in the resolved chunk.
-/// @return The matching loaded chunk, or null when this coordinate is inside the center chunk or the neighbor is absent.
-const Chunk* resolveHorizontalSampleChunk(const int localX, const int localZ, const HaloChunkNeighbors& neighbors,
-                                          int& outLocalX, int& outLocalZ) {
-    const int dx = localX < 0 ? -1 : (localX >= Chunk::SIZE_X ? 1 : 0);
-    const int dz = localZ < 0 ? -1 : (localZ >= Chunk::SIZE_Z ? 1 : 0);
-    outLocalX = std::clamp(localX, 0, Chunk::SIZE_X - 1);
-    outLocalZ = std::clamp(localZ, 0, Chunk::SIZE_Z - 1);
-
-    if (dx == 0 && dz == 0) {
-        return nullptr;
+/// Resolves a neighbor SubChunk pointer and palette fluid presence once per face/edge/corner.
+/// @param chunk Source chunk column, or nullptr when unloaded.
+/// @param targetScy Sub-chunk Y index to inspect.
+/// @return Precomputed sampling view for fast unchecked voxel reads.
+SubChunkSampleView makeSubChunkSampleView(const Chunk* chunk, const int targetScy) {
+    SubChunkSampleView view;
+    if (chunk == nullptr || targetScy < 0 || targetScy >= Chunk::NUM_SUB_CHUNKS) {
+        return view;
     }
 
-    if (dx != 0) {
-        outLocalX = dx > 0 ? 0 : Chunk::SIZE_X - 1;
-    }
-    if (dz != 0) {
-        outLocalZ = dz > 0 ? 0 : Chunk::SIZE_Z - 1;
-    }
-
-    if (dx == 0 || dz == 0) {
-        return getDirectHorizontalNeighbor(dx, dz, neighbors);
+    view.chunk = chunk;
+    view.yBase = targetScy * SubChunk::SIZE;
+    view.sc = chunk->getSubChunk(targetScy);
+    if (view.sc == nullptr) {
+        return view;
     }
 
-    if (dx > 0) {
-        return dz > 0 ? neighbors.posXPosZ : neighbors.posXNegZ;
-    }
-    return dz > 0 ? neighbors.negXPosZ : neighbors.negXNegZ;
-}
-
-uint8_t fallbackHorizontalEdgeLight(const Chunk& chunk, const int localX, const int worldY, const int localZ,
-                                    const HaloChunkNeighbors& neighbors) {
-    if (worldY < 0 || worldY >= Chunk::SIZE_Y) {
-        return 0;
-    }
-
-    const int clampedX = std::clamp(localX, 0, Chunk::SIZE_X - 1);
-    const int clampedZ = std::clamp(localZ, 0, Chunk::SIZE_Z - 1);
-    uint8_t best = chunk.getPackedLight(clampedX, worldY, clampedZ);
-
-    const bool xOut = localX < 0 || localX >= Chunk::SIZE_X;
-    const bool zOut = localZ < 0 || localZ >= Chunk::SIZE_Z;
-    if (xOut) {
-        const Chunk* xNeighbor = localX < 0 ? neighbors.negX : neighbors.posX;
-        if (xNeighbor) {
-            const int nx = localX < 0 ? Chunk::SIZE_X - 1 : 0;
-            best = maxPackedLightComponents(best, xNeighbor->getPackedLight(nx, worldY, clampedZ));
+    view.hasFluidLayer = view.sc->hasFluidLayer();
+    const Palette& palette = view.sc->blockPalette();
+    const std::size_t paletteSize = palette.size();
+    if (paletteSize == 1) {
+        view.uniformBlock = true;
+        view.singleBlock = palette.getStateIdUnchecked(0);
+        if (FluidState::decode(view.singleBlock).kind != FluidKind::None) {
+            view.singleBlockFluid = view.singleBlock;
+            view.hasBlockFluid = true;
+        }
+    } else {
+        for (std::size_t index = 0; index < paletteSize; ++index) {
+            if (FluidState::decode(palette.getStateIdUnchecked(index)).kind != FluidKind::None) {
+                view.hasBlockFluid = true;
+                break;
+            }
         }
     }
-    if (zOut) {
-        const Chunk* zNeighbor = localZ < 0 ? neighbors.negZ : neighbors.posZ;
-        if (zNeighbor) {
-            const int nz = localZ < 0 ? Chunk::SIZE_Z - 1 : 0;
-            best = maxPackedLightComponents(best, zNeighbor->getPackedLight(clampedX, worldY, nz));
+    return view;
+}
+
+/// Samples block, effective fluid state, and packed light from a pre-resolved SubChunkSampleView.
+/// @param view Pre-resolved neighbor sub-chunk view.
+/// @param lx Local X coordinate in [0, SubChunk::SIZE).
+/// @param localY Local Y coordinate in [0, SubChunk::SIZE).
+/// @param lz Local Z coordinate in [0, SubChunk::SIZE).
+/// @param outBlock Receives the voxel's block state.
+/// @param outFluid Receives the voxel's effective fluid state (fluid layer or block-layer fluid).
+/// @param outLight Receives the voxel's packed light byte.
+MECRAFT_FORCEINLINE void sampleVoxelFromView(const SubChunkSampleView& view, const int lx, const int localY,
+                                             const int lz, BlockStateId& outBlock, BlockStateId& outFluid,
+                                             uint8_t& outLight) {
+    if (view.sc == nullptr) {
+        outBlock = NULL_BLOCK_STATE;
+        outFluid = NULL_BLOCK_STATE;
+        outLight = view.chunk != nullptr ? view.chunk->getImplicitPackedLightUnchecked(lx, view.yBase + localY, lz)
+                                         : static_cast<uint8_t>(0);
+        return;
+    }
+
+    const BlockStateId block = view.uniformBlock ? view.singleBlock : view.sc->getBlockUnchecked(lx, localY, lz);
+    outBlock = block;
+    outLight = view.sc->m_lightMap[SubChunk::toIndex(lx, localY, lz)];
+
+    if (!view.hasFluidLayer && !view.hasBlockFluid) {
+        outFluid = NULL_BLOCK_STATE;
+        return;
+    }
+
+    if (view.hasFluidLayer) {
+        const BlockStateId layerFluid = view.sc->getFluidLayerUnchecked(lx, localY, lz);
+        if (layerFluid != NULL_BLOCK_STATE) {
+            outFluid = layerFluid;
+            return;
         }
     }
 
-    return best;
+    if (view.hasBlockFluid) {
+        if (view.uniformBlock) {
+            outFluid = view.singleBlockFluid;
+        } else {
+            outFluid = FluidState::decode(block).kind != FluidKind::None ? block : NULL_BLOCK_STATE;
+        }
+        return;
+    }
+
+    outFluid = NULL_BLOCK_STATE;
 }
 
-BlockStateId sampleHaloBlock(const Chunk& chunk, const int localX, const int worldY, const int localZ,
-                             const HaloChunkNeighbors& neighbors, const IWorldView* worldView) {
-    static_cast<void>(worldView);
-    const bool xInRange = localX >= 0 && localX < Chunk::SIZE_X;
-    const bool zInRange = localZ >= 0 && localZ < Chunk::SIZE_Z;
-    if (xInRange && zInRange) {
-        return chunk.getBlock(localX, worldY, localZ);
+/// Copies the interior 16x16x16 block, fluid, and light arrays into the 18x18x18 halo
+/// without re-sampling voxels through Chunk::getBlock/getFluidState/getPackedLight.
+/// @param chunk Source chunk column.
+/// @param sc Source sub-chunk, or nullptr for an unallocated all-air section.
+/// @param yBase Column Y offset of this sub-chunk (scy * 16).
+/// @param blockPaletteHasFluid True when at least one block palette entry is a fluid state.
+/// @param snapshot Snapshot whose interior blocks/fluidBlocks are populated and whose halo interior is written.
+void copyInteriorIntoHalo(const Chunk& chunk, const SubChunk* sc, const int yBase, const bool blockPaletteHasFluid,
+                          SubChunkMeshingSnapshot& snapshot) {
+    constexpr int S = SubChunk::SIZE;
+    if (sc == nullptr) {
+        for (int ly = 0; ly < S; ++ly) {
+            const int worldY = yBase + ly;
+            for (int lz = 0; lz < S; ++lz) {
+                const std::size_t haloRow = haloToIndex(0, ly, lz);
+                std::fill_n(&snapshot.haloBlocks[haloRow], S, NULL_BLOCK_STATE);
+                std::fill_n(&snapshot.haloFluidBlocks[haloRow], S, NULL_BLOCK_STATE);
+                if (worldY >= 0 && worldY < Chunk::SIZE_Y) {
+                    for (int lx = 0; lx < S; ++lx) {
+                        snapshot.haloLightMap[haloRow + static_cast<std::size_t>(lx)] =
+                            chunk.getImplicitPackedLightUnchecked(lx, worldY, lz);
+                    }
+                } else {
+                    std::fill_n(&snapshot.haloLightMap[haloRow], S, static_cast<uint8_t>(0));
+                }
+            }
+        }
+        return;
     }
 
-    int sampleX = 0;
-    int sampleZ = 0;
-    if (const Chunk* sampleChunk = resolveHorizontalSampleChunk(localX, localZ, neighbors, sampleX, sampleZ)) {
-        return sampleChunk->getBlock(sampleX, worldY, sampleZ);
-    }
+    const bool hasFluidLayer = sc->hasFluidLayer();
+    const bool uniformBlockFluid = !hasFluidLayer && blockPaletteHasFluid && sc->blockPalette().size() == 1;
+    const BlockStateId uniformFluidState = uniformBlockFluid ? snapshot.blocks[0] : NULL_BLOCK_STATE;
 
-    return NULL_BLOCK_STATE;
-}
+    for (int ly = 0; ly < S; ++ly) {
+        for (int lz = 0; lz < S; ++lz) {
+            const std::size_t scRow = scToIndex(0, ly, lz);
+            const std::size_t haloRow = haloToIndex(0, ly, lz);
+            std::memcpy(&snapshot.haloBlocks[haloRow], &snapshot.blocks[scRow],
+                        static_cast<std::size_t>(S) * sizeof(BlockStateId));
+            std::memcpy(&snapshot.haloLightMap[haloRow], &sc->m_lightMap[scRow], static_cast<std::size_t>(S));
 
-BlockStateId sampleHaloFluid(const Chunk& chunk, const int localX, const int worldY, const int localZ,
-                             const HaloChunkNeighbors& neighbors, const IWorldView* worldView) {
-    static_cast<void>(worldView);
-    const bool xInRange = localX >= 0 && localX < Chunk::SIZE_X;
-    const bool zInRange = localZ >= 0 && localZ < Chunk::SIZE_Z;
-    if (xInRange && zInRange) {
-        return chunk.getFluidState(localX, worldY, localZ);
-    }
-
-    int sampleX = 0;
-    int sampleZ = 0;
-    if (const Chunk* sampleChunk = resolveHorizontalSampleChunk(localX, localZ, neighbors, sampleX, sampleZ)) {
-        return sampleChunk->getFluidState(sampleX, worldY, sampleZ);
-    }
-
-    return NULL_BLOCK_STATE;
-}
-
-uint8_t sampleHaloLight(const Chunk& chunk, const int localX, const int worldY, const int localZ,
-                        const HaloChunkNeighbors& neighbors, const IWorldView* worldView) {
-    static_cast<void>(worldView);
-    const bool xInRange = localX >= 0 && localX < Chunk::SIZE_X;
-    const bool zInRange = localZ >= 0 && localZ < Chunk::SIZE_Z;
-    if (xInRange && zInRange) {
-        return chunk.getPackedLight(localX, worldY, localZ);
-    }
-
-    int sampleX = 0;
-    int sampleZ = 0;
-    if (const Chunk* sampleChunk = resolveHorizontalSampleChunk(localX, localZ, neighbors, sampleX, sampleZ)) {
-        return sampleChunk->getPackedLight(sampleX, worldY, sampleZ);
-    }
-
-    return fallbackHorizontalEdgeLight(chunk, localX, worldY, localZ, neighbors);
-}
-
-void captureSubChunkHalo(const Chunk& chunk, const int scy, SubChunkMeshingSnapshot& snapshot,
-                         const HaloChunkNeighbors& neighbors, const IWorldView* worldView) {
-    const int yBase = scy * SubChunk::SIZE;
-    for (int ly = -1; ly <= SubChunk::SIZE; ++ly) {
-        const int worldY = yBase + ly;
-        for (int lz = -1; lz <= SubChunk::SIZE; ++lz) {
-            for (int lx = -1; lx <= SubChunk::SIZE; ++lx) {
-                const std::size_t haloIdx = haloToIndex(lx, ly, lz);
-                snapshot.haloBlocks[haloIdx] = sampleHaloBlock(chunk, lx, worldY, lz, neighbors, worldView);
-                snapshot.haloFluidBlocks[haloIdx] = sampleHaloFluid(chunk, lx, worldY, lz, neighbors, worldView);
-                snapshot.haloLightMap[haloIdx] = sampleHaloLight(chunk, lx, worldY, lz, neighbors, worldView);
+            if (!hasFluidLayer && !blockPaletteHasFluid) {
+                std::fill_n(&snapshot.haloFluidBlocks[haloRow], S, NULL_BLOCK_STATE);
+            } else if (uniformBlockFluid) {
+                std::fill_n(&snapshot.haloFluidBlocks[haloRow], S, uniformFluidState);
+            } else if (!hasFluidLayer) {
+                for (int lx = 0; lx < S; ++lx) {
+                    const BlockStateId blockState = snapshot.blocks[scRow + static_cast<std::size_t>(lx)];
+                    snapshot.haloFluidBlocks[haloRow + static_cast<std::size_t>(lx)] =
+                        FluidState::decode(blockState).kind != FluidKind::None ? blockState : NULL_BLOCK_STATE;
+                }
+            } else {
+                for (int lx = 0; lx < S; ++lx) {
+                    const std::size_t offset = static_cast<std::size_t>(lx);
+                    const BlockStateId layerFluid = snapshot.fluidBlocks[scRow + offset];
+                    if (layerFluid != NULL_BLOCK_STATE) {
+                        snapshot.haloFluidBlocks[haloRow + offset] = layerFluid;
+                    } else if (blockPaletteHasFluid) {
+                        const BlockStateId blockState = snapshot.blocks[scRow + offset];
+                        snapshot.haloFluidBlocks[haloRow + offset] =
+                            FluidState::decode(blockState).kind != FluidKind::None ? blockState : NULL_BLOCK_STATE;
+                    } else {
+                        snapshot.haloFluidBlocks[haloRow + offset] = NULL_BLOCK_STATE;
+                    }
+                }
             }
         }
     }
 }
 
-// Capture horizontal borders for a specific sub-chunk (y in [yBase, yBase+16))
-void captureSubChunkBorders(const Chunk& chunk, int scy, SubChunkMeshingSnapshot& snapshot, const Chunk* neighborPosX,
-                            const Chunk* neighborNegX, const Chunk* neighborPosZ, const Chunk* neighborNegZ,
-                            const IWorldView* worldView) {
-    static_cast<void>(worldView);
-    const int yBase = scy * SubChunk::SIZE;
+/// Populates only the 1-voxel outer halo shell (1,736 voxels: 2 vertical faces,
+/// 4 cardinal sides with vertical edges, and 4 diagonal corner columns) plus the
+/// mirrored posXBorder and posYLightBorder slices.
+/// Requires copyInteriorIntoHalo() to have already populated the interior cube
+/// so missing-neighbor light fallbacks can read directly from haloLightMap.
+void captureOuterHaloShell(const Chunk& chunk, const int scy, SubChunkMeshingSnapshot& snapshot,
+                           const HaloChunkNeighbors& neighbors) {
+    constexpr int S = SubChunk::SIZE;
 
-    // +Y border: query through Chunk so missing sky-only sub-chunks still expose implicit sunlight.
-    if (scy + 1 < Chunk::NUM_SUB_CHUNKS) {
-        const int aboveY = yBase + SubChunk::SIZE;
-        for (int lz = 0; lz < SubChunk::SIZE; ++lz) {
-            for (int lx = 0; lx < SubChunk::SIZE; ++lx) {
-                const auto idx = toBorderXZIndex(lx, lz);
-                snapshot.posYBorder[idx] = chunk.getBlock(lx, aboveY, lz);
-                snapshot.posYLightBorder[idx] = chunk.getPackedLight(lx, aboveY, lz);
-            }
-        }
-    }
-    // else: isTopSection, border stays 0
-
-    // -Y border: query through Chunk for consistency with implicit light defaults.
-    if (scy - 1 >= 0) {
-        const int belowY = yBase - 1;
-        for (int lz = 0; lz < SubChunk::SIZE; ++lz) {
-            for (int lx = 0; lx < SubChunk::SIZE; ++lx) {
-                const auto idx = toBorderXZIndex(lx, lz);
-                snapshot.negYBorder[idx] = chunk.getBlock(lx, belowY, lz);
-                snapshot.negYLightBorder[idx] = chunk.getPackedLight(lx, belowY, lz);
+    // 1. Vertical -Y face (ly = -1, lx in [0..15], lz in [0..15])
+    {
+        const SubChunkSampleView belowView = makeSubChunkSampleView(&chunk, scy - 1);
+        for (int lz = 0; lz < S; ++lz) {
+            for (int lx = 0; lx < S; ++lx) {
+                const std::size_t haloIdx = haloToIndex(lx, -1, lz);
+                sampleVoxelFromView(belowView, lx, S - 1, lz, snapshot.haloBlocks[haloIdx],
+                                    snapshot.haloFluidBlocks[haloIdx], snapshot.haloLightMap[haloIdx]);
             }
         }
     }
 
-    // Horizontal borders: sample only neighbors captured by this job; missing
-    // neighbors stay air so the worker never invents terrain outside its snapshot.
-    for (int ly = 0; ly < SubChunk::SIZE; ++ly) {
-        const int columnY = yBase + ly;
-        for (int lz = 0; lz < SubChunk::SIZE; ++lz) {
-            const auto idx = toBorderXZIndex(ly, lz);
-            snapshot.posXBorder[idx] = neighborPosX ? neighborPosX->getBlock(0, columnY, lz) : NULL_BLOCK_STATE;
-            snapshot.negXBorder[idx] =
-                neighborNegX ? neighborNegX->getBlock(Chunk::SIZE_X - 1, columnY, lz) : NULL_BLOCK_STATE;
-            snapshot.posXLightBorder[idx] = neighborPosX ? neighborPosX->getPackedLight(0, columnY, lz) : 0;
-            snapshot.negXLightBorder[idx] =
-                neighborNegX ? neighborNegX->getPackedLight(Chunk::SIZE_X - 1, columnY, lz) : 0;
-        }
-        for (int lx = 0; lx < SubChunk::SIZE; ++lx) {
-            const auto idx = toBorderXZIndex(ly, lx);
-            snapshot.posZBorder[idx] = neighborPosZ ? neighborPosZ->getBlock(lx, columnY, 0) : NULL_BLOCK_STATE;
-            snapshot.negZBorder[idx] =
-                neighborNegZ ? neighborNegZ->getBlock(lx, columnY, Chunk::SIZE_Z - 1) : NULL_BLOCK_STATE;
-            snapshot.posZLightBorder[idx] = neighborPosZ ? neighborPosZ->getPackedLight(lx, columnY, 0) : 0;
-            snapshot.negZLightBorder[idx] =
-                neighborNegZ ? neighborNegZ->getPackedLight(lx, columnY, Chunk::SIZE_Z - 1) : 0;
+    // 2. Vertical +Y face (ly = 16, lx in [0..15], lz in [0..15]) and posYLightBorder mirror
+    {
+        const SubChunkSampleView aboveView = makeSubChunkSampleView(&chunk, scy + 1);
+        for (int lz = 0; lz < S; ++lz) {
+            for (int lx = 0; lx < S; ++lx) {
+                const std::size_t haloIdx = haloToIndex(lx, S, lz);
+                sampleVoxelFromView(aboveView, lx, 0, lz, snapshot.haloBlocks[haloIdx],
+                                    snapshot.haloFluidBlocks[haloIdx], snapshot.haloLightMap[haloIdx]);
+                snapshot.posYLightBorder[toBorderXZIndex(lx, lz)] = snapshot.haloLightMap[haloIdx];
+            }
         }
     }
+
+    // 3. Cardinal X sides (+X and -X across ly in [-1..16], lz in [0..15])
+    auto captureCardinalXSide = [&](const int haloX, const int fallbackX, const int sampleX, const Chunk* neighbor,
+                                    const bool writePosXBorder) {
+        if (neighbor == nullptr) {
+            for (int ly = -1; ly <= S; ++ly) {
+                for (int lz = 0; lz < S; ++lz) {
+                    const std::size_t haloIdx = haloToIndex(haloX, ly, lz);
+                    snapshot.haloBlocks[haloIdx] = NULL_BLOCK_STATE;
+                    snapshot.haloFluidBlocks[haloIdx] = NULL_BLOCK_STATE;
+                    snapshot.haloLightMap[haloIdx] = snapshot.haloLightMap[haloToIndex(fallbackX, ly, lz)];
+                }
+            }
+            if (writePosXBorder) {
+                snapshot.posXBorder.fill(NULL_BLOCK_STATE);
+            }
+            return;
+        }
+
+        const SubChunkSampleView viewBelow = makeSubChunkSampleView(neighbor, scy - 1);
+        const SubChunkSampleView viewMid = makeSubChunkSampleView(neighbor, scy);
+        const SubChunkSampleView viewAbove = makeSubChunkSampleView(neighbor, scy + 1);
+
+        for (int lz = 0; lz < S; ++lz) {
+            const std::size_t haloIdx = haloToIndex(haloX, -1, lz);
+            sampleVoxelFromView(viewBelow, sampleX, S - 1, lz, snapshot.haloBlocks[haloIdx],
+                                snapshot.haloFluidBlocks[haloIdx], snapshot.haloLightMap[haloIdx]);
+        }
+        for (int ly = 0; ly < S; ++ly) {
+            for (int lz = 0; lz < S; ++lz) {
+                const std::size_t haloIdx = haloToIndex(haloX, ly, lz);
+                sampleVoxelFromView(viewMid, sampleX, ly, lz, snapshot.haloBlocks[haloIdx],
+                                    snapshot.haloFluidBlocks[haloIdx], snapshot.haloLightMap[haloIdx]);
+                if (writePosXBorder) {
+                    snapshot.posXBorder[toBorderXZIndex(ly, lz)] = snapshot.haloBlocks[haloIdx];
+                }
+            }
+        }
+        for (int lz = 0; lz < S; ++lz) {
+            const std::size_t haloIdx = haloToIndex(haloX, S, lz);
+            sampleVoxelFromView(viewAbove, sampleX, 0, lz, snapshot.haloBlocks[haloIdx],
+                                snapshot.haloFluidBlocks[haloIdx], snapshot.haloLightMap[haloIdx]);
+        }
+    };
+
+    captureCardinalXSide(S, S - 1, 0, neighbors.posX, true);
+    captureCardinalXSide(-1, 0, S - 1, neighbors.negX, false);
+
+    // 4. Cardinal Z sides (+Z and -Z across ly in [-1..16], lx in [0..15])
+    auto captureCardinalZSide = [&](const int haloZ, const int fallbackZ, const int sampleZ, const Chunk* neighbor) {
+        if (neighbor == nullptr) {
+            for (int ly = -1; ly <= S; ++ly) {
+                for (int lx = 0; lx < S; ++lx) {
+                    const std::size_t haloIdx = haloToIndex(lx, ly, haloZ);
+                    snapshot.haloBlocks[haloIdx] = NULL_BLOCK_STATE;
+                    snapshot.haloFluidBlocks[haloIdx] = NULL_BLOCK_STATE;
+                    snapshot.haloLightMap[haloIdx] = snapshot.haloLightMap[haloToIndex(lx, ly, fallbackZ)];
+                }
+            }
+            return;
+        }
+
+        const SubChunkSampleView viewBelow = makeSubChunkSampleView(neighbor, scy - 1);
+        const SubChunkSampleView viewMid = makeSubChunkSampleView(neighbor, scy);
+        const SubChunkSampleView viewAbove = makeSubChunkSampleView(neighbor, scy + 1);
+
+        for (int lx = 0; lx < S; ++lx) {
+            const std::size_t haloIdx = haloToIndex(lx, -1, haloZ);
+            sampleVoxelFromView(viewBelow, lx, S - 1, sampleZ, snapshot.haloBlocks[haloIdx],
+                                snapshot.haloFluidBlocks[haloIdx], snapshot.haloLightMap[haloIdx]);
+        }
+        for (int ly = 0; ly < S; ++ly) {
+            for (int lx = 0; lx < S; ++lx) {
+                const std::size_t haloIdx = haloToIndex(lx, ly, haloZ);
+                sampleVoxelFromView(viewMid, lx, ly, sampleZ, snapshot.haloBlocks[haloIdx],
+                                    snapshot.haloFluidBlocks[haloIdx], snapshot.haloLightMap[haloIdx]);
+            }
+        }
+        for (int lx = 0; lx < S; ++lx) {
+            const std::size_t haloIdx = haloToIndex(lx, S, haloZ);
+            sampleVoxelFromView(viewAbove, lx, 0, sampleZ, snapshot.haloBlocks[haloIdx],
+                                snapshot.haloFluidBlocks[haloIdx], snapshot.haloLightMap[haloIdx]);
+        }
+    };
+
+    captureCardinalZSide(S, S - 1, 0, neighbors.posZ);
+    captureCardinalZSide(-1, 0, S - 1, neighbors.negZ);
+
+    // 5. Four diagonal vertical corner columns across ly in [-1..16]
+    auto captureCornerColumn = [&](const int haloX, const int haloZ, const int clampedX, const int clampedZ,
+                                   const int sampleX, const int sampleZ, const Chunk* neighbor) {
+        if (neighbor == nullptr) {
+            for (int ly = -1; ly <= S; ++ly) {
+                const std::size_t haloIdx = haloToIndex(haloX, ly, haloZ);
+                snapshot.haloBlocks[haloIdx] = NULL_BLOCK_STATE;
+                snapshot.haloFluidBlocks[haloIdx] = NULL_BLOCK_STATE;
+                uint8_t best = snapshot.haloLightMap[haloToIndex(clampedX, ly, clampedZ)];
+                best = maxPackedLightComponents(best, snapshot.haloLightMap[haloToIndex(haloX, ly, clampedZ)]);
+                best = maxPackedLightComponents(best, snapshot.haloLightMap[haloToIndex(clampedX, ly, haloZ)]);
+                snapshot.haloLightMap[haloIdx] = best;
+            }
+            return;
+        }
+
+        const SubChunkSampleView viewBelow = makeSubChunkSampleView(neighbor, scy - 1);
+        const SubChunkSampleView viewMid = makeSubChunkSampleView(neighbor, scy);
+        const SubChunkSampleView viewAbove = makeSubChunkSampleView(neighbor, scy + 1);
+
+        {
+            const std::size_t haloIdx = haloToIndex(haloX, -1, haloZ);
+            sampleVoxelFromView(viewBelow, sampleX, S - 1, sampleZ, snapshot.haloBlocks[haloIdx],
+                                snapshot.haloFluidBlocks[haloIdx], snapshot.haloLightMap[haloIdx]);
+        }
+        for (int ly = 0; ly < S; ++ly) {
+            const std::size_t haloIdx = haloToIndex(haloX, ly, haloZ);
+            sampleVoxelFromView(viewMid, sampleX, ly, sampleZ, snapshot.haloBlocks[haloIdx],
+                                snapshot.haloFluidBlocks[haloIdx], snapshot.haloLightMap[haloIdx]);
+        }
+        {
+            const std::size_t haloIdx = haloToIndex(haloX, S, haloZ);
+            sampleVoxelFromView(viewAbove, sampleX, 0, sampleZ, snapshot.haloBlocks[haloIdx],
+                                snapshot.haloFluidBlocks[haloIdx], snapshot.haloLightMap[haloIdx]);
+        }
+    };
+
+    captureCornerColumn(S, S, S - 1, S - 1, 0, 0, neighbors.posXPosZ);
+    captureCornerColumn(S, -1, S - 1, 0, 0, S - 1, neighbors.posXNegZ);
+    captureCornerColumn(-1, S, 0, S - 1, S - 1, 0, neighbors.negXPosZ);
+    captureCornerColumn(-1, -1, 0, 0, S - 1, S - 1, neighbors.negXNegZ);
 }
 
 // ======================== Face vertex emission ========================
@@ -3454,7 +3552,7 @@ SubChunkMeshingSnapshotPtr ChunkMesher::captureSubChunkSnapshot(const Chunk& chu
     const HaloChunkNeighbors haloNeighbors{neighborPosX, neighborNegX, neighborPosZ, neighborNegZ,
                                            neighborPosXPosZ, neighborPosXNegZ, neighborNegXPosZ,
                                            neighborNegXNegZ};
-    auto snapshot = std::make_shared<SubChunkMeshingSnapshot>();
+    SubChunkMeshingSnapshotPtr snapshot = acquireSnapshotFromPool();
     snapshot->scy = scy;
     snapshot->yBase = scy * SubChunk::SIZE;
     snapshot->isTopSection = (scy == Chunk::NUM_SUB_CHUNKS - 1);
@@ -3466,40 +3564,57 @@ SubChunkMeshingSnapshotPtr ChunkMesher::captureSubChunkSnapshot(const Chunk& chu
 
     const SubChunk* sc = chunk.getSubChunk(scy);
     if (!sc) {
-        // All-air sub-chunk — blocks and lightMap default to 0
-        // Still capture borders for completeness
-        captureSubChunkBorders(chunk, scy, *snapshot, neighborPosX, neighborNegX, neighborPosZ, neighborNegZ,
-                               worldView);
-        captureSubChunkHalo(chunk, scy, *snapshot, haloNeighbors, worldView);
-        captureWireContainerParts(worldView, *snapshot);
+        // Unallocated all-air sub-chunk: fill interior blocks with air and clear fluid layer if reused.
+        snapshot->blocks.fill(NULL_BLOCK_STATE);
+        if (snapshot->fluidLayerPopulated) {
+            snapshot->fluidBlocks.fill(NULL_BLOCK_STATE);
+            snapshot->fluidLayerPopulated = false;
+        }
+        copyInteriorIntoHalo(chunk, nullptr, snapshot->yBase, false, *snapshot);
+        captureOuterHaloShell(chunk, scy, *snapshot, haloNeighbors);
         return snapshot;
     }
 
-    // Copy block data
+    // Inspect the small section palette once to detect block-layer fluids and wire containers.
+    bool blockPaletteHasFluid = false;
+    bool blockPaletteHasWireContainer = false;
+    const Palette& blockPalette = sc->blockPalette();
+    const std::size_t paletteSize = blockPalette.size();
+    for (std::size_t i = 0; i < paletteSize; ++i) {
+        const BlockStateId stateId = blockPalette.getStateIdUnchecked(i);
+        if (stateId == NULL_BLOCK_STATE) {
+            continue;
+        }
+        if (!blockPaletteHasFluid && FluidState::decode(stateId).kind != FluidKind::None) {
+            blockPaletteHasFluid = true;
+        }
+        if (!blockPaletteHasWireContainer && isWireContainerMeshState(stateId)) {
+            blockPaletteHasWireContainer = true;
+        }
+        if (blockPaletteHasFluid && blockPaletteHasWireContainer) {
+            break;
+        }
+    }
+
+    // Bulk-unpack interior block data directly from the bit-packed section storage.
     sc->copyBlocksTo(snapshot->blocks);
 
-    // Copy fluid layer data
-    for (int ly = 0; ly < SubChunk::SIZE; ++ly) {
-        for (int lz = 0; lz < SubChunk::SIZE; ++lz) {
-            for (int lx = 0; lx < SubChunk::SIZE; ++lx) {
-                snapshot->fluidBlocks[scToIndex(lx, ly, lz)] = sc->getFluidLayer(lx, ly, lz);
-            }
-        }
+    // Unpack the separate fluid layer only when present; avoid touching 32 KB on reused empty snapshots.
+    if (sc->hasFluidLayer()) {
+        sc->copyFluidLayerTo(snapshot->fluidBlocks);
+        snapshot->fluidLayerPopulated = true;
+    } else if (snapshot->fluidLayerPopulated) {
+        snapshot->fluidBlocks.fill(NULL_BLOCK_STATE);
+        snapshot->fluidLayerPopulated = false;
     }
 
-    // Copy light data
-    for (int ly = 0; ly < SubChunk::SIZE; ++ly) {
-        for (int lz = 0; lz < SubChunk::SIZE; ++lz) {
-            for (int lx = 0; lx < SubChunk::SIZE; ++lx) {
-                snapshot->lightMap[scToIndex(lx, ly, lz)] = sc->m_lightMap[SubChunk::toIndex(lx, ly, lz)];
-            }
-        }
-    }
+    // Copy the interior 16x16x16 into the 18x18x18 halo, then populate only the 1,736 outer shell voxels.
+    copyInteriorIntoHalo(chunk, sc, snapshot->yBase, blockPaletteHasFluid, *snapshot);
+    captureOuterHaloShell(chunk, scy, *snapshot, haloNeighbors);
 
-    // Capture all 6-direction borders
-    captureSubChunkBorders(chunk, scy, *snapshot, neighborPosX, neighborNegX, neighborPosZ, neighborNegZ, worldView);
-    captureSubChunkHalo(chunk, scy, *snapshot, haloNeighbors, worldView);
-    captureWireContainerParts(worldView, *snapshot);
+    if (blockPaletteHasWireContainer) {
+        captureWireContainerParts(worldView, *snapshot);
+    }
 
     return snapshot;
 }

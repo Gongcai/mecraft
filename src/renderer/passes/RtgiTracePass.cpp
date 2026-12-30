@@ -107,7 +107,8 @@ RgPassHandle RtgiTracePass::addGraphPass(RenderGraph& graph, const FrameContext&
         return {};
     }
 
-    const std::optional<renderer::rt::SceneTlasView> activeTlas = ctx.shared->sceneTlasCache->activeView();
+    const std::optional<renderer::rt::SceneTlasViewSummary> activeTlas =
+        ctx.shared->sceneTlasCache->activeViewSummary();
     RhiBufferDesc terrainHitDataDesc;
     RhiBufferDesc gpuSceneMaterialDesc;
     RhiBufferDesc gpuSceneGeometryDesc;

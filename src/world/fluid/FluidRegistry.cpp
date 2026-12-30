@@ -3,18 +3,21 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <mutex>
 #include <string>
 
 #include <nlohmann/json.hpp>
 
 #include "Diagnostics.h"
+#include "FluidState.h"
 #include "Paths.h"
 
-bool FluidRegistry::s_initialized = false;
+std::atomic<bool> FluidRegistry::s_initialized{false};
 FluidDesc FluidRegistry::s_none{};
 FluidDesc FluidRegistry::s_water{};
 
 namespace {
+std::mutex g_fluidRegistryInitMutex;
 constexpr const char* kFluidsConfigPath = FLUIDS_CONFIG_PATH;
 
 bool parseFluidKind(const std::string& id, FluidKind& outKind) {
@@ -111,71 +114,86 @@ bool applyConfigValues(FluidDesc& desc, const nlohmann::json& fluidJson, const s
 } // namespace
 
 bool FluidRegistry::init() {
-    if (s_initialized) {
+    if (s_initialized.load(std::memory_order_acquire)) {
         return true;
     }
 
-    s_none = FluidDesc{};
+    bool newlyInitialized = false;
+    {
+        std::lock_guard<std::mutex> lock(g_fluidRegistryInitMutex);
+        if (s_initialized.load(std::memory_order_acquire)) {
+            return true;
+        }
 
-    s_water = FluidDesc{};
-    s_water.kind = FluidKind::Water;
-    if (!BlockRegistry::tryGetIdByName("minecraft:water", s_water.blockId)) {
-        MECRAFT_LOG_FPRINTF(stderr, "[FluidRegistry] Required fluid block is missing: minecraft:water\n");
-        return false;
-    }
+        s_none = FluidDesc{};
 
-    std::ifstream file(kFluidsConfigPath);
-    if (!file.is_open()) {
-        MECRAFT_LOG_FPRINTF(stderr, "[FluidRegistry] Failed to open fluids config: %s\n", kFluidsConfigPath);
-        return false;
-    }
-
-    nlohmann::json root = nlohmann::json::parse(file, nullptr, false);
-    if (root.is_discarded()) {
-        MECRAFT_LOG_FPRINTF(stderr, "[FluidRegistry] Failed to parse fluids config: invalid JSON\n");
-        return false;
-    }
-
-    if (!root.contains("fluids") || !root["fluids"].is_array()) {
-        MECRAFT_LOG_FPRINTF(stderr, "[FluidRegistry] fluids.json requires a fluids array\n");
-        return false;
-    }
-
-    bool foundWater = false;
-    for (const auto& fluidJson : root["fluids"]) {
-        if (!fluidJson.contains("id") || !fluidJson["id"].is_string()) {
-            MECRAFT_LOG_FPRINTF(stderr, "[FluidRegistry] Every fluid entry requires a string id\n");
+        s_water = FluidDesc{};
+        s_water.kind = FluidKind::Water;
+        if (!BlockRegistry::tryGetIdByName("minecraft:water", s_water.blockId)) {
+            MECRAFT_LOG_FPRINTF(stderr, "[FluidRegistry] Required fluid block is missing: minecraft:water\n");
             return false;
         }
 
-        const std::string fluidId = fluidJson["id"].get<std::string>();
-        FluidKind kind = FluidKind::None;
-        if (!parseFluidKind(fluidId, kind)) {
+        std::ifstream file(kFluidsConfigPath);
+        if (!file.is_open()) {
+            MECRAFT_LOG_FPRINTF(stderr, "[FluidRegistry] Failed to open fluids config: %s\n", kFluidsConfigPath);
             return false;
         }
-        switch (kind) {
-        case FluidKind::Water:
-            if (!applyConfigValues(s_water, fluidJson, fluidId)) {
+
+        nlohmann::json root = nlohmann::json::parse(file, nullptr, false);
+        if (root.is_discarded()) {
+            MECRAFT_LOG_FPRINTF(stderr, "[FluidRegistry] Failed to parse fluids config: invalid JSON\n");
+            return false;
+        }
+
+        if (!root.contains("fluids") || !root["fluids"].is_array()) {
+            MECRAFT_LOG_FPRINTF(stderr, "[FluidRegistry] fluids.json requires a fluids array\n");
+            return false;
+        }
+
+        bool foundWater = false;
+        for (const auto& fluidJson : root["fluids"]) {
+            if (!fluidJson.contains("id") || !fluidJson["id"].is_string()) {
+                MECRAFT_LOG_FPRINTF(stderr, "[FluidRegistry] Every fluid entry requires a string id\n");
                 return false;
             }
-            foundWater = true;
-            break;
-        case FluidKind::None:
-        default: break;
+
+            const std::string fluidId = fluidJson["id"].get<std::string>();
+            FluidKind kind = FluidKind::None;
+            if (!parseFluidKind(fluidId, kind)) {
+                return false;
+            }
+            switch (kind) {
+            case FluidKind::Water:
+                if (!applyConfigValues(s_water, fluidJson, fluidId)) {
+                    return false;
+                }
+                foundWater = true;
+                break;
+            case FluidKind::None:
+            default: break;
+            }
         }
+
+        if (!foundWater) {
+            MECRAFT_LOG_FPRINTF(stderr, "[FluidRegistry] fluids.json requires minecraft:water\n");
+            return false;
+        }
+
+        s_initialized.store(true, std::memory_order_release);
+        newlyInitialized = true;
     }
 
-    if (!foundWater) {
-        MECRAFT_LOG_FPRINTF(stderr, "[FluidRegistry] fluids.json requires minecraft:water\n");
-        return false;
+    // Build the O(1) FluidState lookup table after releasing the init mutex so
+    // lock acquisition order stays strictly disjoint from decodeSlow().
+    if (newlyInitialized) {
+        FluidState::rebuildDecodeTable();
     }
-
-    s_initialized = true;
     return true;
 }
 
 bool FluidRegistry::ensureInitialized() {
-    if (!s_initialized) {
+    if (!s_initialized.load(std::memory_order_acquire)) {
         return init();
     }
     return true;

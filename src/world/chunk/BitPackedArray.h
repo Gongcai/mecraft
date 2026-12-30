@@ -47,6 +47,76 @@ public:
     [[nodiscard]] const uint64_t* rawData() const { return m_data.data(); }
     [[nodiscard]] size_t rawDataWords() const { return m_data.size(); }
 
+    /// Bulk-unpacks all entries sequentially through a mapping callable without per-element
+    /// division or bounds checks.
+    /// @param out Destination array with capacity for at least size() elements.
+    /// @param mapFn Callable mapping each unpacked uint32_t entry value to OutT.
+    template <typename OutT, typename MapFn>
+    void unpackTo(OutT* out, MapFn&& mapFn) const {
+        if (m_count == 0 || m_bitsPerEntry == 0) {
+            return;
+        }
+
+        const uint64_t* const words = m_data.data();
+        const size_t wordCount = m_data.size();
+
+        auto unpackPowerOfTwo = [&](const uint32_t bits, const uint32_t entriesPerWord, const uint64_t mask) {
+            const size_t fullWords = m_count / entriesPerWord;
+            size_t outIndex = 0;
+            for (size_t w = 0; w < fullWords; ++w) {
+                uint64_t word = words[w];
+                for (uint32_t k = 0; k < entriesPerWord; ++k) {
+                    out[outIndex++] = mapFn(static_cast<uint32_t>(word & mask));
+                    word >>= bits;
+                }
+            }
+            if (outIndex < m_count) {
+                uint64_t word = words[fullWords];
+                while (outIndex < m_count) {
+                    out[outIndex++] = mapFn(static_cast<uint32_t>(word & mask));
+                    word >>= bits;
+                }
+            }
+        };
+
+        switch (m_bitsPerEntry) {
+        case 1:
+            unpackPowerOfTwo(1u, 64u, 0x1ULL);
+            return;
+        case 2:
+            unpackPowerOfTwo(2u, 32u, 0x3ULL);
+            return;
+        case 4:
+            unpackPowerOfTwo(4u, 16u, 0xFULL);
+            return;
+        case 8:
+            unpackPowerOfTwo(8u, 8u, 0xFFULL);
+            return;
+        default: break;
+        }
+
+        const uint64_t mask = valueMask(m_bitsPerEntry);
+        size_t wordIndex = 0;
+        uint32_t bitOffset = 0;
+        for (size_t i = 0; i < m_count; ++i) {
+            uint64_t value = words[wordIndex] >> bitOffset;
+            const uint32_t nextBitOffset = bitOffset + m_bitsPerEntry;
+            if (nextBitOffset > BITS_PER_WORD) {
+                if (wordIndex + 1 < wordCount) {
+                    value |= words[wordIndex + 1] << (BITS_PER_WORD - bitOffset);
+                }
+                ++wordIndex;
+                bitOffset = nextBitOffset - BITS_PER_WORD;
+            } else if (nextBitOffset == BITS_PER_WORD) {
+                ++wordIndex;
+                bitOffset = 0;
+            } else {
+                bitOffset = nextBitOffset;
+            }
+            out[i] = mapFn(static_cast<uint32_t>(value & mask));
+        }
+    }
+
 private:
     size_t m_count = 0;
     uint8_t m_bitsPerEntry = 0;

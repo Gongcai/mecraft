@@ -169,6 +169,9 @@ public:
 
 private:
     void releaseMdiAllocationOnly(const SubChunkGpuKey& key);
+    void recordMdiAllocation(const SubChunkGpuKey& key, const Chunk& chunk, const WorldGpuMesh& mesh);
+    void untrackMdiAllocationBit(int64_t chunkKey, int scy);
+    void updateMdiAllocatedChunkRevision(int64_t chunkKey, const Chunk& chunk);
     void collectRetiredMdiAllocations();
     void advanceLocalShadowGeometryRevision();
     // Invalidates old raster-only jobs before draining or submitting work for the current world.
@@ -177,6 +180,24 @@ private:
     struct RetiredMdiAllocation {
         WorldGpuMesh mesh;
         RhiSubmissionToken completionToken;
+    };
+
+    /// Compact per-chunk index of resident MDI sub-chunk allocations so stale-allocation
+    /// sweeps probe activeChunks once per chunk and skip unchanged chunks in O(1).
+    struct AllocatedChunkMdiState {
+        int64_t chunkKey = 0;
+        const Chunk* chunkPtr = nullptr;
+        uint64_t renderStateRevision = 0;
+        uint32_t allocatedSubChunkMask = 0;
+    };
+
+    /// Lightweight candidate record for distance-sorted meshing job submission.
+    struct MeshingCandidate {
+        int64_t chunkKey = 0;
+        Chunk* chunk = nullptr;
+        int scy = 0;
+        bool interactiveLightDirty = false;
+        float distanceSq = 0.0f;
     };
 
     // Chunk column cache
@@ -188,15 +209,20 @@ private:
 
     // MDI allocation tracking
     std::unordered_map<SubChunkGpuKey, MdiMeshAllocation, SubChunkGpuKeyHash> m_mdiMeshAllocations;
+    std::vector<AllocatedChunkMdiState> m_mdiAllocatedChunks;
+    std::unordered_map<int64_t, size_t> m_mdiAllocatedChunkIndices;
     std::vector<RetiredMdiAllocation> m_retiredMdiAllocations;
     TerrainBlasCache m_blasCache;
     bool m_rayTracingMeshRefreshPending = false;
+    const IWorldView* m_lastMdiAllocationSweepWorldView = nullptr;
     uint64_t m_lastMdiAllocationSweepActiveRevision = 0;
+    size_t m_lastMdiAllocationSweepActiveCount = 0;
     bool m_mdiAllocationSweepInitialized = false;
     uint64_t m_localShadowGeometryRevision = 1u;
 
     // Meshing state
     std::unordered_set<int64_t> m_meshingInFlight;
+    std::vector<MeshingCandidate> m_meshingCandidatesScratch;
     std::vector<SubChunkMeshingResult> m_deferredMeshResults;
 
     // Transparent batch collection

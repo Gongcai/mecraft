@@ -363,16 +363,22 @@ public:
     void releaseTransientResources(RhiDevice& device);
     void reset();
 
-    [[nodiscard]] const std::vector<RgCompiledPass>& compiledPasses() const { return m_compiledPasses; }
-    [[nodiscard]] const std::vector<RgResourceLifetime>& textureLifetimes() const { return m_textureLifetimes; }
-    [[nodiscard]] const std::vector<RgResourceLifetime>& bufferLifetimes() const { return m_bufferLifetimes; }
+    [[nodiscard]] const std::vector<RgCompiledPass>& compiledPasses() const { return activePlan().compiledPasses; }
+    [[nodiscard]] const std::vector<RgResourceLifetime>& textureLifetimes() const {
+        return activePlan().textureLifetimes;
+    }
+    [[nodiscard]] const std::vector<RgResourceLifetime>& bufferLifetimes() const {
+        return activePlan().bufferLifetimes;
+    }
     [[nodiscard]] const std::vector<RgTextureBarrierPlan>& epilogueTextureBarriers() const {
-        return m_epilogueTextureBarriers;
+        return activePlan().epilogueTextureBarriers;
     }
     [[nodiscard]] const std::vector<RgBufferBarrierPlan>& epilogueBufferBarriers() const {
-        return m_epilogueBufferBarriers;
+        return activePlan().epilogueBufferBarriers;
     }
-    [[nodiscard]] const std::vector<RgSubmissionBatchPlan>& submissionBatches() const { return m_submissionBatches; }
+    [[nodiscard]] const std::vector<RgSubmissionBatchPlan>& submissionBatches() const {
+        return activePlan().submissionBatches;
+    }
     [[nodiscard]] bool isCompiled() const { return m_compiled; }
 
     /// Enables placing lifetime-disjoint transient textures on shared memory
@@ -410,6 +416,41 @@ private:
     struct TransientTexture;
     struct TransientBuffer;
     struct TimingSlot;
+    struct CompiledPlanKey;
+    struct CachedPlan;
+    struct CompileScratch;
+    struct ExecuteScratch;
+
+    /// Contiguous slot container that retains element allocations (names and
+    /// nested vectors) across reset() calls to avoid per-frame heap churn.
+    template <typename T> class ReusableStorage {
+    public:
+        [[nodiscard]] size_t size() const { return m_count; }
+        [[nodiscard]] bool empty() const { return m_count == 0u; }
+        [[nodiscard]] T& operator[](const size_t index) { return m_items[index]; }
+        [[nodiscard]] const T& operator[](const size_t index) const { return m_items[index]; }
+        [[nodiscard]] T* begin() { return m_items.data(); }
+        [[nodiscard]] T* end() { return m_items.data() + m_count; }
+        [[nodiscard]] const T* begin() const { return m_items.data(); }
+        [[nodiscard]] const T* end() const { return m_items.data() + m_count; }
+
+        /// Acquires the next slot, reusing warm storage capacity when available.
+        /// @return Reference to the newly activated slot.
+        [[nodiscard]] T& acquireSlot() {
+            if (m_count < m_items.size()) {
+                return m_items[m_count++];
+            }
+            m_items.emplace_back();
+            return m_items[m_count++];
+        }
+
+        /// Resets the active count to zero while preserving element capacities.
+        void resetCount() { m_count = 0u; }
+
+    private:
+        std::vector<T> m_items;
+        size_t m_count = 0u;
+    };
 
     [[nodiscard]] bool addTextureAccess(RgPassHandle pass, const RgTextureAccess& access);
     [[nodiscard]] bool addBufferAccess(RgPassHandle pass, const RgBufferAccess& access);
@@ -424,22 +465,15 @@ private:
     [[nodiscard]] PassRecord* passRecord(RgPassHandle handle);
     [[nodiscard]] const PassRecord* passRecord(RgPassHandle handle) const;
 
-    std::vector<TextureRecord> m_textures;
-    std::vector<BufferRecord> m_buffers;
-    std::vector<PassRecord> m_passes;
-    std::vector<RgCompiledPass> m_compiledPasses;
-    std::vector<RgResourceLifetime> m_textureLifetimes;
-    std::vector<RgResourceLifetime> m_bufferLifetimes;
-    std::vector<RgTextureBarrierPlan> m_epilogueTextureBarriers;
-    std::vector<RgBufferBarrierPlan> m_epilogueBufferBarriers;
-    std::vector<RgSubmissionBatchPlan> m_submissionBatches;
-    std::vector<uint32_t> m_passToBatch;
-    std::vector<std::vector<uint32_t>> m_textureLastPasses;
-    std::vector<uint32_t> m_bufferLastPasses;
-    /// Compiled artifacts cached by structural fingerprint. Frame graphs are
-    /// redeclared every frame but alternate between a handful of topologies
-    /// (half-rate passes, interleaved cascades); replaying a cached plan skips
-    /// the dependency/barrier compilation entirely.
+    ReusableStorage<TextureRecord> m_textures;
+    ReusableStorage<BufferRecord> m_buffers;
+    ReusableStorage<PassRecord> m_passes;
+
+    /// Compiled artifacts cached by structural topology. Frame graphs are
+    /// redeclared every frame but alternate between a bounded set of topologies
+    /// (half-rate passes, interleaved cascades, probe updates); activating a
+    /// cached plan by pointer skips dependency/barrier compilation with zero
+    /// copies.
     struct CompiledPlan {
         std::vector<RgCompiledPass> compiledPasses;
         std::vector<RgResourceLifetime> textureLifetimes;
@@ -451,8 +485,48 @@ private:
         std::vector<std::vector<uint32_t>> textureLastPasses;
         std::vector<uint32_t> bufferLastPasses;
     };
+
+    /// Returns the currently active compiled plan, or a static empty plan when
+    /// the graph is not compiled.
+    /// @return Immutable view of the active compiled plan.
+    [[nodiscard]] const CompiledPlan& activePlan() const {
+        if (m_activePlan != nullptr) {
+            return *m_activePlan;
+        }
+        static const CompiledPlan kEmptyPlan{};
+        return kEmptyPlan;
+    }
+
+    /// Computes a fast allocation-free 64-bit structural hash of the current
+    /// graph declaration for LRU plan cache lookup.
+    /// @return 64-bit structural fingerprint.
     [[nodiscard]] uint64_t computeStructuralFingerprint() const;
-    std::unordered_map<uint64_t, CompiledPlan> m_compiledPlanCache;
+    /// Checks exact structural equality between the current graph declaration
+    /// and a cached plan key without heap allocations, preventing hash-collision
+    /// mis-hits.
+    /// @param key Stored structural key of a candidate cache entry.
+    /// @return True only when every topology-relevant field matches exactly.
+    [[nodiscard]] bool matchesPlanKey(const CompiledPlanKey& key) const;
+    /// Copies the current graph's topology-relevant fields into a reusable
+    /// structural key on plan cache miss.
+    /// @param key Destination key whose vectors retain capacity across evictions.
+    void capturePlanKey(CompiledPlanKey& key) const;
+
+    /// Bounded LRU cache capacity; m_compiledPlanCache is reserved to this
+    /// size on construction so pointers to cached CompiledPlan entries remain
+    /// stable for the lifetime of the graph.
+    static constexpr size_t kCompiledPlanCacheCapacity = 64u;
+    std::vector<uint64_t> m_planCacheFingerprints;
+    std::vector<CachedPlan> m_compiledPlanCache;
+    uint64_t m_planCacheTick = 0u;
+    /// Scratch target for cache-miss compilation, swapped in O(1) into the LRU
+    /// cache upon success so failed compiles never evict valid entries.
+    CompiledPlan m_scratchPlan;
+    /// Pointer into m_compiledPlanCache for the active compiled frame, or
+    /// nullptr when not compiled.
+    const CompiledPlan* m_activePlan = nullptr;
+    std::unique_ptr<CompileScratch> m_compileScratch;
+    std::unique_ptr<ExecuteScratch> m_executeScratch;
 
     std::vector<TransientTexture> m_transientTextures;
     std::vector<TransientBuffer> m_transientBuffers;

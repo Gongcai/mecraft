@@ -38,6 +38,9 @@
 #include "../nrd/NrdRenderGraphBridge.h"
 #endif
 
+#include <glm/mat4x4.hpp>
+#include <glm/vec3.hpp>
+
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -47,6 +50,13 @@ struct GameResources;
 class World;
 class Camera;
 class Window;
+class StaticMeshRenderer;
+
+namespace renderer::rt {
+class SceneBlasResource;
+class SceneTlasCache;
+class StaticMeshRayTracingResource;
+}
 
 namespace shadow {
 class ShadowRenderer;
@@ -203,6 +213,27 @@ private:
     double m_graphCpuFeaturePrepMs = 0.0;
     double m_sceneTlasPrepareCpuMs = 0.0;
     double m_rtgiSceneTlasBootstrapCpuMs = 0.0;
+    struct SceneTlasPreparedSignature {
+        bool valid = false;
+        const renderer::rt::SceneTlasCache* cache = nullptr;
+        const TerrainRenderCache* terrainCache = nullptr;
+        const StaticMeshRenderer* staticMeshRenderer = nullptr;
+        uint64_t tlasDesiredRevision = 0u;
+        uint64_t terrainActiveRevision = 0u;
+        glm::vec3 sceneOrigin{0.0f};
+        bool hasStaticMesh = false;
+        bool staticMeshResident = false;
+        bool staticMeshOpaque = false;
+        bool staticMeshCutout = false;
+        bool staticMeshDoubleSided = false;
+        uint32_t staticMeshObjectId = 0u;
+        const renderer::rt::SceneBlasResource* staticMeshBlas = nullptr;
+        uint64_t staticMeshBlasAddress = 0u;
+        uint64_t staticMeshBlasBytes = 0u;
+        const renderer::rt::StaticMeshRayTracingResource* staticMeshHitData = nullptr;
+        glm::mat4 staticMeshTransform{1.0f};
+    };
+    SceneTlasPreparedSignature m_sceneTlasPreparedSignature;
     uint64_t m_accelerationStructureFrameSequence = 0u;
     uint32_t m_graphSubmitCount = 0u;
     uint32_t m_graphWorkerRecordedBatchCount = 0u;

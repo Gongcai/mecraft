@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <type_traits>
@@ -139,39 +140,6 @@ struct ResolvedTextureRange {
 [[nodiscard]] bool bufferRangesOverlap(const uint64_t lhsBegin, const uint64_t lhsEnd, const uint64_t rhsBegin,
                                        const uint64_t rhsEnd) {
     return lhsBegin < rhsEnd && rhsBegin < lhsEnd;
-}
-
-void addUniqueEdge(std::vector<std::vector<uint32_t>>& edges, std::vector<std::vector<uint32_t>>& dependencies,
-                   const uint32_t source, const uint32_t destination) {
-    if (source == destination)
-        return;
-    auto& outgoing = edges[source];
-    if (std::find(outgoing.begin(), outgoing.end(), destination) != outgoing.end())
-        return;
-    outgoing.push_back(destination);
-    dependencies[destination].push_back(source);
-}
-
-[[nodiscard]] bool hasDependencyPath(const std::vector<std::vector<uint32_t>>& edges, const uint32_t source,
-                                     const uint32_t destination) {
-    if (source == destination)
-        return true;
-    std::vector<uint8_t> visited(edges.size(), 0u);
-    std::vector<uint32_t> pending{source};
-    visited[source] = 1u;
-    while (!pending.empty()) {
-        const uint32_t current = pending.back();
-        pending.pop_back();
-        for (const uint32_t next : edges[current]) {
-            if (next == destination)
-                return true;
-            if (visited[next] == 0u) {
-                visited[next] = 1u;
-                pending.push_back(next);
-            }
-        }
-    }
-    return false;
 }
 
 [[nodiscard]] bool queueCompatibleWithPass(const RgPassType type, const RhiQueueType queue) {
@@ -356,6 +324,134 @@ struct RenderGraph::PassRecord {
     uint32_t generation = 1u;
 };
 
+struct RenderGraph::CompiledPlanKey {
+    struct TextureKey {
+        std::string name;
+        RhiTextureDimension dimension = RhiTextureDimension::Texture2D;
+        RhiTextureFormat format = RhiTextureFormat::Undefined;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t depthOrLayers = 1u;
+        uint32_t mipLevels = 1u;
+        uint32_t sampleCount = 1u;
+        RhiTextureUsageFlags usage = 0u;
+        RhiTextureQueueSharing queueSharing = RhiTextureQueueSharing::Exclusive;
+        RhiResourceState initialState = RhiResourceState::Undefined;
+        RhiResourceState finalState = RhiResourceState::Undefined;
+        RhiQueueType initialQueue = RhiQueueType::Graphics;
+        RhiQueueType finalQueue = RhiQueueType::Graphics;
+        bool imported = false;
+    };
+
+    struct BufferKey {
+        std::string name;
+        uint64_t size = 0u;
+        RhiBufferUsageFlags usage = 0u;
+        RhiResourceState initialState = RhiResourceState::Undefined;
+        RhiResourceState finalState = RhiResourceState::Undefined;
+        RhiQueueType initialQueue = RhiQueueType::Graphics;
+        RhiQueueType finalQueue = RhiQueueType::Graphics;
+        bool imported = false;
+    };
+
+    struct PassKey {
+        std::string name;
+        RgPassType type = RgPassType::Graphics;
+        RhiQueueType queue = RhiQueueType::Graphics;
+        bool threadSafeRecord = false;
+        uint32_t textureAccessOffset = 0u;
+        uint32_t textureAccessCount = 0u;
+        uint32_t bufferAccessOffset = 0u;
+        uint32_t bufferAccessCount = 0u;
+        uint32_t explicitDepOffset = 0u;
+        uint32_t explicitDepCount = 0u;
+    };
+
+    std::vector<TextureKey> textures;
+    std::vector<BufferKey> buffers;
+    std::vector<PassKey> passes;
+    std::vector<RgTextureAccess> textureAccesses;
+    std::vector<RgBufferAccess> bufferAccesses;
+    std::vector<uint32_t> explicitDependencyIndices;
+};
+
+struct RenderGraph::CachedPlan {
+    CompiledPlanKey key;
+    CompiledPlan plan;
+    uint64_t lastUsedTick = 0u;
+};
+
+struct RenderGraph::CompileScratch {
+    struct TexturePriorAccess {
+        uint32_t pass = 0u;
+        RgTextureAccess access;
+        ResolvedTextureRange range;
+    };
+    struct BufferPriorAccess {
+        uint32_t pass = 0u;
+        RgBufferAccess access;
+        uint64_t begin = 0u;
+        uint64_t end = 0u;
+    };
+    struct TextureState {
+        RhiResourceState state = RhiResourceState::Undefined;
+        RhiQueueType queue = RhiQueueType::Graphics;
+        RgAccessType lastAccess = RgAccessType::Read;
+        uint32_t lastPass = std::numeric_limits<uint32_t>::max();
+        bool accessed = false;
+    };
+    struct BufferState {
+        RhiResourceState state = RhiResourceState::Undefined;
+        RhiQueueType queue = RhiQueueType::Graphics;
+        RgAccessType lastAccess = RgAccessType::Read;
+        uint32_t lastPass = std::numeric_limits<uint32_t>::max();
+        bool accessed = false;
+    };
+
+    std::vector<std::vector<uint32_t>> edges;
+    std::vector<std::vector<uint32_t>> reducedDependencies;
+    std::vector<uint32_t> indegree;
+    std::vector<uint32_t> readyHeap;
+    std::vector<uint32_t> order;
+    std::vector<uint32_t> originalToCompiled;
+    std::vector<uint64_t> bitsetMatrix;
+    std::vector<uint64_t> indirectReach;
+    std::vector<std::vector<TexturePriorAccess>> texturePriors;
+    std::vector<std::vector<BufferPriorAccess>> bufferPriors;
+    std::vector<std::pair<uint64_t, uint64_t>> writtenIntervals;
+    std::vector<std::vector<TextureState>> textureStates;
+    std::vector<BufferState> bufferStates;
+};
+
+struct RenderGraph::ExecuteScratch {
+    struct PassRecordPlan {
+        uint32_t passIndex = 0u;
+        std::vector<RhiTextureBarrier> acquireTextureBarriers;
+        std::vector<RhiBufferBarrier> acquireBufferBarriers;
+        /// Post-pass barriers: cross-family releases followed by same-queue
+        /// epilogue transitions, in the order the serial recorder used.
+        std::vector<RhiTextureBarrier> postTextureBarriers;
+        std::vector<RhiBufferBarrier> postBufferBarriers;
+    };
+    struct BatchRecordPlan {
+        std::vector<PassRecordPlan> passes;
+        uint32_t passCount = 0u;
+        bool threadSafe = true;
+    };
+
+    std::vector<RhiTextureHandle> resolvedTextures;
+    std::vector<RhiTextureViewHandle> resolvedTextureViews;
+    std::vector<RhiBufferHandle> resolvedBuffers;
+    std::vector<uint32_t> transientTextureIndices;
+    std::vector<uint32_t> transientBufferIndices;
+    std::vector<RhiCommandList*> commandLists;
+    std::vector<std::vector<uint32_t>> batchPrologueDependencies;
+    std::vector<BatchRecordPlan> batchPlans;
+    std::vector<uint32_t> threadSafeBatches;
+    std::vector<uint8_t> isThreadSafeBatch;
+    std::vector<RhiSubmissionToken> batchTokens;
+};
+
 RgPassContext::RgPassContext(RhiCommandList& commandList, const std::vector<RhiTextureHandle>& textures,
                              const std::vector<RhiTextureViewHandle>& textureViews,
                              const std::vector<RhiBufferHandle>& buffers)
@@ -435,7 +531,11 @@ RenderGraphPassBuilder& RenderGraphPassBuilder::setExecute(RgExecuteCallback cal
     return *this;
 }
 
-RenderGraph::RenderGraph() = default;
+RenderGraph::RenderGraph()
+    : m_compileScratch(std::make_unique<CompileScratch>()), m_executeScratch(std::make_unique<ExecuteScratch>()) {
+    m_planCacheFingerprints.reserve(kCompiledPlanCacheCapacity);
+    m_compiledPlanCache.reserve(kCompiledPlanCacheCapacity);
+}
 
 RenderGraph::~RenderGraph() {
     if (m_runtimeDevice != nullptr)
@@ -452,8 +552,19 @@ RgTextureHandle RenderGraph::importTexture(const RgImportedTextureDesc& desc) {
         setBuilderError(RgCompileError::InvalidTextureHandle, "invalid imported texture description");
         return {};
     }
-    m_textures.push_back({desc.name, desc.texture, desc.desc, desc.initialState, desc.finalState, desc.defaultView,
-                          desc.initialQueue, desc.finalQueue, true, m_generation});
+    TextureRecord& slot = m_textures.acquireSlot();
+    slot.name.assign(desc.name);
+    slot.importedHandle = desc.texture;
+    slot.desc = desc.desc;
+    slot.initialState = desc.initialState;
+    slot.finalState = desc.finalState;
+    slot.importedView = desc.defaultView;
+    slot.initialQueue = desc.initialQueue;
+    slot.finalQueue = desc.finalQueue;
+    slot.imported = true;
+    slot.generation = m_generation;
+    m_compiled = false;
+    m_activePlan = nullptr;
     return {static_cast<uint32_t>(m_textures.size()), m_generation};
 }
 
@@ -468,16 +579,19 @@ RgTextureHandle RenderGraph::createTexture(const RgTransientTextureDesc& desc) {
     }
     RhiTextureDesc resourceDesc = desc.desc;
     resourceDesc.memoryCategory = RhiMemoryCategory::Transient;
-    m_textures.push_back({desc.name,
-                          {},
-                          resourceDesc,
-                          RhiResourceState::Undefined,
-                          desc.finalState,
-                          {},
-                          RhiQueueType::Graphics,
-                          RhiQueueType::Graphics,
-                          false,
-                          m_generation});
+    TextureRecord& slot = m_textures.acquireSlot();
+    slot.name.assign(desc.name);
+    slot.importedHandle = {};
+    slot.desc = resourceDesc;
+    slot.initialState = RhiResourceState::Undefined;
+    slot.finalState = desc.finalState;
+    slot.importedView = {};
+    slot.initialQueue = RhiQueueType::Graphics;
+    slot.finalQueue = RhiQueueType::Graphics;
+    slot.imported = false;
+    slot.generation = m_generation;
+    m_compiled = false;
+    m_activePlan = nullptr;
     return {static_cast<uint32_t>(m_textures.size()), m_generation};
 }
 
@@ -490,8 +604,18 @@ RgBufferHandle RenderGraph::importBuffer(const RgImportedBufferDesc& desc) {
         setBuilderError(RgCompileError::InvalidBufferHandle, "invalid imported buffer description");
         return {};
     }
-    m_buffers.push_back({desc.name, desc.buffer, desc.desc, desc.initialState, desc.finalState, desc.initialQueue,
-                         desc.finalQueue, true, m_generation});
+    BufferRecord& slot = m_buffers.acquireSlot();
+    slot.name.assign(desc.name);
+    slot.importedHandle = desc.buffer;
+    slot.desc = desc.desc;
+    slot.initialState = desc.initialState;
+    slot.finalState = desc.finalState;
+    slot.initialQueue = desc.initialQueue;
+    slot.finalQueue = desc.finalQueue;
+    slot.imported = true;
+    slot.generation = m_generation;
+    m_compiled = false;
+    m_activePlan = nullptr;
     return {static_cast<uint32_t>(m_buffers.size()), m_generation};
 }
 
@@ -506,15 +630,18 @@ RgBufferHandle RenderGraph::createBuffer(const RgTransientBufferDesc& desc) {
     }
     RhiBufferDesc resourceDesc = desc.desc;
     resourceDesc.memoryCategory = RhiMemoryCategory::Transient;
-    m_buffers.push_back({desc.name,
-                         {},
-                         resourceDesc,
-                         RhiResourceState::Undefined,
-                         desc.finalState,
-                         RhiQueueType::Graphics,
-                         RhiQueueType::Graphics,
-                         false,
-                         m_generation});
+    BufferRecord& slot = m_buffers.acquireSlot();
+    slot.name.assign(desc.name);
+    slot.importedHandle = {};
+    slot.desc = resourceDesc;
+    slot.initialState = RhiResourceState::Undefined;
+    slot.finalState = desc.finalState;
+    slot.initialQueue = RhiQueueType::Graphics;
+    slot.finalQueue = RhiQueueType::Graphics;
+    slot.imported = false;
+    slot.generation = m_generation;
+    m_compiled = false;
+    m_activePlan = nullptr;
     return {static_cast<uint32_t>(m_buffers.size()), m_generation};
 }
 
@@ -527,7 +654,18 @@ RenderGraphPassBuilder RenderGraph::addPass(const RgPassDesc& desc) {
         setBuilderError(RgCompileError::InvalidPassHandle, "render graph pass type is incompatible with its queue");
         return {*this, {}};
     }
-    m_passes.push_back({desc.name, desc.type, desc.queue, desc.threadSafeRecord, {}, {}, {}, {}, m_generation});
+    PassRecord& slot = m_passes.acquireSlot();
+    slot.name.assign(desc.name);
+    slot.type = desc.type;
+    slot.queue = desc.queue;
+    slot.threadSafeRecord = desc.threadSafeRecord;
+    slot.textureAccesses.clear();
+    slot.bufferAccesses.clear();
+    slot.explicitDependencies.clear();
+    slot.execute = nullptr;
+    slot.generation = m_generation;
+    m_compiled = false;
+    m_activePlan = nullptr;
     return {*this, {static_cast<uint32_t>(m_passes.size()), m_generation}};
 }
 
@@ -567,6 +705,7 @@ bool RenderGraph::addTextureAccess(const RgPassHandle pass, const RgTextureAcces
     }
     record->textureAccesses.push_back(access);
     m_compiled = false;
+    m_activePlan = nullptr;
     return true;
 }
 
@@ -600,6 +739,7 @@ bool RenderGraph::addBufferAccess(const RgPassHandle pass, const RgBufferAccess&
     }
     record->bufferAccesses.push_back(access);
     m_compiled = false;
+    m_activePlan = nullptr;
     return true;
 }
 
@@ -617,6 +757,7 @@ bool RenderGraph::addDependency(const RgPassHandle pass, const RgPassHandle depe
         record->explicitDependencies.push_back(dependency);
     }
     m_compiled = false;
+    m_activePlan = nullptr;
     return true;
 }
 
@@ -628,6 +769,7 @@ bool RenderGraph::setExecute(const RgPassHandle pass, RgExecuteCallback callback
     }
     record->execute = std::move(callback);
     m_compiled = false;
+    m_activePlan = nullptr;
     return true;
 }
 
@@ -682,124 +824,250 @@ const RenderGraph::PassRecord* RenderGraph::passRecord(const RgPassHandle handle
 }
 
 namespace {
-struct FnvHasher {
-    uint64_t state = 1469598103934665603ull;
-    void mix(const void* data, const size_t size) {
-        const auto* bytes = static_cast<const unsigned char*>(data);
-        for (size_t i = 0u; i < size; ++i) {
-            state ^= bytes[i];
-            state *= 1099511628211ull;
+/// Word-granularity 64-bit mixer for fast, allocation-free structural hashing.
+struct FastHasher {
+    uint64_t state = 0x9E3779B97F4A7C15ull;
+
+    void mixU64(uint64_t value) noexcept {
+        value ^= value >> 30u;
+        value *= 0xBF58476D1CE4E5B9ull;
+        value ^= value >> 27u;
+        value *= 0x94D049BB133111EBull;
+        value ^= value >> 31u;
+        state ^= value;
+        state = (state << 27u) | (state >> 37u);
+        state = state * 5u + 0x52DCE729ull;
+    }
+
+    void mixU32Pair(const uint32_t high, const uint32_t low) noexcept {
+        mixU64((static_cast<uint64_t>(high) << 32u) | static_cast<uint64_t>(low));
+    }
+
+    void mixString(const std::string& value) noexcept {
+        const auto* bytes = reinterpret_cast<const uint8_t*>(value.data());
+        const size_t size = value.size();
+        size_t offset = 0u;
+        while (offset + sizeof(uint64_t) <= size) {
+            uint64_t word = 0u;
+            std::memcpy(&word, bytes + offset, sizeof(word));
+            mixU64(word);
+            offset += sizeof(uint64_t);
         }
-    }
-    template <typename T> void mixValue(const T& value) {
-        static_assert(std::is_trivially_copyable_v<T>);
-        mix(&value, sizeof(value));
-    }
-    void mixString(const std::string& value) {
-        mix(value.data(), value.size());
-        mixValue<uint64_t>(value.size());
+        uint64_t tail = 0u;
+        if (offset < size) {
+            std::memcpy(&tail, bytes + offset, size - offset);
+        }
+        mixU64(tail ^ (static_cast<uint64_t>(size) << 56u));
     }
 };
+
+[[nodiscard]] bool sameTextureAccess(const RgTextureAccess& lhs, const RgTextureAccess& rhs) noexcept {
+    return lhs.texture.index == rhs.texture.index && lhs.access == rhs.access && lhs.state == rhs.state &&
+           lhs.range.baseMip == rhs.range.baseMip && lhs.range.mipCount == rhs.range.mipCount &&
+           lhs.range.baseLayer == rhs.range.baseLayer && lhs.range.layerCount == rhs.range.layerCount &&
+           lhs.range.aspect == rhs.range.aspect;
+}
+
+[[nodiscard]] bool sameBufferAccess(const RgBufferAccess& lhs, const RgBufferAccess& rhs) noexcept {
+    return lhs.buffer.index == rhs.buffer.index && lhs.access == rhs.access && lhs.state == rhs.state &&
+           lhs.range.offset == rhs.range.offset && lhs.range.size == rhs.range.size;
+}
 } // namespace
 
 uint64_t RenderGraph::computeStructuralFingerprint() const {
-    FnvHasher hasher;
-    hasher.mixValue<uint64_t>(m_textures.size());
+    FastHasher hasher;
+    hasher.mixU64(m_textures.size());
     for (const TextureRecord& record : m_textures) {
+        const uint64_t packedMeta =
+            (static_cast<uint64_t>(record.imported ? 1u : 0u) << 56u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(record.desc.dimension)) << 48u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(record.desc.format)) << 40u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(record.desc.queueSharing)) << 32u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(record.initialState)) << 24u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(record.finalState)) << 16u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(record.initialQueue)) << 8u) |
+            static_cast<uint64_t>(static_cast<uint8_t>(record.finalQueue));
+        hasher.mixU64(packedMeta);
+        hasher.mixU32Pair(record.desc.width, record.desc.height);
+        hasher.mixU32Pair(record.desc.depthOrLayers, record.desc.mipLevels);
+        hasher.mixU32Pair(record.desc.sampleCount, record.desc.usage);
         hasher.mixString(record.name);
-        hasher.mixValue(record.imported);
-        hasher.mixValue(record.desc.dimension);
-        hasher.mixValue(record.desc.format);
-        hasher.mixValue(record.desc.width);
-        hasher.mixValue(record.desc.height);
-        hasher.mixValue(record.desc.depthOrLayers);
-        hasher.mixValue(record.desc.mipLevels);
-        hasher.mixValue(record.desc.sampleCount);
-        hasher.mixValue(record.desc.usage);
-        hasher.mixValue(record.desc.queueSharing);
-        hasher.mixValue(record.initialState);
-        hasher.mixValue(record.finalState);
-        hasher.mixValue(record.initialQueue);
-        hasher.mixValue(record.finalQueue);
     }
-    hasher.mixValue<uint64_t>(m_buffers.size());
+    hasher.mixU64(m_buffers.size());
     for (const BufferRecord& record : m_buffers) {
+        const uint64_t packedMeta =
+            (static_cast<uint64_t>(record.imported ? 1u : 0u) << 40u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(record.initialState)) << 24u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(record.finalState)) << 16u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(record.initialQueue)) << 8u) |
+            static_cast<uint64_t>(static_cast<uint8_t>(record.finalQueue));
+        hasher.mixU64(packedMeta);
+        hasher.mixU64(record.desc.size);
+        hasher.mixU64(record.desc.usage);
         hasher.mixString(record.name);
-        hasher.mixValue(record.imported);
-        hasher.mixValue(record.desc.size);
-        hasher.mixValue(record.desc.usage);
-        hasher.mixValue(record.initialState);
-        hasher.mixValue(record.finalState);
-        hasher.mixValue(record.initialQueue);
-        hasher.mixValue(record.finalQueue);
     }
-    hasher.mixValue<uint64_t>(m_passes.size());
+    hasher.mixU64(m_passes.size());
     for (const PassRecord& pass : m_passes) {
+        const uint64_t packedPass =
+            (static_cast<uint64_t>(pass.threadSafeRecord ? 1u : 0u) << 48u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(pass.type)) << 40u) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(pass.queue)) << 32u) |
+            (static_cast<uint64_t>(pass.textureAccesses.size() & 0xFFFFu) << 16u) |
+            static_cast<uint64_t>(pass.bufferAccesses.size() & 0xFFFFu);
+        hasher.mixU64(packedPass);
+        hasher.mixU64(pass.explicitDependencies.size());
         hasher.mixString(pass.name);
-        hasher.mixValue(pass.type);
-        hasher.mixValue(pass.queue);
-        hasher.mixValue(pass.threadSafeRecord);
-        hasher.mixValue<uint64_t>(pass.textureAccesses.size());
         for (const RgTextureAccess& access : pass.textureAccesses) {
-            hasher.mixValue(access.texture.index);
-            hasher.mixValue(access.access);
-            hasher.mixValue(access.state);
-            hasher.mixValue(access.range.baseMip);
-            hasher.mixValue(access.range.mipCount);
-            hasher.mixValue(access.range.baseLayer);
-            hasher.mixValue(access.range.layerCount);
-            hasher.mixValue(access.range.aspect);
+            const uint64_t packedAccess =
+                (static_cast<uint64_t>(access.texture.index) << 32u) |
+                (static_cast<uint64_t>(static_cast<uint8_t>(access.access)) << 16u) |
+                static_cast<uint64_t>(static_cast<uint8_t>(access.state));
+            hasher.mixU64(packedAccess);
+            hasher.mixU32Pair(access.range.baseMip, access.range.mipCount);
+            hasher.mixU32Pair(access.range.baseLayer, access.range.layerCount);
+            hasher.mixU64(access.range.aspect);
         }
-        hasher.mixValue<uint64_t>(pass.bufferAccesses.size());
         for (const RgBufferAccess& access : pass.bufferAccesses) {
-            hasher.mixValue(access.buffer.index);
-            hasher.mixValue(access.access);
-            hasher.mixValue(access.state);
-            hasher.mixValue(access.range.offset);
-            hasher.mixValue(access.range.size);
+            const uint64_t packedAccess =
+                (static_cast<uint64_t>(access.buffer.index) << 32u) |
+                (static_cast<uint64_t>(static_cast<uint8_t>(access.access)) << 16u) |
+                static_cast<uint64_t>(static_cast<uint8_t>(access.state));
+            hasher.mixU64(packedAccess);
+            hasher.mixU64(access.range.offset);
+            hasher.mixU64(access.range.size);
         }
-        hasher.mixValue<uint64_t>(pass.explicitDependencies.size());
         for (const RgPassHandle dependency : pass.explicitDependencies) {
-            hasher.mixValue(dependency.index);
+            hasher.mixU64(dependency.index);
         }
     }
     return hasher.state;
 }
 
+bool RenderGraph::matchesPlanKey(const CompiledPlanKey& key) const {
+    if (key.textures.size() != m_textures.size() || key.buffers.size() != m_buffers.size() ||
+        key.passes.size() != m_passes.size()) {
+        return false;
+    }
+    for (size_t i = 0u; i < m_textures.size(); ++i) {
+        const TextureRecord& record = m_textures[i];
+        const CompiledPlanKey::TextureKey& cached = key.textures[i];
+        if (cached.imported != record.imported || cached.dimension != record.desc.dimension ||
+            cached.format != record.desc.format || cached.width != record.desc.width ||
+            cached.height != record.desc.height || cached.depthOrLayers != record.desc.depthOrLayers ||
+            cached.mipLevels != record.desc.mipLevels || cached.sampleCount != record.desc.sampleCount ||
+            cached.usage != record.desc.usage || cached.queueSharing != record.desc.queueSharing ||
+            cached.initialState != record.initialState || cached.finalState != record.finalState ||
+            cached.initialQueue != record.initialQueue || cached.finalQueue != record.finalQueue ||
+            cached.name != record.name) {
+            return false;
+        }
+    }
+    for (size_t i = 0u; i < m_buffers.size(); ++i) {
+        const BufferRecord& record = m_buffers[i];
+        const CompiledPlanKey::BufferKey& cached = key.buffers[i];
+        if (cached.imported != record.imported || cached.size != record.desc.size ||
+            cached.usage != record.desc.usage || cached.initialState != record.initialState ||
+            cached.finalState != record.finalState || cached.initialQueue != record.initialQueue ||
+            cached.finalQueue != record.finalQueue || cached.name != record.name) {
+            return false;
+        }
+    }
+    for (size_t i = 0u; i < m_passes.size(); ++i) {
+        const PassRecord& pass = m_passes[i];
+        const CompiledPlanKey::PassKey& cached = key.passes[i];
+        if (cached.type != pass.type || cached.queue != pass.queue ||
+            cached.threadSafeRecord != pass.threadSafeRecord ||
+            cached.textureAccessCount != pass.textureAccesses.size() ||
+            cached.bufferAccessCount != pass.bufferAccesses.size() ||
+            cached.explicitDepCount != pass.explicitDependencies.size() || cached.name != pass.name) {
+            return false;
+        }
+        for (uint32_t j = 0u; j < cached.textureAccessCount; ++j) {
+            if (!sameTextureAccess(key.textureAccesses[cached.textureAccessOffset + j], pass.textureAccesses[j])) {
+                return false;
+            }
+        }
+        for (uint32_t j = 0u; j < cached.bufferAccessCount; ++j) {
+            if (!sameBufferAccess(key.bufferAccesses[cached.bufferAccessOffset + j], pass.bufferAccesses[j])) {
+                return false;
+            }
+        }
+        for (uint32_t j = 0u; j < cached.explicitDepCount; ++j) {
+            if (key.explicitDependencyIndices[cached.explicitDepOffset + j] != pass.explicitDependencies[j].index) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void RenderGraph::capturePlanKey(CompiledPlanKey& key) const {
+    key.textures.resize(m_textures.size());
+    for (size_t i = 0u; i < m_textures.size(); ++i) {
+        const TextureRecord& record = m_textures[i];
+        CompiledPlanKey::TextureKey& dst = key.textures[i];
+        dst.name.assign(record.name);
+        dst.dimension = record.desc.dimension;
+        dst.format = record.desc.format;
+        dst.width = record.desc.width;
+        dst.height = record.desc.height;
+        dst.depthOrLayers = record.desc.depthOrLayers;
+        dst.mipLevels = record.desc.mipLevels;
+        dst.sampleCount = record.desc.sampleCount;
+        dst.usage = record.desc.usage;
+        dst.queueSharing = record.desc.queueSharing;
+        dst.initialState = record.initialState;
+        dst.finalState = record.finalState;
+        dst.initialQueue = record.initialQueue;
+        dst.finalQueue = record.finalQueue;
+        dst.imported = record.imported;
+    }
+    key.buffers.resize(m_buffers.size());
+    for (size_t i = 0u; i < m_buffers.size(); ++i) {
+        const BufferRecord& record = m_buffers[i];
+        CompiledPlanKey::BufferKey& dst = key.buffers[i];
+        dst.name.assign(record.name);
+        dst.size = record.desc.size;
+        dst.usage = record.desc.usage;
+        dst.initialState = record.initialState;
+        dst.finalState = record.finalState;
+        dst.initialQueue = record.initialQueue;
+        dst.finalQueue = record.finalQueue;
+        dst.imported = record.imported;
+    }
+    key.passes.resize(m_passes.size());
+    key.textureAccesses.clear();
+    key.bufferAccesses.clear();
+    key.explicitDependencyIndices.clear();
+    for (size_t i = 0u; i < m_passes.size(); ++i) {
+        const PassRecord& pass = m_passes[i];
+        CompiledPlanKey::PassKey& dst = key.passes[i];
+        dst.name.assign(pass.name);
+        dst.type = pass.type;
+        dst.queue = pass.queue;
+        dst.threadSafeRecord = pass.threadSafeRecord;
+        dst.textureAccessOffset = static_cast<uint32_t>(key.textureAccesses.size());
+        dst.textureAccessCount = static_cast<uint32_t>(pass.textureAccesses.size());
+        key.textureAccesses.insert(key.textureAccesses.end(), pass.textureAccesses.begin(), pass.textureAccesses.end());
+        dst.bufferAccessOffset = static_cast<uint32_t>(key.bufferAccesses.size());
+        dst.bufferAccessCount = static_cast<uint32_t>(pass.bufferAccesses.size());
+        key.bufferAccesses.insert(key.bufferAccesses.end(), pass.bufferAccesses.begin(), pass.bufferAccesses.end());
+        dst.explicitDepOffset = static_cast<uint32_t>(key.explicitDependencyIndices.size());
+        dst.explicitDepCount = static_cast<uint32_t>(pass.explicitDependencies.size());
+        for (const RgPassHandle dependency : pass.explicitDependencies) {
+            key.explicitDependencyIndices.push_back(dependency.index);
+        }
+    }
+}
+
 RgCompileResult RenderGraph::compile() {
-    m_compiledPasses.clear();
-    m_textureLifetimes.assign(m_textures.size(), {});
-    m_bufferLifetimes.assign(m_buffers.size(), {});
-    m_epilogueTextureBarriers.clear();
-    m_epilogueBufferBarriers.clear();
-    m_submissionBatches.clear();
-    m_passToBatch.clear();
-    m_textureLastPasses.clear();
-    m_bufferLastPasses.clear();
     m_compiled = false;
+    m_activePlan = nullptr;
 
     if (m_builderError) {
         return {m_builderErrorCode, m_builderErrorMessage};
     }
 
-    // Frame graphs alternate between a small set of topologies; replaying a
-    // cached plan skips the full dependency and barrier compilation.
-    const uint64_t fingerprint = computeStructuralFingerprint();
-    const auto cached = m_compiledPlanCache.find(fingerprint);
-    if (cached != m_compiledPlanCache.end()) {
-        const CompiledPlan& plan = cached->second;
-        m_compiledPasses = plan.compiledPasses;
-        m_textureLifetimes = plan.textureLifetimes;
-        m_bufferLifetimes = plan.bufferLifetimes;
-        m_epilogueTextureBarriers = plan.epilogueTextureBarriers;
-        m_epilogueBufferBarriers = plan.epilogueBufferBarriers;
-        m_submissionBatches = plan.submissionBatches;
-        m_passToBatch = plan.passToBatch;
-        m_textureLastPasses = plan.textureLastPasses;
-        m_bufferLastPasses = plan.bufferLastPasses;
-        m_compiled = true;
-        return {};
-    }
     for (const PassRecord& pass : m_passes) {
         if (!pass.execute) {
             return {RgCompileError::MissingExecuteCallback,
@@ -807,201 +1075,261 @@ RgCompileResult RenderGraph::compile() {
         }
     }
 
+    // Frame graphs alternate between a bounded set of topologies; activating a
+    // verified cached plan by pointer skips dependency/barrier compilation with
+    // zero deep copies and zero heap allocations.
+    const uint64_t fingerprint = computeStructuralFingerprint();
+    for (size_t cacheIndex = 0u; cacheIndex < m_planCacheFingerprints.size(); ++cacheIndex) {
+        if (m_planCacheFingerprints[cacheIndex] != fingerprint) {
+            continue;
+        }
+        CachedPlan& cached = m_compiledPlanCache[cacheIndex];
+        if (!matchesPlanKey(cached.key)) {
+            continue;
+        }
+        cached.lastUsedTick = ++m_planCacheTick;
+        m_activePlan = &cached.plan;
+        m_compiled = true;
+        return {};
+    }
+
+    CompiledPlan& outPlan = m_scratchPlan;
+    outPlan.compiledPasses.clear();
+    outPlan.textureLifetimes.assign(m_textures.size(), {});
+    outPlan.bufferLifetimes.assign(m_buffers.size(), {});
+    outPlan.epilogueTextureBarriers.clear();
+    outPlan.epilogueBufferBarriers.clear();
+    outPlan.submissionBatches.clear();
+    outPlan.passToBatch.clear();
+    outPlan.textureLastPasses.clear();
+    outPlan.bufferLastPasses.clear();
+
+    CompileScratch& scratch = *m_compileScratch;
     const uint32_t passCount = static_cast<uint32_t>(m_passes.size());
-    std::vector<std::vector<uint32_t>> edges(passCount);
-    std::vector<std::vector<uint32_t>> dependencies(passCount);
+    const uint32_t wordsPerPass = (passCount + 63u) / 64u;
+    if (scratch.edges.size() < passCount) {
+        scratch.edges.resize(passCount);
+    }
+    if (scratch.reducedDependencies.size() < passCount) {
+        scratch.reducedDependencies.resize(passCount);
+    }
+    for (uint32_t passIndex = 0u; passIndex < passCount; ++passIndex) {
+        scratch.edges[passIndex].clear();
+        scratch.reducedDependencies[passIndex].clear();
+    }
+    scratch.indegree.assign(passCount, 0u);
+    scratch.bitsetMatrix.assign(static_cast<size_t>(passCount) * wordsPerPass, 0u);
+
+    const auto addUniqueEdge = [&](const uint32_t source, const uint32_t destination) {
+        if (source == destination) {
+            return;
+        }
+        uint64_t& word = scratch.bitsetMatrix[static_cast<size_t>(source) * wordsPerPass + (destination >> 6u)];
+        const uint64_t mask = uint64_t{1u} << (destination & 63u);
+        if ((word & mask) != 0u) {
+            return;
+        }
+        word |= mask;
+        scratch.edges[source].push_back(destination);
+        ++scratch.indegree[destination];
+    };
+
     for (uint32_t passIndex = 0u; passIndex < passCount; ++passIndex) {
         for (const RgPassHandle dependency : m_passes[passIndex].explicitDependencies) {
-            addUniqueEdge(edges, dependencies, dependency.index - 1u, passIndex);
+            addUniqueEdge(dependency.index - 1u, passIndex);
         }
     }
 
-    for (uint32_t textureIndex = 0u; textureIndex < m_textures.size(); ++textureIndex) {
-        const TextureRecord& texture = m_textures[textureIndex];
-        struct PriorAccess {
-            uint32_t pass = 0u;
-            RgTextureAccess access;
+    if (scratch.texturePriors.size() < m_textures.size()) {
+        scratch.texturePriors.resize(m_textures.size());
+    }
+    for (size_t textureIndex = 0u; textureIndex < m_textures.size(); ++textureIndex) {
+        scratch.texturePriors[textureIndex].clear();
+    }
+    for (uint32_t passIndex = 0u; passIndex < passCount; ++passIndex) {
+        const RhiQueueType currentQueue = m_passes[passIndex].queue;
+        for (const RgTextureAccess& access : m_passes[passIndex].textureAccesses) {
+            const uint32_t textureIndex = access.texture.index - 1u;
+            const TextureRecord& texture = m_textures[textureIndex];
+            auto& prior = scratch.texturePriors[textureIndex];
             ResolvedTextureRange range;
-        };
-        std::vector<PriorAccess> prior;
-        for (uint32_t passIndex = 0u; passIndex < passCount; ++passIndex) {
-            for (const RgTextureAccess& access : m_passes[passIndex].textureAccesses) {
-                if (access.texture.index != textureIndex + 1u)
-                    continue;
-                ResolvedTextureRange range;
-                static_cast<void>(resolveTextureRange(texture.desc, access.range, range));
-                if ((!texture.imported || texture.initialState == RhiResourceState::Undefined) &&
-                    includesRead(access.access)) {
-                    for (uint32_t mip = range.baseMip; mip < range.baseMip + range.mipCount; ++mip) {
-                        for (uint32_t layer = range.baseLayer; layer < range.baseLayer + range.layerCount; ++layer) {
-                            bool initialized = false;
-                            for (const PriorAccess& candidate : prior) {
-                                const bool includesSubresource =
-                                    mip >= candidate.range.baseMip &&
-                                    mip < candidate.range.baseMip + candidate.range.mipCount &&
-                                    layer >= candidate.range.baseLayer &&
-                                    layer < candidate.range.baseLayer + candidate.range.layerCount &&
-                                    (candidate.range.aspect & range.aspect) != 0u;
-                                if (includesSubresource && includesWrite(candidate.access.access)) {
-                                    initialized = true;
-                                    break;
-                                }
+            static_cast<void>(resolveTextureRange(texture.desc, access.range, range));
+            if ((!texture.imported || texture.initialState == RhiResourceState::Undefined) &&
+                includesRead(access.access)) {
+                for (uint32_t mip = range.baseMip; mip < range.baseMip + range.mipCount; ++mip) {
+                    for (uint32_t layer = range.baseLayer; layer < range.baseLayer + range.layerCount; ++layer) {
+                        bool initialized = false;
+                        for (const CompileScratch::TexturePriorAccess& candidate : prior) {
+                            const bool includesSubresource =
+                                mip >= candidate.range.baseMip &&
+                                mip < candidate.range.baseMip + candidate.range.mipCount &&
+                                layer >= candidate.range.baseLayer &&
+                                layer < candidate.range.baseLayer + candidate.range.layerCount &&
+                                (candidate.range.aspect & range.aspect) != 0u;
+                            if (includesSubresource && includesWrite(candidate.access.access)) {
+                                initialized = true;
+                                break;
                             }
-                            if (!initialized) {
-                                return {RgCompileError::ReadBeforeWrite,
-                                        "transient texture '" + texture.name +
-                                            "' is read before the requested subresource is "
-                                            "written"};
-                            }
+                        }
+                        if (!initialized) {
+                            return {RgCompileError::ReadBeforeWrite,
+                                    "transient texture '" + texture.name +
+                                        "' is read before the requested subresource is "
+                                        "written"};
                         }
                     }
                 }
-                for (const PriorAccess& candidate : prior) {
-                    const RhiQueueType candidateQueue = m_passes[candidate.pass].queue;
-                    const RhiQueueType currentQueue = m_passes[passIndex].queue;
-                    const bool queueChanged = candidateQueue != currentQueue;
-                    const bool concurrentRead =
-                        queueChanged && textureQueuesShareConcurrently(texture.desc, candidateQueue, currentQueue) &&
-                        candidate.access.state == access.state && !includesWrite(candidate.access.access) &&
-                        !includesWrite(access.access);
-                    if (textureRangesOverlap(candidate.range, range) &&
-                        (includesWrite(candidate.access.access) || includesWrite(access.access) ||
-                         (queueChanged && !concurrentRead))) {
-                        addUniqueEdge(edges, dependencies, candidate.pass, passIndex);
-                    }
-                }
-                prior.push_back({passIndex, access, range});
             }
+            for (const CompileScratch::TexturePriorAccess& candidate : prior) {
+                const RhiQueueType candidateQueue = m_passes[candidate.pass].queue;
+                const bool queueChanged = candidateQueue != currentQueue;
+                const bool concurrentRead =
+                    queueChanged && textureQueuesShareConcurrently(texture.desc, candidateQueue, currentQueue) &&
+                    candidate.access.state == access.state && !includesWrite(candidate.access.access) &&
+                    !includesWrite(access.access);
+                if (textureRangesOverlap(candidate.range, range) &&
+                    (includesWrite(candidate.access.access) || includesWrite(access.access) ||
+                     (queueChanged && !concurrentRead))) {
+                    addUniqueEdge(candidate.pass, passIndex);
+                }
+            }
+            prior.push_back({passIndex, access, range});
         }
     }
 
-    for (uint32_t bufferIndex = 0u; bufferIndex < m_buffers.size(); ++bufferIndex) {
-        const BufferRecord& buffer = m_buffers[bufferIndex];
-        struct PriorAccess {
-            uint32_t pass = 0u;
-            RgBufferAccess access;
+    if (scratch.bufferPriors.size() < m_buffers.size()) {
+        scratch.bufferPriors.resize(m_buffers.size());
+    }
+    for (size_t bufferIndex = 0u; bufferIndex < m_buffers.size(); ++bufferIndex) {
+        scratch.bufferPriors[bufferIndex].clear();
+    }
+    for (uint32_t passIndex = 0u; passIndex < passCount; ++passIndex) {
+        const RhiQueueType currentQueue = m_passes[passIndex].queue;
+        for (const RgBufferAccess& access : m_passes[passIndex].bufferAccesses) {
+            const uint32_t bufferIndex = access.buffer.index - 1u;
+            const BufferRecord& buffer = m_buffers[bufferIndex];
+            auto& prior = scratch.bufferPriors[bufferIndex];
             uint64_t begin = 0u;
             uint64_t end = 0u;
-        };
-        std::vector<PriorAccess> prior;
-        for (uint32_t passIndex = 0u; passIndex < passCount; ++passIndex) {
-            for (const RgBufferAccess& access : m_passes[passIndex].bufferAccesses) {
-                if (access.buffer.index != bufferIndex + 1u)
-                    continue;
-                uint64_t begin = 0u;
-                uint64_t end = 0u;
-                static_cast<void>(resolveBufferRange(buffer.desc, access.range, begin, end));
-                if ((!buffer.imported || buffer.initialState == RhiResourceState::Undefined) &&
-                    includesRead(access.access)) {
-                    std::vector<std::pair<uint64_t, uint64_t>> written;
-                    for (const PriorAccess& candidate : prior) {
-                        if (!includesWrite(candidate.access.access))
-                            continue;
-                        const uint64_t overlapBegin = std::max(begin, candidate.begin);
-                        const uint64_t overlapEnd = std::min(end, candidate.end);
-                        if (overlapBegin < overlapEnd)
-                            written.emplace_back(overlapBegin, overlapEnd);
-                    }
-                    std::sort(written.begin(), written.end());
-                    uint64_t covered = begin;
-                    for (const auto& interval : written) {
-                        if (interval.first > covered)
-                            break;
-                        covered = std::max(covered, interval.second);
-                    }
-                    if (covered < end) {
-                        return {RgCompileError::ReadBeforeWrite,
-                                "transient buffer '" + buffer.name + "' is read before the requested range is written"};
-                    }
+            static_cast<void>(resolveBufferRange(buffer.desc, access.range, begin, end));
+            if ((!buffer.imported || buffer.initialState == RhiResourceState::Undefined) &&
+                includesRead(access.access)) {
+                scratch.writtenIntervals.clear();
+                for (const CompileScratch::BufferPriorAccess& candidate : prior) {
+                    if (!includesWrite(candidate.access.access))
+                        continue;
+                    const uint64_t overlapBegin = std::max(begin, candidate.begin);
+                    const uint64_t overlapEnd = std::min(end, candidate.end);
+                    if (overlapBegin < overlapEnd)
+                        scratch.writtenIntervals.emplace_back(overlapBegin, overlapEnd);
                 }
-                for (const PriorAccess& candidate : prior) {
-                    if (bufferRangesOverlap(candidate.begin, candidate.end, begin, end) &&
-                        (includesWrite(candidate.access.access) || includesWrite(access.access) ||
-                         m_passes[candidate.pass].queue != m_passes[passIndex].queue)) {
-                        addUniqueEdge(edges, dependencies, candidate.pass, passIndex);
-                    }
+                std::sort(scratch.writtenIntervals.begin(), scratch.writtenIntervals.end());
+                uint64_t covered = begin;
+                for (const auto& interval : scratch.writtenIntervals) {
+                    if (interval.first > covered)
+                        break;
+                    covered = std::max(covered, interval.second);
                 }
-                prior.push_back({passIndex, access, begin, end});
+                if (covered < end) {
+                    return {RgCompileError::ReadBeforeWrite,
+                            "transient buffer '" + buffer.name + "' is read before the requested range is written"};
+                }
             }
+            for (const CompileScratch::BufferPriorAccess& candidate : prior) {
+                if (bufferRangesOverlap(candidate.begin, candidate.end, begin, end) &&
+                    (includesWrite(candidate.access.access) || includesWrite(access.access) ||
+                     m_passes[candidate.pass].queue != currentQueue)) {
+                    addUniqueEdge(candidate.pass, passIndex);
+                }
+            }
+            prior.push_back({passIndex, access, begin, end});
         }
     }
 
-    std::vector<uint32_t> indegree(passCount, 0u);
+    // Kahn's topological sort with a min-heap preserves the deterministic
+    // lowest-index tie-breaking order in O((P + E) log P) time.
+    scratch.readyHeap.clear();
+    scratch.order.clear();
+    scratch.order.reserve(passCount);
     for (uint32_t index = 0u; index < passCount; ++index) {
-        indegree[index] = static_cast<uint32_t>(dependencies[index].size());
+        if (scratch.indegree[index] == 0u) {
+            scratch.readyHeap.push_back(index);
+        }
     }
-    std::vector<uint32_t> order;
-    order.reserve(passCount);
-    while (order.size() < passCount) {
-        uint32_t selected = passCount;
-        for (uint32_t index = 0u; index < passCount; ++index) {
-            if (indegree[index] == 0u && std::find(order.begin(), order.end(), index) == order.end()) {
-                selected = index;
-                break;
+    std::make_heap(scratch.readyHeap.begin(), scratch.readyHeap.end(), std::greater<uint32_t>{});
+    while (!scratch.readyHeap.empty()) {
+        std::pop_heap(scratch.readyHeap.begin(), scratch.readyHeap.end(), std::greater<uint32_t>{});
+        const uint32_t selected = scratch.readyHeap.back();
+        scratch.readyHeap.pop_back();
+        scratch.order.push_back(selected);
+        for (const uint32_t destination : scratch.edges[selected]) {
+            if (--scratch.indegree[destination] == 0u) {
+                scratch.readyHeap.push_back(destination);
+                std::push_heap(scratch.readyHeap.begin(), scratch.readyHeap.end(), std::greater<uint32_t>{});
             }
         }
-        if (selected == passCount) {
-            return {RgCompileError::CyclicDependency, "render graph contains a cyclic pass dependency"};
+    }
+    if (scratch.order.size() != passCount) {
+        return {RgCompileError::CyclicDependency, "render graph contains a cyclic pass dependency"};
+    }
+
+    scratch.originalToCompiled.assign(passCount, 0u);
+    for (uint32_t compiledIndex = 0u; compiledIndex < passCount; ++compiledIndex) {
+        scratch.originalToCompiled[scratch.order[compiledIndex]] = compiledIndex;
+    }
+
+    // Reverse-topological bitset transitive reduction in O(P * E / 64):
+    // reuse bitsetMatrix as reach[u] (nodes reachable from u by >= 1 edges).
+    // For each u in reverse topological order, indirectReach is the union of
+    // reach[v] over all outgoing children v of u; an edge u -> v is redundant
+    // iff v is already present in indirectReach (path of length >= 2).
+    std::fill(scratch.bitsetMatrix.begin(), scratch.bitsetMatrix.end(), 0u);
+    scratch.indirectReach.assign(wordsPerPass, 0u);
+    for (uint32_t topoIndex = passCount; topoIndex-- > 0u;) {
+        const uint32_t u = scratch.order[topoIndex];
+        std::fill(scratch.indirectReach.begin(), scratch.indirectReach.end(), 0u);
+        for (const uint32_t v : scratch.edges[u]) {
+            const uint64_t* const childReach = &scratch.bitsetMatrix[static_cast<size_t>(v) * wordsPerPass];
+            for (uint32_t wordIndex = 0u; wordIndex < wordsPerPass; ++wordIndex) {
+                scratch.indirectReach[wordIndex] |= childReach[wordIndex];
+            }
         }
-        order.push_back(selected);
-        indegree[selected] = std::numeric_limits<uint32_t>::max();
-        for (const uint32_t destination : edges[selected]) {
-            --indegree[destination];
+        uint64_t* const uReach = &scratch.bitsetMatrix[static_cast<size_t>(u) * wordsPerPass];
+        for (uint32_t wordIndex = 0u; wordIndex < wordsPerPass; ++wordIndex) {
+            uReach[wordIndex] = scratch.indirectReach[wordIndex];
+        }
+        for (const uint32_t v : scratch.edges[u]) {
+            const uint32_t wordIndex = v >> 6u;
+            const uint64_t bitMask = uint64_t{1u} << (v & 63u);
+            uReach[wordIndex] |= bitMask;
+            if ((scratch.indirectReach[wordIndex] & bitMask) == 0u) {
+                scratch.reducedDependencies[v].push_back(u);
+            }
         }
     }
 
-    std::vector<uint32_t> originalToCompiled(passCount, 0u);
-    for (uint32_t compiledIndex = 0u; compiledIndex < order.size(); ++compiledIndex) {
-        originalToCompiled[order[compiledIndex]] = compiledIndex;
+    if (scratch.textureStates.size() < m_textures.size()) {
+        scratch.textureStates.resize(m_textures.size());
     }
-
-    std::vector<std::vector<uint32_t>> reducedDependencies = dependencies;
-    for (uint32_t passIndex = 0u; passIndex < passCount; ++passIndex) {
-        auto& direct = reducedDependencies[passIndex];
-        direct.erase(std::remove_if(direct.begin(), direct.end(),
-                                    [&](const uint32_t candidate) {
-                                        return std::any_of(dependencies[passIndex].begin(),
-                                                           dependencies[passIndex].end(), [&](const uint32_t other) {
-                                                               return other != candidate &&
-                                                                      hasDependencyPath(edges, candidate, other);
-                                                           });
-                                    }),
-                     direct.end());
-    }
-
-    struct TextureState {
-        RhiResourceState state = RhiResourceState::Undefined;
-        RhiQueueType queue = RhiQueueType::Graphics;
-        RgAccessType lastAccess = RgAccessType::Read;
-        uint32_t lastPass = std::numeric_limits<uint32_t>::max();
-        bool accessed = false;
-    };
-    std::vector<std::vector<TextureState>> textureStates;
-    textureStates.reserve(m_textures.size());
-    for (const TextureRecord& texture : m_textures) {
+    for (size_t i = 0u; i < m_textures.size(); ++i) {
+        const TextureRecord& texture = m_textures[i];
         const uint32_t layerCount = textureSubresourceLayerCount(texture.desc);
         const uint32_t subresourceCount = texture.desc.mipLevels * layerCount;
-        textureStates.emplace_back(subresourceCount,
-                                   TextureState{texture.initialState, texture.initialQueue, RgAccessType::Read,
-                                                std::numeric_limits<uint32_t>::max(), false});
+        scratch.textureStates[i].assign(
+            subresourceCount,
+            CompileScratch::TextureState{texture.initialState, texture.initialQueue, RgAccessType::Read,
+                                         std::numeric_limits<uint32_t>::max(), false});
     }
-    struct BufferState {
-        RhiResourceState state = RhiResourceState::Undefined;
-        RhiQueueType queue = RhiQueueType::Graphics;
-        RgAccessType lastAccess = RgAccessType::Read;
-        uint32_t lastPass = std::numeric_limits<uint32_t>::max();
-        bool accessed = false;
-    };
-    std::vector<BufferState> bufferStates;
-    bufferStates.reserve(m_buffers.size());
+    scratch.bufferStates.clear();
+    scratch.bufferStates.reserve(m_buffers.size());
     for (const BufferRecord& buffer : m_buffers) {
-        bufferStates.push_back({buffer.initialState, buffer.initialQueue, RgAccessType::Read,
-                                std::numeric_limits<uint32_t>::max(), false});
+        scratch.bufferStates.push_back({buffer.initialState, buffer.initialQueue, RgAccessType::Read,
+                                        std::numeric_limits<uint32_t>::max(), false});
     }
 
-    m_compiledPasses.reserve(passCount);
-    for (uint32_t compiledIndex = 0u; compiledIndex < order.size(); ++compiledIndex) {
-        const uint32_t originalIndex = order[compiledIndex];
+    outPlan.compiledPasses.reserve(passCount);
+    for (uint32_t compiledIndex = 0u; compiledIndex < passCount; ++compiledIndex) {
+        const uint32_t originalIndex = scratch.order[compiledIndex];
         const PassRecord& pass = m_passes[originalIndex];
         RgCompiledPass compiled;
         compiled.handle = {originalIndex + 1u, pass.generation};
@@ -1009,8 +1337,9 @@ RgCompileResult RenderGraph::compile() {
         compiled.type = pass.type;
         compiled.queue = pass.queue;
         compiled.threadSafeRecord = pass.threadSafeRecord;
-        for (const uint32_t dependency : reducedDependencies[originalIndex]) {
-            compiled.dependencies.push_back(originalToCompiled[dependency]);
+        compiled.dependencies.reserve(scratch.reducedDependencies[originalIndex].size());
+        for (const uint32_t dependency : scratch.reducedDependencies[originalIndex]) {
+            compiled.dependencies.push_back(scratch.originalToCompiled[dependency]);
         }
         std::sort(compiled.dependencies.begin(), compiled.dependencies.end());
 
@@ -1019,24 +1348,24 @@ RgCompileResult RenderGraph::compile() {
             const TextureRecord& texture = m_textures[resourceIndex];
             ResolvedTextureRange range;
             static_cast<void>(resolveTextureRange(texture.desc, access.range, range));
-            RgResourceLifetime& lifetime = m_textureLifetimes[resourceIndex];
+            RgResourceLifetime& lifetime = outPlan.textureLifetimes[resourceIndex];
             if (!lifetime.used) {
                 lifetime = {compiledIndex, compiledIndex, true, pass.queue == RhiQueueType::Graphics};
             } else {
                 lifetime.lastPass = compiledIndex;
                 lifetime.graphicsOnly = lifetime.graphicsOnly && pass.queue == RhiQueueType::Graphics;
             }
+            const uint32_t layerCount = textureSubresourceLayerCount(texture.desc);
             for (uint32_t mip = range.baseMip; mip < range.baseMip + range.mipCount; ++mip) {
                 for (uint32_t layer = range.baseLayer; layer < range.baseLayer + range.layerCount; ++layer) {
-                    TextureState& current =
-                        textureStates[resourceIndex][mip * textureSubresourceLayerCount(texture.desc) + layer];
+                    CompileScratch::TextureState& current = scratch.textureStates[resourceIndex][mip * layerCount + layer];
                     const bool hazard =
                         current.accessed && (includesWrite(current.lastAccess) || includesWrite(access.access));
                     const bool ownershipTransition =
                         current.state != RhiResourceState::Undefined && current.queue != pass.queue &&
                         !textureQueuesShareConcurrently(texture.desc, current.queue, pass.queue);
-                    if (current.accessed && ownershipTransition && current.lastPass < m_compiledPasses.size()) {
-                        m_compiledPasses[current.lastPass].releaseTextureBarriers.push_back(
+                    if (current.accessed && ownershipTransition && current.lastPass < outPlan.compiledPasses.size()) {
+                        outPlan.compiledPasses[current.lastPass].releaseTextureBarriers.push_back(
                             {access.texture, current.state, access.state,
                              singleSubresourceRange(mip, layer, range.aspect), current.queue, pass.queue});
                     }
@@ -1053,17 +1382,17 @@ RgCompileResult RenderGraph::compile() {
 
         for (const RgBufferAccess& access : pass.bufferAccesses) {
             const uint32_t resourceIndex = access.buffer.index - 1u;
-            RgResourceLifetime& lifetime = m_bufferLifetimes[resourceIndex];
+            RgResourceLifetime& lifetime = outPlan.bufferLifetimes[resourceIndex];
             if (!lifetime.used) {
                 lifetime = {compiledIndex, compiledIndex, true, pass.queue == RhiQueueType::Graphics};
             } else {
                 lifetime.lastPass = compiledIndex;
                 lifetime.graphicsOnly = lifetime.graphicsOnly && pass.queue == RhiQueueType::Graphics;
             }
-            BufferState& current = bufferStates[resourceIndex];
+            CompileScratch::BufferState& current = scratch.bufferStates[resourceIndex];
             const bool hazard = current.accessed && (includesWrite(current.lastAccess) || includesWrite(access.access));
-            if (current.accessed && current.queue != pass.queue && current.lastPass < m_compiledPasses.size()) {
-                m_compiledPasses[current.lastPass].releaseBufferBarriers.push_back(
+            if (current.accessed && current.queue != pass.queue && current.lastPass < outPlan.compiledPasses.size()) {
+                outPlan.compiledPasses[current.lastPass].releaseBufferBarriers.push_back(
                     {access.buffer, current.state, access.state, access.range, current.queue, pass.queue});
             }
             if (current.state != access.state || current.queue != pass.queue || hazard) {
@@ -1073,24 +1402,25 @@ RgCompileResult RenderGraph::compile() {
             }
             current = {access.state, pass.queue, access.access, compiledIndex, true};
         }
-        m_compiledPasses.push_back(std::move(compiled));
+        outPlan.compiledPasses.push_back(std::move(compiled));
     }
 
     for (uint32_t index = 0u; index < m_textures.size(); ++index) {
         const TextureRecord& texture = m_textures[index];
         const uint32_t layerCount = textureSubresourceLayerCount(texture.desc);
-        if (texture.finalState == RhiResourceState::Undefined || !m_textureLifetimes[index].used)
+        if (texture.finalState == RhiResourceState::Undefined || !outPlan.textureLifetimes[index].used)
             continue;
         const RgTextureHandle handle{index + 1u, texture.generation};
         for (uint32_t mip = 0u; mip < texture.desc.mipLevels; ++mip) {
             for (uint32_t layer = 0u; layer < layerCount; ++layer) {
-                const TextureState& current = textureStates[index][mip * layerCount + layer];
+                const CompileScratch::TextureState& current = scratch.textureStates[index][mip * layerCount + layer];
                 const bool ownershipTransition =
                     current.queue != texture.finalQueue &&
                     !textureQueuesShareConcurrently(texture.desc, current.queue, texture.finalQueue);
                 if (current.state == texture.finalState && !ownershipTransition)
                     continue;
-                const uint32_t sourcePass = current.accessed ? current.lastPass : m_textureLifetimes[index].lastPass;
+                const uint32_t sourcePass =
+                    current.accessed ? current.lastPass : outPlan.textureLifetimes[index].lastPass;
                 const RgTextureBarrierPlan barrier{
                     handle,
                     current.state,
@@ -1099,71 +1429,78 @@ RgCompileResult RenderGraph::compile() {
                     current.queue,
                     texture.finalQueue,
                     sourcePass};
-                m_epilogueTextureBarriers.push_back(barrier);
+                outPlan.epilogueTextureBarriers.push_back(barrier);
                 if (current.state != RhiResourceState::Undefined && ownershipTransition &&
-                    sourcePass < m_compiledPasses.size()) {
-                    m_compiledPasses[sourcePass].releaseTextureBarriers.push_back(barrier);
+                    sourcePass < outPlan.compiledPasses.size()) {
+                    outPlan.compiledPasses[sourcePass].releaseTextureBarriers.push_back(barrier);
                 }
             }
         }
     }
     for (uint32_t index = 0u; index < m_buffers.size(); ++index) {
         const BufferRecord& buffer = m_buffers[index];
-        if (buffer.finalState == RhiResourceState::Undefined || !m_bufferLifetimes[index].used ||
-            (bufferStates[index].state == buffer.finalState && bufferStates[index].queue == buffer.finalQueue))
+        if (buffer.finalState == RhiResourceState::Undefined || !outPlan.bufferLifetimes[index].used ||
+            (scratch.bufferStates[index].state == buffer.finalState &&
+             scratch.bufferStates[index].queue == buffer.finalQueue))
             continue;
-        const RgBufferBarrierPlan barrier{
-            {index + 1u, buffer.generation}, bufferStates[index].state, buffer.finalState,           {},
-            bufferStates[index].queue,       buffer.finalQueue,         bufferStates[index].lastPass};
-        m_epilogueBufferBarriers.push_back(barrier);
-        if (bufferStates[index].state != RhiResourceState::Undefined &&
-            bufferStates[index].queue != buffer.finalQueue && bufferStates[index].lastPass < m_compiledPasses.size()) {
-            m_compiledPasses[bufferStates[index].lastPass].releaseBufferBarriers.push_back(barrier);
+        const RgBufferBarrierPlan barrier{{index + 1u, buffer.generation},
+                                          scratch.bufferStates[index].state,
+                                          buffer.finalState,
+                                          {},
+                                          scratch.bufferStates[index].queue,
+                                          buffer.finalQueue,
+                                          scratch.bufferStates[index].lastPass};
+        outPlan.epilogueBufferBarriers.push_back(barrier);
+        if (scratch.bufferStates[index].state != RhiResourceState::Undefined &&
+            scratch.bufferStates[index].queue != buffer.finalQueue &&
+            scratch.bufferStates[index].lastPass < outPlan.compiledPasses.size()) {
+            outPlan.compiledPasses[scratch.bufferStates[index].lastPass].releaseBufferBarriers.push_back(barrier);
         }
     }
 
-    m_textureLastPasses.clear();
-    m_textureLastPasses.reserve(textureStates.size());
-    for (const auto& states : textureStates) {
-        std::vector<uint32_t> lastPasses;
+    outPlan.textureLastPasses.resize(m_textures.size());
+    for (size_t i = 0u; i < m_textures.size(); ++i) {
+        const auto& states = scratch.textureStates[i];
+        std::vector<uint32_t>& lastPasses = outPlan.textureLastPasses[i];
+        lastPasses.clear();
         lastPasses.reserve(states.size());
-        for (const TextureState& state : states)
+        for (const CompileScratch::TextureState& state : states)
             lastPasses.push_back(state.lastPass);
-        m_textureLastPasses.push_back(std::move(lastPasses));
     }
-    m_bufferLastPasses.clear();
-    m_bufferLastPasses.reserve(bufferStates.size());
-    for (const BufferState& state : bufferStates)
-        m_bufferLastPasses.push_back(state.lastPass);
+    outPlan.bufferLastPasses.clear();
+    outPlan.bufferLastPasses.reserve(m_buffers.size());
+    for (const CompileScratch::BufferState& state : scratch.bufferStates)
+        outPlan.bufferLastPasses.push_back(state.lastPass);
 
-    m_passToBatch.assign(passCount, kRgInvalidPassIndex);
-    for (uint32_t passIndex = 0u; passIndex < m_compiledPasses.size(); ++passIndex) {
-        const RgCompiledPass& pass = m_compiledPasses[passIndex];
-        bool startsBatch = m_submissionBatches.empty() ||
-                           m_submissionBatches.back().passes.size() >= kRgMaxPassesPerSubmissionBatch ||
-                           m_submissionBatches.back().queue != pass.queue || pass.type == RgPassType::External ||
-                           m_compiledPasses[m_submissionBatches.back().passes.back()].type == RgPassType::External;
+    outPlan.passToBatch.assign(passCount, kRgInvalidPassIndex);
+    for (uint32_t passIndex = 0u; passIndex < outPlan.compiledPasses.size(); ++passIndex) {
+        const RgCompiledPass& pass = outPlan.compiledPasses[passIndex];
+        bool startsBatch = outPlan.submissionBatches.empty() ||
+                           outPlan.submissionBatches.back().passes.size() >= kRgMaxPassesPerSubmissionBatch ||
+                           outPlan.submissionBatches.back().queue != pass.queue || pass.type == RgPassType::External ||
+                           outPlan.compiledPasses[outPlan.submissionBatches.back().passes.back()].type ==
+                               RgPassType::External;
         if (!startsBatch) {
-            const uint32_t currentBatch = static_cast<uint32_t>(m_submissionBatches.size() - 1u);
+            const uint32_t currentBatch = static_cast<uint32_t>(outPlan.submissionBatches.size() - 1u);
             for (const uint32_t dependencyPass : pass.dependencies) {
-                const uint32_t dependencyBatch = m_passToBatch[dependencyPass];
+                const uint32_t dependencyBatch = outPlan.passToBatch[dependencyPass];
                 if (dependencyBatch != currentBatch &&
-                    std::find(m_submissionBatches.back().dependencies.begin(),
-                              m_submissionBatches.back().dependencies.end(),
-                              dependencyBatch) == m_submissionBatches.back().dependencies.end()) {
+                    std::find(outPlan.submissionBatches.back().dependencies.begin(),
+                              outPlan.submissionBatches.back().dependencies.end(),
+                              dependencyBatch) == outPlan.submissionBatches.back().dependencies.end()) {
                     startsBatch = true;
                     break;
                 }
             }
         }
         if (startsBatch)
-            m_submissionBatches.push_back({pass.queue, {}, {}});
-        m_passToBatch[passIndex] = static_cast<uint32_t>(m_submissionBatches.size() - 1u);
-        RgSubmissionBatchPlan& batch = m_submissionBatches.back();
+            outPlan.submissionBatches.push_back({pass.queue, {}, {}});
+        outPlan.passToBatch[passIndex] = static_cast<uint32_t>(outPlan.submissionBatches.size() - 1u);
+        RgSubmissionBatchPlan& batch = outPlan.submissionBatches.back();
         batch.passes.push_back(passIndex);
         for (const uint32_t dependencyPass : pass.dependencies) {
-            const uint32_t dependencyBatch = m_passToBatch[dependencyPass];
-            if (dependencyBatch != m_passToBatch[passIndex] &&
+            const uint32_t dependencyBatch = outPlan.passToBatch[dependencyPass];
+            if (dependencyBatch != outPlan.passToBatch[passIndex] &&
                 std::find(batch.dependencies.begin(), batch.dependencies.end(), dependencyBatch) ==
                     batch.dependencies.end()) {
                 batch.dependencies.push_back(dependencyBatch);
@@ -1172,19 +1509,30 @@ RgCompileResult RenderGraph::compile() {
         std::sort(batch.dependencies.begin(), batch.dependencies.end());
     }
 
-    if (m_compiledPlanCache.size() >= 8u) {
-        m_compiledPlanCache.clear();
+    // Insert into bounded LRU cache, evicting only the least-recently-used
+    // entry when full. Swapping m_scratchPlan into the slot avoids deep-copying
+    // compiled vectors while keeping the evicted slot's buffers warm for future
+    // misses.
+    size_t slotIndex = 0u;
+    if (m_compiledPlanCache.size() < kCompiledPlanCacheCapacity) {
+        slotIndex = m_compiledPlanCache.size();
+        m_compiledPlanCache.emplace_back();
+        m_planCacheFingerprints.push_back(fingerprint);
+    } else {
+        uint64_t oldestTick = m_compiledPlanCache[0].lastUsedTick;
+        for (size_t i = 1u; i < m_compiledPlanCache.size(); ++i) {
+            if (m_compiledPlanCache[i].lastUsedTick < oldestTick) {
+                oldestTick = m_compiledPlanCache[i].lastUsedTick;
+                slotIndex = i;
+            }
+        }
+        m_planCacheFingerprints[slotIndex] = fingerprint;
     }
-    CompiledPlan& plan = m_compiledPlanCache[fingerprint];
-    plan.compiledPasses = m_compiledPasses;
-    plan.textureLifetimes = m_textureLifetimes;
-    plan.bufferLifetimes = m_bufferLifetimes;
-    plan.epilogueTextureBarriers = m_epilogueTextureBarriers;
-    plan.epilogueBufferBarriers = m_epilogueBufferBarriers;
-    plan.submissionBatches = m_submissionBatches;
-    plan.passToBatch = m_passToBatch;
-    plan.textureLastPasses = m_textureLastPasses;
-    plan.bufferLastPasses = m_bufferLastPasses;
+    CachedPlan& entry = m_compiledPlanCache[slotIndex];
+    std::swap(entry.plan, m_scratchPlan);
+    capturePlanKey(entry.key);
+    entry.lastUsedTick = ++m_planCacheTick;
+    m_activePlan = &entry.plan;
     m_compiled = true;
     return {};
 }
@@ -1305,7 +1653,7 @@ RenderGraph::TransientTexture* RenderGraph::resolveAliasedTransient(RhiDevice& d
 
 RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& commandListPool) {
     const auto executeStart = std::chrono::steady_clock::now();
-    if (!m_compiled) {
+    if (!m_compiled || m_activePlan == nullptr) {
         return {RgExecuteError::NotCompiled, "render graph must compile before execution", {}};
     }
     if (m_runtimeDevice != nullptr && m_runtimeDevice != &device) {
@@ -1313,14 +1661,17 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
     }
     m_runtimeDevice = &device;
 
+    const CompiledPlan& plan = *m_activePlan;
+    ExecuteScratch& scratch = *m_executeScratch;
+
     TimingSlot* timingSlot = nullptr;
-    if (!m_compiledPasses.empty()) {
-        if (m_compiledPasses.size() > std::numeric_limits<uint32_t>::max() / 2u) {
+    if (!plan.compiledPasses.empty()) {
+        if (plan.compiledPasses.size() > std::numeric_limits<uint32_t>::max() / 2u) {
             return {RgExecuteError::TimestampQueryFailed,
                     "render graph contains too many passes for timestamp queries",
                     {}};
         }
-        for (const RgCompiledPass& pass : m_compiledPasses) {
+        for (const RgCompiledPass& pass : plan.compiledPasses) {
             if (!queueSupportsTimestamps(device.capabilities(), pass.queue)) {
                 return {RgExecuteError::TimestampUnsupported,
                         "render graph pass queue does not support timestamp queries",
@@ -1330,7 +1681,7 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         if (pollTimings(device) == RgTimingPollResult::Error) {
             return {RgExecuteError::TimestampQueryFailed, "failed to collect completed render graph timestamps", {}};
         }
-        const uint32_t requiredQueries = static_cast<uint32_t>(m_compiledPasses.size()) * 2u;
+        const uint32_t requiredQueries = static_cast<uint32_t>(plan.compiledPasses.size()) * 2u;
         for (TimingSlot& slot : m_timingSlots) {
             if (!slot.pending && slot.queryCapacity >= requiredQueries) {
                 timingSlot = &slot;
@@ -1368,9 +1719,9 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         timingSlot->execution = m_execution;
         timingSlot->passNames.clear();
         timingSlot->passQueues.clear();
-        timingSlot->passNames.reserve(m_compiledPasses.size());
-        timingSlot->passQueues.reserve(m_compiledPasses.size());
-        for (const RgCompiledPass& pass : m_compiledPasses) {
+        timingSlot->passNames.reserve(plan.compiledPasses.size());
+        timingSlot->passQueues.reserve(plan.compiledPasses.size());
+        for (const RgCompiledPass& pass : plan.compiledPasses) {
             timingSlot->passNames.push_back(pass.name);
             timingSlot->passQueues.push_back(pass.queue);
         }
@@ -1381,11 +1732,16 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         }
     }
 
-    std::vector<RhiTextureHandle> resolvedTextures(m_textures.size());
-    std::vector<RhiTextureViewHandle> resolvedTextureViews(m_textures.size());
-    std::vector<RhiBufferHandle> resolvedBuffers(m_buffers.size());
-    std::vector<uint32_t> transientTextureIndices(m_textures.size(), std::numeric_limits<uint32_t>::max());
-    std::vector<uint32_t> transientBufferIndices(m_buffers.size(), std::numeric_limits<uint32_t>::max());
+    auto& resolvedTextures = scratch.resolvedTextures;
+    auto& resolvedTextureViews = scratch.resolvedTextureViews;
+    auto& resolvedBuffers = scratch.resolvedBuffers;
+    auto& transientTextureIndices = scratch.transientTextureIndices;
+    auto& transientBufferIndices = scratch.transientBufferIndices;
+    resolvedTextures.assign(m_textures.size(), {});
+    resolvedTextureViews.assign(m_textures.size(), {});
+    resolvedBuffers.assign(m_buffers.size(), {});
+    transientTextureIndices.assign(m_textures.size(), std::numeric_limits<uint32_t>::max());
+    transientBufferIndices.assign(m_buffers.size(), std::numeric_limits<uint32_t>::max());
 
     // Trim pooled transients that no frame graph has claimed for many
     // generations so a temporarily larger graph does not pin its peak memory
@@ -1463,8 +1819,8 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
             continue;
         }
         TransientTexture* allocation = nullptr;
-        const bool requiresAliasing = aliasingActive && index < m_textureLifetimes.size() &&
-                                      m_textureLifetimes[index].used && m_textureLifetimes[index].graphicsOnly;
+        const bool requiresAliasing = aliasingActive && index < plan.textureLifetimes.size() &&
+                                      plan.textureLifetimes[index].used && plan.textureLifetimes[index].graphicsOnly;
         if (requiresAliasing) {
             RhiTextureMemoryRequirements requirements;
             if (!lookupTextureRequirements(device, record.desc, requirements)) {
@@ -1472,7 +1828,7 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
                         "failed to query aliasing requirements for transient texture '" + record.name + "'",
                         {}};
             }
-            allocation = resolveAliasedTransient(device, record, m_textureLifetimes[index], requirements);
+            allocation = resolveAliasedTransient(device, record, plan.textureLifetimes[index], requirements);
             if (allocation == nullptr) {
                 return {RgExecuteError::TextureAliasingFailed,
                         "failed to allocate aliased transient texture '" + record.name + "'",
@@ -1568,7 +1924,6 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         resolvedBuffers[index] = allocation->buffer;
         transientBufferIndices[index] = static_cast<uint32_t>(allocation - m_transientBuffers.data());
     }
-    const auto resourceResolveEnd = std::chrono::steady_clock::now();
 
     // Expose the resolved transient handles for the pre-record hook and pass
     // callbacks; cleared on every exit path from this function.
@@ -1587,7 +1942,9 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
 
     // Indexed by submission batch so worker-recorded lists land in submission
     // order regardless of recording order.
-    std::vector<RhiCommandList*> commandLists(m_submissionBatches.size(), nullptr);
+    const size_t batchCount = plan.submissionBatches.size();
+    auto& commandLists = scratch.commandLists;
+    commandLists.assign(batchCount, nullptr);
     const RhiCapabilities& capabilities = device.capabilities();
     struct RuntimeResourceState {
         RhiResourceState state = RhiResourceState::Undefined;
@@ -1714,7 +2071,13 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         RhiSubmissionToken token;
     };
     std::vector<TransitionBatch> prologueBatches;
-    std::vector<std::vector<uint32_t>> batchPrologueDependencies(m_submissionBatches.size());
+    auto& batchPrologueDependencies = scratch.batchPrologueDependencies;
+    if (batchPrologueDependencies.size() < batchCount) {
+        batchPrologueDependencies.resize(batchCount);
+    }
+    for (size_t batchIndex = 0u; batchIndex < batchCount; ++batchIndex) {
+        batchPrologueDependencies[batchIndex].clear();
+    }
     const auto prologueBatchForQueue = [&](const RhiQueueType queue) {
         for (uint32_t index = 0u; index < prologueBatches.size(); ++index) {
             if (prologueBatches[index].queue == queue)
@@ -1736,9 +2099,9 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         }
     };
 
-    for (uint32_t passIndex = 0u; passIndex < m_compiledPasses.size(); ++passIndex) {
-        const uint32_t destinationBatch = m_passToBatch[passIndex];
-        const RgCompiledPass& pass = m_compiledPasses[passIndex];
+    for (uint32_t passIndex = 0u; passIndex < plan.compiledPasses.size(); ++passIndex) {
+        const uint32_t destinationBatch = plan.passToBatch[passIndex];
+        const RgCompiledPass& pass = plan.compiledPasses[passIndex];
         for (const RgTextureBarrierPlan& barrier : pass.textureBarriers) {
             if (barrier.sourcePass != kRgInvalidPassIndex)
                 continue;
@@ -1796,32 +2159,31 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         }
     }
 
-    // Phase 1: resolve every batch's barriers serially. This keeps the
-    // transient state bookkeeping identical to the previous fully serial
+    // Phase 1: resolve every batch's barriers serially into reusable scratch
+    // storage. This keeps the transient state bookkeeping identical to serial
     // recording while making the per-batch recording bodies read-only.
-    struct PassRecordPlan {
-        uint32_t passIndex = 0u;
-        std::vector<RhiTextureBarrier> acquireTextureBarriers;
-        std::vector<RhiBufferBarrier> acquireBufferBarriers;
-        /// Post-pass barriers: cross-family releases followed by same-queue
-        /// epilogue transitions, in the order the serial recorder used.
-        std::vector<RhiTextureBarrier> postTextureBarriers;
-        std::vector<RhiBufferBarrier> postBufferBarriers;
-    };
-    struct BatchRecordPlan {
-        std::vector<PassRecordPlan> passes;
-        bool threadSafe = true;
-    };
-    std::vector<BatchRecordPlan> batchPlans(m_submissionBatches.size());
-    for (uint32_t batchIndex = 0u; batchIndex < m_submissionBatches.size(); ++batchIndex) {
-        const RgSubmissionBatchPlan& batch = m_submissionBatches[batchIndex];
-        BatchRecordPlan& plan = batchPlans[batchIndex];
-        plan.passes.reserve(batch.passes.size());
-        for (const uint32_t passIndex : batch.passes) {
-            const RgCompiledPass& compiledPass = m_compiledPasses[passIndex];
-            plan.threadSafe = plan.threadSafe && compiledPass.threadSafeRecord;
-            PassRecordPlan passPlan;
+    auto& batchPlans = scratch.batchPlans;
+    if (batchPlans.size() < batchCount) {
+        batchPlans.resize(batchCount);
+    }
+    for (uint32_t batchIndex = 0u; batchIndex < batchCount; ++batchIndex) {
+        const RgSubmissionBatchPlan& batch = plan.submissionBatches[batchIndex];
+        ExecuteScratch::BatchRecordPlan& batchPlan = batchPlans[batchIndex];
+        batchPlan.passCount = static_cast<uint32_t>(batch.passes.size());
+        batchPlan.threadSafe = true;
+        if (batchPlan.passes.size() < batch.passes.size()) {
+            batchPlan.passes.resize(batch.passes.size());
+        }
+        for (uint32_t localIndex = 0u; localIndex < batch.passes.size(); ++localIndex) {
+            const uint32_t passIndex = batch.passes[localIndex];
+            const RgCompiledPass& compiledPass = plan.compiledPasses[passIndex];
+            batchPlan.threadSafe = batchPlan.threadSafe && compiledPass.threadSafeRecord;
+            ExecuteScratch::PassRecordPlan& passPlan = batchPlan.passes[localIndex];
             passPlan.passIndex = passIndex;
+            passPlan.acquireTextureBarriers.clear();
+            passPlan.acquireBufferBarriers.clear();
+            passPlan.postTextureBarriers.clear();
+            passPlan.postBufferBarriers.clear();
             for (const RgTextureBarrierPlan& barrier : compiledPass.textureBarriers) {
                 passPlan.acquireTextureBarriers.push_back(resolveTextureBarrier(barrier, RhiBarrierPhase::Acquire));
             }
@@ -1840,27 +2202,26 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
                     passPlan.postBufferBarriers.push_back(resolveBufferBarrier(barrier, RhiBarrierPhase::Release));
                 }
             }
-            for (const RgTextureBarrierPlan& barrier : m_epilogueTextureBarriers) {
+            for (const RgTextureBarrierPlan& barrier : plan.epilogueTextureBarriers) {
                 if (barrier.sourcePass != passIndex || barrier.sourceQueue != barrier.destinationQueue)
                     continue;
                 passPlan.postTextureBarriers.push_back(resolveTextureBarrier(barrier, RhiBarrierPhase::Full));
             }
-            for (const RgBufferBarrierPlan& barrier : m_epilogueBufferBarriers) {
+            for (const RgBufferBarrierPlan& barrier : plan.epilogueBufferBarriers) {
                 if (barrier.sourcePass != passIndex || barrier.sourceQueue != barrier.destinationQueue)
                     continue;
                 passPlan.postBufferBarriers.push_back(resolveBufferBarrier(barrier, RhiBarrierPhase::Full));
             }
-            plan.passes.push_back(std::move(passPlan));
         }
     }
-    const auto barrierPlanEnd = std::chrono::steady_clock::now();
 
     // Phase 2: record batch command lists. The body below is shared by the
-    // serial path and the worker tasks; it only reads state resolved above.
+    // serial path, cooperative main-thread stealing, and worker tasks; it only
+    // reads state resolved above and writes to commandLists[batchIndex].
     const auto recordBatchCommands = [&](const uint32_t batchIndex, RhiCommandListPool& pool, RgExecuteError& error,
                                          std::string& message) -> bool {
-        const RgSubmissionBatchPlan& batch = m_submissionBatches[batchIndex];
-        const BatchRecordPlan& plan = batchPlans[batchIndex];
+        const RgSubmissionBatchPlan& batch = plan.submissionBatches[batchIndex];
+        const ExecuteScratch::BatchRecordPlan& batchPlan = batchPlans[batchIndex];
         const RhiCommandListType listType = commandListType(batch.queue);
         RhiCommandList* const commandList = pool.acquire(listType);
         if (commandList == nullptr || !commandList->begin({"RenderGraph.Batch", listType})) {
@@ -1868,9 +2229,10 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
             message = "failed to begin a render graph command list";
             return false;
         }
-        for (const PassRecordPlan& passPlan : plan.passes) {
+        for (uint32_t localIndex = 0u; localIndex < batchPlan.passCount; ++localIndex) {
+            const ExecuteScratch::PassRecordPlan& passPlan = batchPlan.passes[localIndex];
             const uint32_t passIndex = passPlan.passIndex;
-            const RgCompiledPass& compiledPass = m_compiledPasses[passIndex];
+            const RgCompiledPass& compiledPass = plan.compiledPasses[passIndex];
             for (const RhiTextureBarrier& barrier : passPlan.acquireTextureBarriers)
                 commandList->textureBarrier(barrier);
             for (const RhiBufferBarrier& barrier : passPlan.acquireBufferBarriers)
@@ -1906,77 +2268,210 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         return true;
     };
 
-    // Worker-eligible batches are dispatched first so they overlap the main
-    // thread's recording of the remaining batches. GL backends require the
-    // device thread for all recording, so threading is Vulkan-only.
+    // Cooperative worker-thread recording: thread-safe batches are placed on a
+    // shared atomic cursor and worker tasks are submitted at the highest
+    // ThreadPool priority (INT_MIN) so they preempt background world/mesh work.
+    // After finishing its main-thread-only batches, the main thread
+    // cooperatively claims and records any unstarted thread-safe batches using
+    // its own commandListPool, and waits ONLY for workers already mid-record.
+    // Shared ownership of CooperativeRecordState keeps queued late-waking tasks
+    // safe even after execute() returns.
     const bool workerRecordingEnabled = m_recordThreadPool != nullptr && m_recordThreadPool->isRunning() &&
                                         m_recordThreadPool->numWorkers() > 0 && device.backend() == RhiBackend::Vulkan;
-    std::vector<uint8_t> recordedByWorker(m_submissionBatches.size(), 0u);
-    std::atomic<uint32_t> pendingWorkerBatches{0u};
-    std::mutex workerMutex;
-    std::condition_variable workerCondition;
-    std::atomic<bool> workerFailed{false};
-    RgExecuteError workerError = RgExecuteError::None;
-    std::string workerErrorMessage;
-    uint32_t workerBatchCount = 0u;
+    auto& threadSafeBatches = scratch.threadSafeBatches;
+    auto& isThreadSafeBatch = scratch.isThreadSafeBatch;
+    threadSafeBatches.clear();
+    isThreadSafeBatch.assign(batchCount, 0u);
     if (workerRecordingEnabled) {
-        for (uint32_t batchIndex = 0u; batchIndex < m_submissionBatches.size(); ++batchIndex) {
-            if (!batchPlans[batchIndex].threadSafe)
-                continue;
-            recordedByWorker[batchIndex] = 1u;
-            ++workerBatchCount;
-            pendingWorkerBatches.fetch_add(1u, std::memory_order_relaxed);
+        for (uint32_t batchIndex = 0u; batchIndex < batchCount; ++batchIndex) {
+            if (batchPlans[batchIndex].threadSafe) {
+                isThreadSafeBatch[batchIndex] = 1u;
+                threadSafeBatches.push_back(batchIndex);
+            }
+        }
+    }
+    const uint32_t totalThreadSafeBatches = static_cast<uint32_t>(threadSafeBatches.size());
+    const uint32_t mainBatchCount = static_cast<uint32_t>(batchCount) - totalThreadSafeBatches;
+
+    struct CooperativeRecordState {
+        enum : uint32_t { kClosedBit = 1u << 31u };
+
+        using RecordBatchFn = bool (*)(const void*, uint32_t, RhiCommandListPool&, RgExecuteError&, std::string&);
+
+        RenderGraph* graph = nullptr;
+        RhiDevice* device = nullptr;
+        const uint32_t* batchIndices = nullptr;
+        RecordBatchFn recordFn = nullptr;
+        const void* recordContext = nullptr;
+        uint32_t totalBatches = 0u;
+
+        std::atomic<uint32_t> nextBatch{0u};
+        std::atomic<uint32_t> completedBatches{0u};
+        // Bit 31 marks the gate closed (no new worker may enter).
+        // Bits 0..30 count workers currently referencing execute() state.
+        std::atomic<uint32_t> gate{0u};
+        std::atomic<uint32_t> workerRecordedCount{0u};
+        std::atomic<bool> failed{false};
+
+        std::mutex mutex;
+        std::condition_variable cv;
+        RgExecuteError error = RgExecuteError::None;
+        std::string errorMessage;
+
+        void closeAndDrain() {
+            const uint32_t prev = gate.fetch_or(kClosedBit, std::memory_order_acq_rel);
+            if ((prev & ~kClosedBit) != 0u) {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [&]() { return (gate.load(std::memory_order_acquire) & ~kClosedBit) == 0u; });
+            }
+        }
+    };
+
+    std::shared_ptr<CooperativeRecordState> coopState;
+    struct CooperativeGateGuard {
+        CooperativeRecordState* state = nullptr;
+        ~CooperativeGateGuard() {
+            if (state != nullptr) {
+                state->closeAndDrain();
+            }
+        }
+    } gateGuard;
+
+    uint32_t workerBatchCount = 0u;
+    if (totalThreadSafeBatches != 0u) {
+        coopState = std::make_shared<CooperativeRecordState>();
+        coopState->graph = this;
+        coopState->device = &device;
+        coopState->batchIndices = threadSafeBatches.data();
+        using RecordLambda = std::remove_const_t<decltype(recordBatchCommands)>;
+        coopState->recordFn = [](const void* const ctx, const uint32_t batchIndex, RhiCommandListPool& pool,
+                                 RgExecuteError& error, std::string& message) -> bool {
+            return (*static_cast<const RecordLambda*>(ctx))(batchIndex, pool, error, message);
+        };
+        coopState->recordContext = &recordBatchCommands;
+        coopState->totalBatches = totalThreadSafeBatches;
+        gateGuard.state = coopState.get();
+
+        const uint32_t workerTaskCount =
+            std::min(totalThreadSafeBatches, static_cast<uint32_t>(m_recordThreadPool->numWorkers()));
+        for (uint32_t taskIndex = 0u; taskIndex < workerTaskCount; ++taskIndex) {
             m_recordThreadPool->submit(
-                [&, batchIndex]() {
-                    RgExecuteError error = RgExecuteError::None;
-                    std::string message;
-                    RhiCommandListPool* const workerPool = acquireWorkerCommandListPool(device);
-                    bool recorded = false;
-                    if (workerPool == nullptr) {
-                        error = RgExecuteError::CommandListUnavailable;
-                        message = "failed to create a worker command list pool";
-                    } else {
-                        recorded = recordBatchCommands(batchIndex, *workerPool, error, message);
+                [state = coopState]() {
+                    // Register as active only if the main thread has not closed
+                    // the gate. Once registered, execute() will not exit until
+                    // gate is decremented below.
+                    uint32_t currentGate = state->gate.load(std::memory_order_acquire);
+                    while (true) {
+                        if ((currentGate & CooperativeRecordState::kClosedBit) != 0u) {
+                            return;
+                        }
+                        if (state->gate.compare_exchange_weak(currentGate, currentGate + 1u, std::memory_order_acq_rel,
+                                                              std::memory_order_acquire)) {
+                            break;
+                        }
                     }
-                    if (!recorded && !workerFailed.exchange(true, std::memory_order_acq_rel)) {
-                        const std::lock_guard<std::mutex> lock(workerMutex);
-                        workerError = error;
-                        workerErrorMessage = std::move(message);
+
+                    RhiCommandListPool* workerPool = nullptr;
+                    while (!state->failed.load(std::memory_order_acquire) &&
+                           (state->gate.load(std::memory_order_acquire) & CooperativeRecordState::kClosedBit) == 0u) {
+                        const uint32_t slot = state->nextBatch.fetch_add(1u, std::memory_order_acq_rel);
+                        if (slot >= state->totalBatches) {
+                            break;
+                        }
+                        if (workerPool == nullptr) {
+                            workerPool = state->graph->acquireWorkerCommandListPool(*state->device);
+                        }
+                        RgExecuteError error = RgExecuteError::None;
+                        std::string message;
+                        bool recorded = false;
+                        if (workerPool == nullptr) {
+                            error = RgExecuteError::CommandListUnavailable;
+                            message = "failed to create a worker command list pool";
+                        } else {
+                            const uint32_t batchIndex = state->batchIndices[slot];
+                            recorded = state->recordFn(state->recordContext, batchIndex, *workerPool, error, message);
+                        }
+                        if (recorded) {
+                            state->workerRecordedCount.fetch_add(1u, std::memory_order_relaxed);
+                        } else if (!state->failed.exchange(true, std::memory_order_acq_rel)) {
+                            const std::lock_guard<std::mutex> lock(state->mutex);
+                            state->error = error;
+                            state->errorMessage = std::move(message);
+                        }
+                        const uint32_t done = state->completedBatches.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                        if (done >= state->totalBatches || !recorded) {
+                            const std::lock_guard<std::mutex> lock(state->mutex);
+                            state->cv.notify_all();
+                        }
                     }
-                    {
-                        const std::lock_guard<std::mutex> lock(workerMutex);
-                        pendingWorkerBatches.fetch_sub(1u, std::memory_order_acq_rel);
+
+                    // Release active worker registration; wake main if it has
+                    // already closed the gate and was waiting on us.
+                    const uint32_t prev = state->gate.fetch_sub(1u, std::memory_order_acq_rel);
+                    if (prev == (CooperativeRecordState::kClosedBit | 1u)) {
+                        const std::lock_guard<std::mutex> lock(state->mutex);
+                        state->cv.notify_all();
                     }
-                    workerCondition.notify_all();
                 },
-                0);
+                std::numeric_limits<int>::min());
         }
     }
 
     bool mainRecordingSucceeded = true;
     RgExecuteError mainError = RgExecuteError::None;
     std::string mainErrorMessage;
-    for (uint32_t batchIndex = 0u; batchIndex < m_submissionBatches.size(); ++batchIndex) {
-        if (recordedByWorker[batchIndex] != 0u)
+    for (uint32_t batchIndex = 0u; batchIndex < batchCount; ++batchIndex) {
+        if (isThreadSafeBatch[batchIndex] != 0u)
             continue;
         if (!recordBatchCommands(batchIndex, commandListPool, mainError, mainErrorMessage)) {
             mainRecordingSucceeded = false;
             break;
         }
     }
-    // Always join outstanding workers before leaving this scope: their tasks
-    // reference stack state owned by this execute call.
-    if (workerBatchCount != 0u) {
-        std::unique_lock<std::mutex> lock(workerMutex);
-        workerCondition.wait(lock, [&]() { return pendingWorkerBatches.load(std::memory_order_acquire) == 0u; });
+
+    if (coopState != nullptr) {
+        if (mainRecordingSucceeded) {
+            if (mainBatchCount != 0u) {
+                // Main thread finished its serial batches; cooperatively claim
+                // and record any remaining unstarted thread-safe batches on
+                // the main thread's own command list pool so busy background
+                // ThreadPool jobs cannot stall the frame.
+                while (!coopState->failed.load(std::memory_order_acquire)) {
+                    const uint32_t slot = coopState->nextBatch.fetch_add(1u, std::memory_order_acq_rel);
+                    if (slot >= totalThreadSafeBatches) {
+                        break;
+                    }
+                    const uint32_t batchIndex = threadSafeBatches[slot];
+                    if (!recordBatchCommands(batchIndex, commandListPool, mainError, mainErrorMessage)) {
+                        mainRecordingSucceeded = false;
+                        break;
+                    }
+                    coopState->completedBatches.fetch_add(1u, std::memory_order_acq_rel);
+                }
+            } else {
+                // Graph consists solely of thread-safe batches with no serial
+                // work to overlap; wait for dispatched workers to complete them
+                // instead of stealing immediately before workers wake up.
+                std::unique_lock<std::mutex> lock(coopState->mutex);
+                coopState->cv.wait(lock, [&]() {
+                    return coopState->completedBatches.load(std::memory_order_acquire) >= totalThreadSafeBatches ||
+                           coopState->failed.load(std::memory_order_acquire);
+                });
+            }
+        }
+        // Close the gate and wait ONLY for workers actively mid-record before
+        // touching error state or leaving this execute() scope.
+        coopState->closeAndDrain();
+        gateGuard.state = nullptr;
+        workerBatchCount = coopState->workerRecordedCount.load(std::memory_order_relaxed);
     }
+
     if (!mainRecordingSucceeded) {
         return {mainError, std::move(mainErrorMessage), {}};
     }
-    if (workerFailed.load(std::memory_order_acquire)) {
-        return {workerError, std::move(workerErrorMessage), {}};
+    if (coopState != nullptr && coopState->failed.load(std::memory_order_acquire)) {
+        return {coopState->error, std::move(coopState->errorMessage), {}};
     }
-    const auto recordEnd = std::chrono::steady_clock::now();
 
     std::vector<TransitionBatch> epilogueBatches;
     const auto epilogueBatchForQueue = [&](const RhiQueueType queue) {
@@ -1988,25 +2483,25 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         epilogueBatches.back().queue = queue;
         return static_cast<uint32_t>(epilogueBatches.size() - 1u);
     };
-    for (const RgTextureBarrierPlan& barrier : m_epilogueTextureBarriers) {
+    for (const RgTextureBarrierPlan& barrier : plan.epilogueTextureBarriers) {
         if (barrier.sourceQueue == barrier.destinationQueue)
             continue;
         const uint32_t epilogueIndex = epilogueBatchForQueue(barrier.destinationQueue);
         TransitionBatch& epilogue = epilogueBatches[epilogueIndex];
         epilogue.textureBarriers.push_back(barrier);
-        const uint32_t sourceBatch = m_passToBatch[barrier.sourcePass];
+        const uint32_t sourceBatch = plan.passToBatch[barrier.sourcePass];
         if (std::find(epilogue.relatedBatches.begin(), epilogue.relatedBatches.end(), sourceBatch) ==
             epilogue.relatedBatches.end()) {
             epilogue.relatedBatches.push_back(sourceBatch);
         }
     }
-    for (const RgBufferBarrierPlan& barrier : m_epilogueBufferBarriers) {
+    for (const RgBufferBarrierPlan& barrier : plan.epilogueBufferBarriers) {
         if (barrier.sourceQueue == barrier.destinationQueue)
             continue;
         const uint32_t epilogueIndex = epilogueBatchForQueue(barrier.destinationQueue);
         TransitionBatch& epilogue = epilogueBatches[epilogueIndex];
         epilogue.bufferBarriers.push_back(barrier);
-        const uint32_t sourceBatch = m_passToBatch[barrier.sourcePass];
+        const uint32_t sourceBatch = plan.passToBatch[barrier.sourcePass];
         if (std::find(epilogue.relatedBatches.begin(), epilogue.relatedBatches.end(), sourceBatch) ==
             epilogue.relatedBatches.end()) {
             epilogue.relatedBatches.push_back(sourceBatch);
@@ -2030,21 +2525,8 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
     const auto submitStart = std::chrono::steady_clock::now();
     RgExecuteResult result;
     result.recordMilliseconds = std::chrono::duration<double, std::milli>(submitStart - executeStart).count();
-    // if (result.recordMilliseconds >= 1.0) {
-    //     const auto toMs = [](const auto begin, const auto end) {
-    //         return std::chrono::duration<double, std::milli>(end - begin).count();
-    //     };
-    //     MECRAFT_LOG_STREAM(std::cerr << "[RenderGraph] Slow record: " << result.recordMilliseconds << " ms"
-    //                                  << " (resolve=" << toMs(executeStart, resourceResolveEnd)
-    //                                  << " ms, barrierPlan=" << toMs(resourceResolveEnd, barrierPlanEnd)
-    //                                  << " ms, record+workers=" << toMs(barrierPlanEnd, recordEnd)
-    //                                  << " ms, epilogue=" << toMs(recordEnd, submitStart)
-    //                                  << " ms, passes=" << m_compiledPasses.size()
-    //                                  << ", batches=" << m_submissionBatches.size()
-    //                                  << ", workerBatches=" << workerBatchCount << ")\n");
-    // }
     result.workerRecordedBatchCount = workerBatchCount;
-    result.submissions.reserve(prologueBatches.size() + m_submissionBatches.size() + epilogueBatches.size());
+    result.submissions.reserve(prologueBatches.size() + batchCount + epilogueBatches.size());
     for (TransitionBatch& prologue : prologueBatches) {
         RhiCommandList* submitted[] = {prologue.commandList};
         if (!device.submit({"RenderGraph.PrologueSubmit", submitted, 1u, prologue.queue, nullptr, 0u},
@@ -2061,15 +2543,16 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
     // when a dependency was submitted to a different queue. This collapses a
     // single-queue frame into one submit and removes the GPU idle bubbles
     // that per-batch semaphore chains introduce at batch boundaries.
-    std::vector<RhiSubmissionToken> batchTokens(m_submissionBatches.size());
+    auto& batchTokens = scratch.batchTokens;
+    batchTokens.assign(batchCount, {});
     // A submission-level wait blocks every command in the submit, so a batch
     // that depends on another queue must START its own group: coalescing it
     // into the running group would stall earlier same-queue batches that have
     // no such dependency and erase any cross-queue overlap.
     const auto batchNeedsCrossQueueWait = [&](const uint32_t batchIndex, const RhiQueueType queue) {
-        const RgSubmissionBatchPlan& batch = m_submissionBatches[batchIndex];
+        const RgSubmissionBatchPlan& batch = plan.submissionBatches[batchIndex];
         for (const uint32_t dependency : batch.dependencies) {
-            if (dependency < m_submissionBatches.size() && m_submissionBatches[dependency].queue != queue) {
+            if (dependency < batchCount && plan.submissionBatches[dependency].queue != queue) {
                 return true;
             }
         }
@@ -2081,10 +2564,10 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         return false;
     };
     uint32_t groupBegin = 0u;
-    while (groupBegin < m_submissionBatches.size()) {
-        const RhiQueueType groupQueue = m_submissionBatches[groupBegin].queue;
+    while (groupBegin < batchCount) {
+        const RhiQueueType groupQueue = plan.submissionBatches[groupBegin].queue;
         uint32_t groupEnd = groupBegin + 1u;
-        while (groupEnd < m_submissionBatches.size() && m_submissionBatches[groupEnd].queue == groupQueue &&
+        while (groupEnd < batchCount && plan.submissionBatches[groupEnd].queue == groupQueue &&
                !batchNeedsCrossQueueWait(groupEnd, groupQueue)) {
             ++groupEnd;
         }
@@ -2101,13 +2584,13 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         submitted.reserve(groupEnd - groupBegin);
         uint32_t issuedPassCount = 0u;
         for (uint32_t batchIndex = groupBegin; batchIndex < groupEnd; ++batchIndex) {
-            const RgSubmissionBatchPlan& batch = m_submissionBatches[batchIndex];
+            const RgSubmissionBatchPlan& batch = plan.submissionBatches[batchIndex];
             for (const uint32_t dependency : batch.dependencies) {
                 if (dependency >= batchIndex) {
                     return {RgExecuteError::SubmissionFailed, "render graph submission dependency is not available",
                             result.submissions};
                 }
-                if (m_submissionBatches[dependency].queue == groupQueue) {
+                if (plan.submissionBatches[dependency].queue == groupQueue) {
                     continue;
                 }
                 if (!batchTokens[dependency].isValid()) {
@@ -2172,19 +2655,19 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         if (allocationIndex == std::numeric_limits<uint32_t>::max())
             continue;
         TransientTexture& allocation = m_transientTextures[allocationIndex];
-        for (uint32_t subresource = 0u; subresource < m_textureLastPasses[textureIndex].size(); ++subresource) {
-            const uint32_t lastPass = m_textureLastPasses[textureIndex][subresource];
+        for (uint32_t subresource = 0u; subresource < plan.textureLastPasses[textureIndex].size(); ++subresource) {
+            const uint32_t lastPass = plan.textureLastPasses[textureIndex][subresource];
             if (lastPass != kRgInvalidPassIndex) {
-                allocation.lastUses[subresource] = batchTokens[m_passToBatch[lastPass]];
+                allocation.lastUses[subresource] = batchTokens[plan.passToBatch[lastPass]];
             }
         }
     }
     for (uint32_t bufferIndex = 0u; bufferIndex < m_buffers.size(); ++bufferIndex) {
         const uint32_t allocationIndex = transientBufferIndices[bufferIndex];
         if (allocationIndex == std::numeric_limits<uint32_t>::max() ||
-            m_bufferLastPasses[bufferIndex] == kRgInvalidPassIndex)
+            plan.bufferLastPasses[bufferIndex] == kRgInvalidPassIndex)
             continue;
-        m_transientBuffers[allocationIndex].lastUse = batchTokens[m_passToBatch[m_bufferLastPasses[bufferIndex]]];
+        m_transientBuffers[allocationIndex].lastUse = batchTokens[plan.passToBatch[plan.bufferLastPasses[bufferIndex]]];
     }
     const auto setTextureLastUse = [&](const RgTextureBarrierPlan& barrier, const RhiSubmissionToken token) {
         const uint32_t textureIndex = barrier.texture.index - 1u;
@@ -2202,14 +2685,14 @@ RgExecuteResult RenderGraph::execute(RhiDevice& device, RhiCommandListPool& comm
         if (allocationIndex != std::numeric_limits<uint32_t>::max())
             m_transientBuffers[allocationIndex].lastUse = token;
     };
-    for (const RgTextureBarrierPlan& barrier : m_epilogueTextureBarriers) {
+    for (const RgTextureBarrierPlan& barrier : plan.epilogueTextureBarriers) {
         if (barrier.sourceQueue == barrier.destinationQueue) {
-            setTextureLastUse(barrier, batchTokens[m_passToBatch[barrier.sourcePass]]);
+            setTextureLastUse(barrier, batchTokens[plan.passToBatch[barrier.sourcePass]]);
         }
     }
-    for (const RgBufferBarrierPlan& barrier : m_epilogueBufferBarriers) {
+    for (const RgBufferBarrierPlan& barrier : plan.epilogueBufferBarriers) {
         if (barrier.sourceQueue == barrier.destinationQueue) {
-            setBufferLastUse(barrier, batchTokens[m_passToBatch[barrier.sourcePass]]);
+            setBufferLastUse(barrier, batchTokens[plan.passToBatch[barrier.sourcePass]]);
         }
     }
     for (const TransitionBatch& epilogue : epilogueBatches) {
@@ -2336,18 +2819,26 @@ void RenderGraph::releaseTransientResources(RhiDevice& device) {
 }
 
 void RenderGraph::reset() {
-    m_textures.clear();
-    m_buffers.clear();
-    m_passes.clear();
-    m_compiledPasses.clear();
-    m_textureLifetimes.clear();
-    m_bufferLifetimes.clear();
-    m_epilogueTextureBarriers.clear();
-    m_epilogueBufferBarriers.clear();
-    m_submissionBatches.clear();
-    m_passToBatch.clear();
-    m_textureLastPasses.clear();
-    m_bufferLastPasses.clear();
+    for (TextureRecord& texture : m_textures) {
+        texture.importedHandle = {};
+        texture.importedView = {};
+        texture.generation = 0u;
+    }
+    m_textures.resetCount();
+    for (BufferRecord& buffer : m_buffers) {
+        buffer.importedHandle = {};
+        buffer.generation = 0u;
+    }
+    m_buffers.resetCount();
+    for (PassRecord& pass : m_passes) {
+        pass.textureAccesses.clear();
+        pass.bufferAccesses.clear();
+        pass.explicitDependencies.clear();
+        pass.execute = nullptr;
+        pass.generation = 0u;
+    }
+    m_passes.resetCount();
+    m_activePlan = nullptr;
     m_compiled = false;
     m_builderError = false;
     m_builderErrorCode = RgCompileError::None;

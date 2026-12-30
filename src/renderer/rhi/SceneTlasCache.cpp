@@ -14,8 +14,8 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 namespace renderer::rt {
@@ -114,10 +114,54 @@ constexpr uint8_t kKnownInstanceMask =
     return glm::vec4(worldCenter, radius);
 }
 
+/// Validates, rebases, and encodes one affine local-to-world matrix in a single pass.
+/// @param transform Absolute local-to-world affine transform.
+/// @param sceneOrigin Validated finite origin shared by the TLAS generation.
+/// @param nativeTransform Receives the row-major 3x4 TLAS instance transform on success.
+/// @return False when the matrix is non-finite, non-affine, singular, or overflows float translation.
+[[nodiscard]] bool rebaseAndEncodeTransform(const glm::mat4& transform, const glm::vec3& sceneOrigin,
+                                            std::array<float, 12u>& nativeTransform) {
+    if (!finiteMatrix(transform) || std::abs(transform[0][3]) > 1.0e-6f || std::abs(transform[1][3]) > 1.0e-6f ||
+        std::abs(transform[2][3]) > 1.0e-6f || std::abs(transform[3][3] - 1.0f) > 1.0e-6f) {
+        return false;
+    }
+    const glm::dvec3 translated = glm::dvec3(transform[3]) - glm::dvec3(sceneOrigin);
+    if (!std::isfinite(translated.x) || !std::isfinite(translated.y) || !std::isfinite(translated.z) ||
+        std::abs(translated.x) > static_cast<double>(std::numeric_limits<float>::max()) ||
+        std::abs(translated.y) > static_cast<double>(std::numeric_limits<float>::max()) ||
+        std::abs(translated.z) > static_cast<double>(std::numeric_limits<float>::max())) {
+        return false;
+    }
+    const float tx = static_cast<float>(translated.x);
+    const float ty = static_cast<float>(translated.y);
+    const float tz = static_cast<float>(translated.z);
+    if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz)) {
+        return false;
+    }
+    const float determinant = glm::determinant(glm::mat3(transform));
+    if (!std::isfinite(determinant) || std::abs(determinant) < 1e-8f) {
+        return false;
+    }
+    nativeTransform[0] = transform[0][0];
+    nativeTransform[1] = transform[1][0];
+    nativeTransform[2] = transform[2][0];
+    nativeTransform[3] = tx;
+    nativeTransform[4] = transform[0][1];
+    nativeTransform[5] = transform[1][1];
+    nativeTransform[6] = transform[2][1];
+    nativeTransform[7] = ty;
+    nativeTransform[8] = transform[0][2];
+    nativeTransform[9] = transform[1][2];
+    nativeTransform[10] = transform[2][2];
+    nativeTransform[11] = tz;
+    return true;
+}
+
 } // namespace
 
 bool SceneTlasCache::NormalizedInput::operator==(const NormalizedInput& other) const {
-    return source.key == other.source.key && source.blas->deviceAddress() == other.source.blas->deviceAddress() &&
+    return source.key == other.source.key &&
+           native.accelerationStructureReference == other.native.accelerationStructureReference &&
            sameMatrix(source.transform, other.source.transform) && source.mask == other.source.mask &&
            source.doubleSided == other.source.doubleSided && source.terrainHitData == other.source.terrainHitData &&
            source.staticMeshHitData == other.source.staticMeshHitData;
@@ -190,6 +234,12 @@ void SceneTlasCache::shutdown() {
     m_pending.reset();
     m_active.reset();
     m_retired.clear();
+    m_nativeInstancesScratch.clear();
+    m_terrainHitDataScratch.clear();
+    m_gpuSceneMaterialsScratch.clear();
+    m_gpuSceneGeometriesScratch.clear();
+    m_gpuSceneInstancesScratch.clear();
+    m_uniqueBlasTableScratch.clear();
     m_lastError.clear();
 }
 
@@ -233,9 +283,12 @@ SceneTlasSetResult SceneTlasCache::setInstances(std::vector<SceneTlasInstanceInp
         return SceneTlasSetResult::InvalidInstance;
     }
 
-    std::sort(
-        instances.begin(), instances.end(),
-        [](const SceneTlasInstanceInput& left, const SceneTlasInstanceInput& right) { return left.key < right.key; });
+    const auto keyLess = [](const SceneTlasInstanceInput& left, const SceneTlasInstanceInput& right) {
+        return left.key < right.key;
+    };
+    if (!std::is_sorted(instances.begin(), instances.end(), keyLess)) {
+        std::sort(instances.begin(), instances.end(), keyLess);
+    }
     std::vector<NormalizedInput> normalized;
     normalized.reserve(instances.size());
     uint64_t staticMeshBindlessIdentity = 0u;
@@ -280,10 +333,8 @@ SceneTlasSetResult SceneTlasCache::setInstances(std::vector<SceneTlasInstanceInp
             staticMeshBindlessIdentity = bindlessIdentity;
         }
 
-        glm::mat4 rebasedTransform;
         RhiAccelerationStructureInstance native;
-        if (!rebaseTransform(source.transform, sceneOrigin, rebasedTransform) ||
-            !encodeTransform(rebasedTransform, native.transform)) {
+        if (!rebaseAndEncodeTransform(source.transform, sceneOrigin, native.transform)) {
             setTransientError("Scene TLAS instance transform is invalid");
             return SceneTlasSetResult::InvalidInstance;
         }
@@ -336,36 +387,64 @@ bool SceneTlasCache::recordFrame(RhiCommandList& commandList, RenderDebugService
 
     const auto dynamicResourceCpuStart = std::chrono::steady_clock::now();
 
-    std::vector<RhiAccelerationStructureInstance> nativeInstances;
-    nativeInstances.reserve(m_desiredInputs.size());
-    std::vector<renderer::contracts::TerrainRayTracingGpuInstance> terrainHitData;
-    terrainHitData.reserve(m_desiredInputs.size());
-    std::vector<renderer::contracts::GpuMaterial> gpuSceneMaterials;
-    std::vector<renderer::contracts::GpuSceneGeometry> gpuSceneGeometries;
-    std::vector<renderer::contracts::GpuSceneInstance> gpuSceneInstances(m_desiredInputs.size());
-    const std::array<uint8_t, sizeof(renderer::contracts::GpuSceneInstance)> zeroGpuSceneInstance{};
-    for (renderer::contracts::GpuSceneInstance& instance : gpuSceneInstances) {
-        std::memcpy(&instance, zeroGpuSceneInstance.data(), zeroGpuSceneInstance.size());
+    const std::size_t inputCount = m_desiredInputs.size();
+    m_nativeInstancesScratch.clear();
+    m_nativeInstancesScratch.reserve(inputCount);
+    m_terrainHitDataScratch.clear();
+    m_terrainHitDataScratch.reserve(inputCount);
+    m_gpuSceneMaterialsScratch.clear();
+    m_gpuSceneGeometriesScratch.clear();
+    m_gpuSceneInstancesScratch.resize(inputCount);
+    static_assert(std::is_trivially_copyable_v<renderer::contracts::GpuSceneInstance>,
+                  "GpuSceneInstance must remain trivially copyable for zero-initialization");
+    if (!m_gpuSceneInstancesScratch.empty()) {
+        std::memset(static_cast<void*>(m_gpuSceneInstancesScratch.data()), 0,
+                    m_gpuSceneInstancesScratch.size() * sizeof(renderer::contracts::GpuSceneInstance));
     }
+    auto& nativeInstances = m_nativeInstancesScratch;
+    auto& terrainHitData = m_terrainHitDataScratch;
+    auto& gpuSceneMaterials = m_gpuSceneMaterialsScratch;
+    auto& gpuSceneGeometries = m_gpuSceneGeometriesScratch;
+    auto& gpuSceneInstances = m_gpuSceneInstancesScratch;
+
     struct StaticMeshTableRange final {
         uint32_t materialBase = 0u;
         uint32_t geometryBase = 0u;
     };
     std::unordered_map<const StaticMeshRayTracingResource*, StaticMeshTableRange> staticMeshTableRanges;
-    staticMeshTableRanges.reserve(m_desiredInputs.size());
+
+    // Power-of-two open-addressed pointer set sized for <= 50% load factor without per-node heap allocations.
+    std::size_t blasTableCapacity = 16u;
+    while (blasTableCapacity < inputCount * 2u) {
+        blasTableCapacity <<= 1u;
+    }
+    m_uniqueBlasTableScratch.assign(blasTableCapacity, nullptr);
+    const std::size_t blasTableMask = blasTableCapacity - 1u;
+    const auto insertUniqueBlas = [&](const SceneBlasResource* const pointer) -> bool {
+        const uint64_t raw = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
+        std::size_t slot = static_cast<std::size_t>(((raw >> 4u) * 11400714819323198485ull) >> 32u) & blasTableMask;
+        while (true) {
+            const SceneBlasResource* const existing = m_uniqueBlasTableScratch[slot];
+            if (existing == nullptr) {
+                m_uniqueBlasTableScratch[slot] = pointer;
+                return true;
+            }
+            if (existing == pointer) {
+                return false;
+            }
+            slot = (slot + 1u) & blasTableMask;
+        }
+    };
+
     Generation generation;
     generation.revision = m_desiredRevision;
     generation.sceneOrigin = m_desiredSceneOrigin;
-    generation.instanceBytes = static_cast<uint64_t>(m_desiredInputs.size()) * sizeof(RhiAccelerationStructureInstance);
+    generation.instanceBytes = static_cast<uint64_t>(inputCount) * sizeof(RhiAccelerationStructureInstance);
     generation.terrainHitDataBytes =
-        static_cast<uint64_t>(m_desiredInputs.size()) * sizeof(renderer::contracts::TerrainRayTracingGpuInstance);
-    generation.blasResources.reserve(m_desiredInputs.size());
-    generation.mappings.reserve(m_desiredInputs.size());
-    std::unordered_set<const SceneBlasResource*> uniqueBlasResources;
-    uniqueBlasResources.reserve(m_desiredInputs.size());
-    std::unordered_set<const StaticMeshRayTracingResource*> uniqueStaticMeshResources;
-    uniqueStaticMeshResources.reserve(m_desiredInputs.size());
-    for (std::size_t index = 0u; index < m_desiredInputs.size(); ++index) {
+        static_cast<uint64_t>(inputCount) * sizeof(renderer::contracts::TerrainRayTracingGpuInstance);
+    generation.blasResources.reserve(inputCount);
+    generation.mappings.reserve(inputCount);
+    for (std::size_t index = 0u; index < inputCount; ++index) {
         const NormalizedInput& input = m_desiredInputs[index];
         nativeInstances.push_back(input.native);
         renderer::contracts::TerrainRayTracingGpuInstance gpuHitData;
@@ -396,15 +475,13 @@ bool SceneTlasCache::recordFrame(RhiCommandList& commandList, RenderDebugService
                 for (const StaticMeshRayTracingGeometry& geometry : hitData.geometries()) {
                     gpuSceneGeometries.push_back(geometry.gpu);
                 }
+                generation.staticMeshResources.push_back(input.source.staticMeshHitData);
             }
             if (generation.bindlessIdentity != 0u && generation.bindlessIdentity != hitData.bindlessIdentity()) {
                 setTransientError("Scene TLAS static-mesh resources reference different Global Bindless generations");
                 return false;
             }
             generation.bindlessIdentity = hitData.bindlessIdentity();
-            if (uniqueStaticMeshResources.insert(&hitData).second) {
-                generation.staticMeshResources.push_back(input.source.staticMeshHitData);
-            }
 
             glm::mat4 rebasedTransform;
             if (!rebaseTransform(input.source.transform, generation.sceneOrigin, rebasedTransform)) {
@@ -447,7 +524,7 @@ bool SceneTlasCache::recordFrame(RhiCommandList& commandList, RenderDebugService
             }
             gpuSceneInstances[index] = normalizedScene.instance;
         }
-        if (uniqueBlasResources.insert(input.source.blas.get()).second) {
+        if (insertUniqueBlas(input.source.blas.get())) {
             if (generation.blasBytes > std::numeric_limits<uint64_t>::max() - input.source.blas->blasBytes()) {
                 setTransientError("Scene TLAS referenced BLAS byte count overflows the 64-bit contract");
                 return false;
@@ -684,6 +761,36 @@ bool SceneTlasCache::isSettled() const {
         return !m_active.has_value();
     }
     return m_active.has_value() && m_active->revision == m_desiredRevision;
+}
+
+std::optional<SceneTlasViewSummary> SceneTlasCache::activeViewSummary() const {
+    if (!m_active.has_value()) {
+        return std::nullopt;
+    }
+    const Generation& active = *m_active;
+    SceneTlasViewSummary summary;
+    summary.revision = active.revision;
+    summary.sceneOrigin = active.sceneOrigin;
+    summary.accelerationStructure = active.accelerationStructure;
+    summary.instanceBuffer = active.instanceBuffer;
+    summary.terrainHitDataBuffer = active.terrainHitDataBuffer;
+    summary.gpuSceneMaterialBuffer = active.gpuSceneMaterialBuffer;
+    summary.gpuSceneGeometryBuffer = active.gpuSceneGeometryBuffer;
+    summary.gpuSceneInstanceBuffer = active.gpuSceneInstanceBuffer;
+    summary.deviceAddress = active.deviceAddress;
+    summary.bindlessIdentity = active.bindlessIdentity;
+    summary.instanceCount = static_cast<uint32_t>(active.mappings.size());
+    summary.blasCount = static_cast<uint32_t>(active.blasResources.size());
+    summary.gpuSceneMaterialCount = active.gpuSceneMaterialCount;
+    summary.gpuSceneGeometryCount = active.gpuSceneGeometryCount;
+    summary.instanceBytes = active.instanceBytes;
+    summary.terrainHitDataBytes = active.terrainHitDataBytes;
+    summary.gpuSceneMaterialBytes = active.gpuSceneMaterialBytes;
+    summary.gpuSceneGeometryBytes = active.gpuSceneGeometryBytes;
+    summary.gpuSceneInstanceBytes = active.gpuSceneInstanceBytes;
+    summary.blasBytes = active.blasBytes;
+    summary.tlasBytes = active.tlasBytes;
+    return summary;
 }
 
 std::optional<SceneTlasView> SceneTlasCache::activeView() const {

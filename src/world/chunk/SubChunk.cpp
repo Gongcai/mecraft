@@ -31,11 +31,13 @@ SubChunk::~SubChunk() {
 }
 
 SubChunk::SubChunk(SubChunk&& other) noexcept
-    : m_palette(std::move(other.m_palette)), m_blockData(std::move(other.m_blockData)),
-      m_blockCounts(std::move(other.m_blockCounts)), m_fluidPalette(std::move(other.m_fluidPalette)),
-      m_fluidData(std::move(other.m_fluidData)), m_fluidCounts(std::move(other.m_fluidCounts)),
-      m_lightMap(std::move(other.m_lightMap)), m_type(other.m_type), m_dirty(other.m_dirty),
-      m_meshRevision(other.m_meshRevision), m_mesh(std::move(other.m_mesh)), m_subChunkY(other.m_subChunkY) {
+    : m_lightMap(std::move(other.m_lightMap)), m_subChunkY(other.m_subChunkY), m_palette(std::move(other.m_palette)),
+      m_blockData(std::move(other.m_blockData)), m_blockCounts(std::move(other.m_blockCounts)),
+      m_fluidPalette(std::move(other.m_fluidPalette)), m_fluidData(std::move(other.m_fluidData)),
+      m_fluidCounts(std::move(other.m_fluidCounts)), m_nonEmptyFluidLayerCount(other.m_nonEmptyFluidLayerCount),
+      m_type(other.m_type), m_dirty(other.m_dirty), m_meshRevision(other.m_meshRevision),
+      m_mesh(std::move(other.m_mesh)) {
+    other.m_nonEmptyFluidLayerCount = 0;
     for (int i = 0; i < 6; ++i) {
         neighbors[i] = other.neighbors[i];
         other.neighbors[i] = nullptr;
@@ -51,6 +53,8 @@ SubChunk& SubChunk::operator=(SubChunk&& other) noexcept {
         m_fluidPalette = std::move(other.m_fluidPalette);
         m_fluidData = std::move(other.m_fluidData);
         m_fluidCounts = std::move(other.m_fluidCounts);
+        m_nonEmptyFluidLayerCount = other.m_nonEmptyFluidLayerCount;
+        other.m_nonEmptyFluidLayerCount = 0;
         m_lightMap = std::move(other.m_lightMap);
         m_type = other.m_type;
         m_dirty = other.m_dirty;
@@ -191,20 +195,38 @@ void SubChunk::initializeFromBlocks(const std::array<BlockStateId, BLOCK_COUNT>&
     m_fluidData = BitPackedArray(BLOCK_COUNT, 1);
     m_fluidData.fill(0);
     m_fluidCounts.emplace(NULL_BLOCK_STATE, static_cast<uint32_t>(BLOCK_COUNT));
+    m_nonEmptyFluidLayerCount = 0;
 
     inferType();
     m_dirty = true;
 }
 
 void SubChunk::copyBlocksTo(std::array<BlockStateId, BLOCK_COUNT>& out) const {
-    for (size_t index = 0; index < BLOCK_COUNT; ++index) {
-        const uint32_t paletteIdx = m_blockData.get(index);
-        out[index] = m_palette.getStateId(paletteIdx);
+    if (m_palette.size() == 1) {
+        out.fill(m_palette.getStateIdUnchecked(0));
+        return;
     }
+    m_blockData.unpackTo(out.data(), [this](const uint32_t paletteIdx) {
+        return m_palette.getStateIdUnchecked(paletteIdx);
+    });
+}
+
+void SubChunk::copyFluidLayerTo(std::array<BlockStateId, BLOCK_COUNT>& out) const {
+    if (m_nonEmptyFluidLayerCount == 0u) {
+        out.fill(NULL_BLOCK_STATE);
+        return;
+    }
+    if (m_fluidPalette.size() == 1) {
+        out.fill(m_fluidPalette.getStateIdUnchecked(0));
+        return;
+    }
+    m_fluidData.unpackTo(out.data(), [this](const uint32_t paletteIdx) {
+        return m_fluidPalette.getStateIdUnchecked(paletteIdx);
+    });
 }
 
 BlockStateId SubChunk::getFluidLayer(const int x, const int y, const int z) const {
-    if (!isInBounds(x, y, z)) {
+    if (m_nonEmptyFluidLayerCount == 0u || !isInBounds(x, y, z)) {
         return NULL_BLOCK_STATE;
     }
     const size_t idx = toIndex(x, y, z);
@@ -231,6 +253,12 @@ void SubChunk::setFluidLayer(const int x, const int y, const int z, const BlockS
     }
 
     m_fluidData.set(index, paletteIdx);
+
+    if (oldStateId == NULL_BLOCK_STATE && stateId != NULL_BLOCK_STATE) {
+        ++m_nonEmptyFluidLayerCount;
+    } else if (oldStateId != NULL_BLOCK_STATE && stateId == NULL_BLOCK_STATE && m_nonEmptyFluidLayerCount > 0u) {
+        --m_nonEmptyFluidLayerCount;
+    }
 
     auto decrementCount = [&](const BlockStateId countedStateId) {
         auto it = m_fluidCounts.find(countedStateId);
@@ -333,7 +361,7 @@ void SubChunk::setBlockLight(const int x, const int y, const int z, const uint8_
 }
 
 void SubChunk::inferType() {
-    if (m_fluidCounts.size() > 1 || m_fluidCounts.find(NULL_BLOCK_STATE) == m_fluidCounts.end()) {
+    if (m_nonEmptyFluidLayerCount != 0u) {
         m_type = SubChunkType::Normal;
         return;
     }

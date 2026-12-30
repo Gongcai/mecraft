@@ -97,6 +97,32 @@ struct SceneTlasInstanceMapping {
 /// Classifies an instance-list transaction independently from graph recording.
 enum class SceneTlasSetResult : uint8_t { Accepted, Unchanged, Unsupported, InvalidInstance };
 
+/// Lightweight read-only summary of the latest completed TLAS generation without per-instance mappings.
+struct SceneTlasViewSummary {
+    uint64_t revision = 0u;
+    /// World-space origin subtracted from every TLAS and GPU Scene instance transform.
+    glm::vec3 sceneOrigin{0.0f};
+    RhiAccelerationStructureHandle accelerationStructure;
+    RhiBufferHandle instanceBuffer;
+    RhiBufferHandle terrainHitDataBuffer;
+    RhiBufferHandle gpuSceneMaterialBuffer;
+    RhiBufferHandle gpuSceneGeometryBuffer;
+    RhiBufferHandle gpuSceneInstanceBuffer;
+    uint64_t deviceAddress = 0u;
+    uint64_t bindlessIdentity = 0u;
+    uint32_t instanceCount = 0u;
+    uint32_t blasCount = 0u;
+    uint32_t gpuSceneMaterialCount = 0u;
+    uint32_t gpuSceneGeometryCount = 0u;
+    uint64_t instanceBytes = 0u;
+    uint64_t terrainHitDataBytes = 0u;
+    uint64_t gpuSceneMaterialBytes = 0u;
+    uint64_t gpuSceneGeometryBytes = 0u;
+    uint64_t gpuSceneInstanceBytes = 0u;
+    uint64_t blasBytes = 0u;
+    uint64_t tlasBytes = 0u;
+};
+
 /// Read-only snapshot of the latest completed TLAS generation.
 struct SceneTlasView {
     uint64_t revision = 0u;
@@ -199,7 +225,13 @@ public:
     [[nodiscard]] bool enabled() const { return m_enabled; }
     [[nodiscard]] bool healthy() const { return m_healthy; }
     [[nodiscard]] bool isSettled() const;
+    [[nodiscard]] uint64_t desiredRevision() const { return m_desiredRevision; }
+    [[nodiscard]] bool hasRecordedPending() const {
+        return m_pending.has_value() && m_pending->state == PendingState::Recorded;
+    }
     [[nodiscard]] const std::string& lastError() const { return m_lastError; }
+    /// Returns the active TLAS handles, sizes, and metadata without copying per-instance mappings.
+    [[nodiscard]] std::optional<SceneTlasViewSummary> activeViewSummary() const;
     [[nodiscard]] std::optional<SceneTlasView> activeView() const;
     [[nodiscard]] SceneTlasStats stats() const;
 
@@ -308,6 +340,12 @@ private:
     std::optional<PendingGeneration> m_pending;
     std::optional<Generation> m_active;
     std::vector<RetiredGeneration> m_retired;
+    std::vector<RhiAccelerationStructureInstance> m_nativeInstancesScratch;
+    std::vector<renderer::contracts::TerrainRayTracingGpuInstance> m_terrainHitDataScratch;
+    std::vector<renderer::contracts::GpuMaterial> m_gpuSceneMaterialsScratch;
+    std::vector<renderer::contracts::GpuSceneGeometry> m_gpuSceneGeometriesScratch;
+    std::vector<renderer::contracts::GpuSceneInstance> m_gpuSceneInstancesScratch;
+    std::vector<const SceneBlasResource*> m_uniqueBlasTableScratch;
     std::string m_lastError;
 };
 

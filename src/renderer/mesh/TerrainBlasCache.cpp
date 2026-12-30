@@ -260,6 +260,10 @@ bool TerrainBlasCache::setOpacityMicromapEnabled(const bool enabled) {
 }
 
 void TerrainBlasCache::shutdown() {
+    m_cachedActiveViews.clear();
+    m_dirtyActiveKeys.clear();
+    m_activeViewsDirty = false;
+    m_activeViewsFullRebuild = false;
     if (m_device != nullptr) {
         for (auto& [_, entry] : m_entries) {
             if (entry.active.has_value()) {
@@ -280,12 +284,27 @@ void TerrainBlasCache::shutdown() {
     m_supported = false;
     m_healthy = true;
     m_nextRequestSequence = 1u;
+    ++m_activeRevision;
     m_entries.clear();
     m_tasks.clear();
     m_freeQueryIndices.clear();
     m_quarantinedQueries.clear();
     m_recordedBuilds.clear();
     m_recordedCompactions.clear();
+    m_activeBlasCount = 0u;
+    m_pendingBuildCount = 0u;
+    m_pendingCompactionCount = 0u;
+    m_retiredTaskCount = 0u;
+    m_activePrimitiveCount = 0u;
+    m_activeOpaquePrimitiveCount = 0u;
+    m_activeCutoutPrimitiveCount = 0u;
+    m_activeGeometryBytes = 0u;
+    m_activePrimitiveMetadataBytes = 0u;
+    m_activeBlasBytes = 0u;
+    m_activeOpacityMicromapCount = 0u;
+    m_activeOpacityMicromapBytes = 0u;
+    m_activeOpacityMicromapCounters = {};
+    m_activeOpacityMicromapSignatures.clear();
     m_buildsRecordedThisFrame = 0u;
     m_compactionsRecordedThisFrame = 0u;
     m_buildPrimitiveCountThisFrame = 0u;
@@ -416,9 +435,7 @@ TerrainBlasRequestResult TerrainBlasCache::requestBuild(const SubChunkGpuKey& ke
     entry.hasRevision = true;
     entry.latestRevision = revision;
     if (geometry.empty()) {
-        if (entry.active.has_value()) {
-            entry.active.reset();
-        }
+        clearActiveResource(key, entry);
         return TerrainBlasRequestResult::Cleared;
     }
     if (m_nextRequestSequence == std::numeric_limits<uint64_t>::max()) {
@@ -444,7 +461,7 @@ TerrainBlasRequestResult TerrainBlasCache::requestBuild(const SubChunkGpuKey& ke
         task.micromapSubdivisionLevel = cpuData.subdivisionLevel;
     }
     entry.currentTaskSequence = sequence;
-    m_tasks.emplace(sequence, std::move(task));
+    insertTask(sequence, std::move(task));
     return TerrainBlasRequestResult::Queued;
 }
 
@@ -455,9 +472,7 @@ void TerrainBlasCache::remove(const SubChunkGpuKey& key) {
     }
     Entry& entry = entryIt->second;
     retireCurrentTask(entry);
-    if (entry.active.has_value()) {
-        entry.active.reset();
-    }
+    clearActiveResource(key, entry);
     m_entries.erase(entryIt);
 }
 
@@ -545,7 +560,7 @@ void TerrainBlasCache::finishGraphExecution(const bool succeeded, const RhiSubmi
             continue;
         }
         if (commit) {
-            task.state = TaskState::BuildSubmitted;
+            setTaskState(task, TaskState::BuildSubmitted);
             task.submissionToken = completionToken;
             if (task.scratchBuffer.isValid()) {
                 m_device->destroyBuffer(task.scratchBuffer);
@@ -576,9 +591,9 @@ void TerrainBlasCache::finishGraphExecution(const bool succeeded, const RhiSubmi
         }
         destroyBuildAttempt(task);
         if (taskIsCurrent(task)) {
-            task.state = TaskState::Queued;
+            setTaskState(task, TaskState::Queued);
         } else {
-            m_tasks.erase(taskIt);
+            eraseTask(taskIt);
         }
     }
 
@@ -592,17 +607,17 @@ void TerrainBlasCache::finishGraphExecution(const bool succeeded, const RhiSubmi
             continue;
         }
         if (commit) {
-            task.state = TaskState::CompactSubmitted;
+            setTaskState(task, TaskState::CompactSubmitted);
             task.submissionToken = completionToken;
             continue;
         }
 
         destroyCompactAttempt(task);
         if (taskIsCurrent(task)) {
-            task.state = TaskState::ReadyToCompact;
+            setTaskState(task, TaskState::ReadyToCompact);
         } else {
             destroyTaskResources(task);
-            m_tasks.erase(taskIt);
+            eraseTask(taskIt);
         }
     }
 
@@ -611,19 +626,10 @@ void TerrainBlasCache::finishGraphExecution(const bool succeeded, const RhiSubmi
 }
 
 bool TerrainBlasCache::isSettled() const {
-    if (!m_healthy) {
-        return false;
-    }
-    return std::none_of(m_entries.begin(), m_entries.end(),
-                        [](const auto& pair) { return pair.second.currentTaskSequence != 0u; });
+    return m_healthy && m_pendingBuildCount == 0u && m_pendingCompactionCount == 0u;
 }
 
-std::optional<TerrainBlasView> TerrainBlasCache::activeView(const SubChunkGpuKey& key) const {
-    const auto entryIt = m_entries.find(key);
-    if (entryIt == m_entries.end() || !entryIt->second.active.has_value()) {
-        return std::nullopt;
-    }
-    const ActiveResource& active = *entryIt->second.active;
+TerrainBlasView TerrainBlasCache::makeActiveView(const SubChunkGpuKey& key, const ActiveResource& active) {
     TerrainBlasView view;
     view.key = key;
     view.revision = active.revision;
@@ -645,47 +651,323 @@ std::optional<TerrainBlasView> TerrainBlasCache::activeView(const SubChunkGpuKey
     return view;
 }
 
-std::vector<TerrainBlasView> TerrainBlasCache::activeViews() const {
-    std::vector<TerrainBlasView> views;
-    views.reserve(m_entries.size());
-    for (const auto& [key, entry] : m_entries) {
-        if (!entry.active.has_value()) {
-            continue;
-        }
-        const ActiveResource& active = *entry.active;
-        TerrainBlasView view;
-        view.key = key;
-        view.revision = active.revision;
-        view.worldOrigin = active.worldOrigin;
-        view.resource = active.resource;
-        view.accelerationStructure = active.resource->accelerationStructure();
-        view.geometryBuffer = active.geometryBuffer;
-        view.primitiveMetadataBuffer = active.primitiveMetadataBuffer;
-        view.deviceAddress = active.resource->deviceAddress();
-        view.vertexAddress = active.hitData.vertexAddress;
-        view.primitiveMetadataAddress = active.hitData.primitiveMetadataAddress;
-        view.opaqueVertexCount = active.opaqueVertexCount;
-        view.cutoutVertexCount = active.cutoutVertexCount;
-        view.primitiveCount = active.primitiveCount;
-        view.geometryBytes = active.geometryBytes;
-        view.primitiveMetadataBytes = active.primitiveMetadataBytes;
-        view.blasBytes = active.resource->blasBytes();
-        view.hitData = active.hitData;
-        views.push_back(std::move(view));
+TerrainBlasCache::TaskStatsBucket TerrainBlasCache::classifyTaskBucket(const bool current, const TaskState state) {
+    if (!current) {
+        return TaskStatsBucket::Retired;
     }
-    std::sort(views.begin(), views.end(), [](const TerrainBlasView& left, const TerrainBlasView& right) {
-        if (left.key.chunkKey != right.key.chunkKey) {
-            return left.key.chunkKey < right.key.chunkKey;
+    switch (state) {
+    case TaskState::Queued:
+    case TaskState::BuildRecorded:
+    case TaskState::BuildSubmitted: return TaskStatsBucket::PendingBuild;
+    case TaskState::ReadyToCompact:
+    case TaskState::CompactRecorded:
+    case TaskState::CompactSubmitted: return TaskStatsBucket::PendingCompaction;
+    }
+    return TaskStatsBucket::PendingBuild;
+}
+
+void TerrainBlasCache::incrementTaskBucket(const TaskStatsBucket bucket) {
+    switch (bucket) {
+    case TaskStatsBucket::Retired: ++m_retiredTaskCount; break;
+    case TaskStatsBucket::PendingBuild: ++m_pendingBuildCount; break;
+    case TaskStatsBucket::PendingCompaction: ++m_pendingCompactionCount; break;
+    }
+}
+
+void TerrainBlasCache::decrementTaskBucket(const TaskStatsBucket bucket) {
+    switch (bucket) {
+    case TaskStatsBucket::Retired: --m_retiredTaskCount; break;
+    case TaskStatsBucket::PendingBuild: --m_pendingBuildCount; break;
+    case TaskStatsBucket::PendingCompaction: --m_pendingCompactionCount; break;
+    }
+}
+
+void TerrainBlasCache::setTaskState(PendingTask& task, const TaskState newState) {
+    const TaskStatsBucket oldBucket = classifyTaskBucket(task.current, task.state);
+    const TaskStatsBucket newBucket = classifyTaskBucket(task.current, newState);
+    if (oldBucket != newBucket) {
+        decrementTaskBucket(oldBucket);
+        incrementTaskBucket(newBucket);
+    }
+    task.state = newState;
+}
+
+void TerrainBlasCache::setTaskCurrent(PendingTask& task, const bool current) {
+    const TaskStatsBucket oldBucket = classifyTaskBucket(task.current, task.state);
+    const TaskStatsBucket newBucket = classifyTaskBucket(current, task.state);
+    if (oldBucket != newBucket) {
+        decrementTaskBucket(oldBucket);
+        incrementTaskBucket(newBucket);
+    }
+    task.current = current;
+}
+
+void TerrainBlasCache::insertTask(const uint64_t sequence, PendingTask&& task) {
+    incrementTaskBucket(classifyTaskBucket(task.current, task.state));
+    m_tasks.emplace(sequence, std::move(task));
+}
+
+std::map<uint64_t, TerrainBlasCache::PendingTask>::iterator
+TerrainBlasCache::eraseTask(const std::map<uint64_t, PendingTask>::iterator taskIt) {
+    decrementTaskBucket(classifyTaskBucket(taskIt->second.current, taskIt->second.state));
+    return m_tasks.erase(taskIt);
+}
+
+void TerrainBlasCache::addActiveResourceStats(const ActiveResource& active) {
+    ++m_activeBlasCount;
+    m_activePrimitiveCount += active.primitiveCount;
+    m_activeOpaquePrimitiveCount += active.opaqueVertexCount / 3u;
+    m_activeCutoutPrimitiveCount += active.cutoutVertexCount / 3u;
+    m_activeGeometryBytes += active.geometryBytes;
+    m_activePrimitiveMetadataBytes += active.primitiveMetadataBytes;
+    m_activeBlasBytes += active.resource->blasBytes();
+    if (active.opacityMicromapBytes != 0u) {
+        ++m_activeOpacityMicromapCount;
+        m_activeOpacityMicromapBytes += active.opacityMicromapBytes;
+        m_activeOpacityMicromapCounters.opaque += active.opacityMicromapCounters.opaque;
+        m_activeOpacityMicromapCounters.transparent += active.opacityMicromapCounters.transparent;
+        m_activeOpacityMicromapCounters.unknown += active.opacityMicromapCounters.unknown;
+        const ActiveOpacityMicromapSignature signature{active.opacityMicromapAlphaTextureHash,
+                                                       active.opacityMicromapProfileHash,
+                                                       active.opacityMicromapSubdivisionLevel};
+        for (ActiveOpacityMicromapSignatureCount& entry : m_activeOpacityMicromapSignatures) {
+            if (entry.signature == signature) {
+                ++entry.count;
+                return;
+            }
         }
-        return left.key.scy < right.key.scy;
-    });
-    return views;
+        m_activeOpacityMicromapSignatures.push_back({signature, 1u});
+    }
+}
+
+void TerrainBlasCache::removeActiveResourceStats(const ActiveResource& active) {
+    --m_activeBlasCount;
+    m_activePrimitiveCount -= active.primitiveCount;
+    m_activeOpaquePrimitiveCount -= active.opaqueVertexCount / 3u;
+    m_activeCutoutPrimitiveCount -= active.cutoutVertexCount / 3u;
+    m_activeGeometryBytes -= active.geometryBytes;
+    m_activePrimitiveMetadataBytes -= active.primitiveMetadataBytes;
+    m_activeBlasBytes -= active.resource->blasBytes();
+    if (active.opacityMicromapBytes != 0u) {
+        --m_activeOpacityMicromapCount;
+        m_activeOpacityMicromapBytes -= active.opacityMicromapBytes;
+        m_activeOpacityMicromapCounters.opaque -= active.opacityMicromapCounters.opaque;
+        m_activeOpacityMicromapCounters.transparent -= active.opacityMicromapCounters.transparent;
+        m_activeOpacityMicromapCounters.unknown -= active.opacityMicromapCounters.unknown;
+        const ActiveOpacityMicromapSignature signature{active.opacityMicromapAlphaTextureHash,
+                                                       active.opacityMicromapProfileHash,
+                                                       active.opacityMicromapSubdivisionLevel};
+        for (size_t index = 0u; index < m_activeOpacityMicromapSignatures.size(); ++index) {
+            if (m_activeOpacityMicromapSignatures[index].signature == signature) {
+                if (--m_activeOpacityMicromapSignatures[index].count == 0u) {
+                    m_activeOpacityMicromapSignatures[index] = m_activeOpacityMicromapSignatures.back();
+                    m_activeOpacityMicromapSignatures.pop_back();
+                }
+                return;
+            }
+        }
+    }
+}
+
+void TerrainBlasCache::markActiveViewsDirty(const SubChunkGpuKey& key) {
+    m_activeViewsDirty = true;
+    if (m_activeViewsFullRebuild) {
+        return;
+    }
+    if (m_cachedActiveViews.empty()) {
+        m_activeViewsFullRebuild = true;
+        return;
+    }
+    if (m_dirtyActiveKeys.size() >= kIncrementalActiveViewDirtyLimit) {
+        // Release every cached shared BLAS reference immediately so replaced or
+        // removed GPU resources are never kept alive past retirement.
+        m_cachedActiveViews.clear();
+        m_dirtyActiveKeys.clear();
+        m_activeViewsFullRebuild = true;
+        return;
+    }
+    m_dirtyActiveKeys.push_back(key);
+}
+
+void TerrainBlasCache::clearActiveResource(const SubChunkGpuKey& key, Entry& entry) {
+    if (!entry.active.has_value()) {
+        return;
+    }
+    removeActiveResourceStats(*entry.active);
+    entry.active.reset();
+    ++m_activeRevision;
+    if (!m_cachedActiveViews.empty()) {
+        const auto compareViewKey = [](const TerrainBlasView& view, const SubChunkGpuKey& target) {
+            if (view.key.chunkKey != target.chunkKey) {
+                return view.key.chunkKey < target.chunkKey;
+            }
+            return view.key.scy < target.scy;
+        };
+        const auto cachedIt =
+            std::lower_bound(m_cachedActiveViews.begin(), m_cachedActiveViews.end(), key, compareViewKey);
+        if (cachedIt != m_cachedActiveViews.end() && cachedIt->key == key) {
+            // Drop the shared resource immediately while deferring vector compaction to syncActiveViewsCache().
+            cachedIt->resource.reset();
+        }
+    }
+    markActiveViewsDirty(key);
+}
+
+void TerrainBlasCache::setActiveResource(const SubChunkGpuKey& key, Entry& entry, ActiveResource&& active) {
+    if (entry.active.has_value()) {
+        removeActiveResourceStats(*entry.active);
+    }
+    addActiveResourceStats(active);
+    entry.active = std::move(active);
+    ++m_activeRevision;
+    if (!m_cachedActiveViews.empty() && !m_activeViewsFullRebuild) {
+        const auto compareViewKey = [](const TerrainBlasView& view, const SubChunkGpuKey& target) {
+            if (view.key.chunkKey != target.chunkKey) {
+                return view.key.chunkKey < target.chunkKey;
+            }
+            return view.key.scy < target.scy;
+        };
+        const auto cachedIt =
+            std::lower_bound(m_cachedActiveViews.begin(), m_cachedActiveViews.end(), key, compareViewKey);
+        if (cachedIt != m_cachedActiveViews.end() && cachedIt->key == key) {
+            // Update in place so the old shared BLAS is released immediately without touching vector ordering.
+            *cachedIt = makeActiveView(key, *entry.active);
+            return;
+        }
+    }
+    markActiveViewsDirty(key);
+}
+
+void TerrainBlasCache::syncActiveViewsCache() const {
+    if (!m_activeViewsDirty) {
+        return;
+    }
+
+    const auto keyLess = [](const SubChunkGpuKey& left, const SubChunkGpuKey& right) {
+        if (left.chunkKey != right.chunkKey) {
+            return left.chunkKey < right.chunkKey;
+        }
+        return left.scy < right.scy;
+    };
+
+    if (m_activeViewsFullRebuild || m_cachedActiveViews.empty()) {
+        m_cachedActiveViews.clear();
+        m_cachedActiveViews.reserve(m_activeBlasCount);
+        for (const auto& [key, entry] : m_entries) {
+            if (!entry.active.has_value()) {
+                continue;
+            }
+            m_cachedActiveViews.push_back(makeActiveView(key, *entry.active));
+        }
+        std::sort(m_cachedActiveViews.begin(), m_cachedActiveViews.end(),
+                  [&](const TerrainBlasView& left, const TerrainBlasView& right) {
+                      return keyLess(left.key, right.key);
+                  });
+        m_dirtyActiveKeys.clear();
+        m_activeViewsDirty = false;
+        m_activeViewsFullRebuild = false;
+        return;
+    }
+
+    std::sort(m_dirtyActiveKeys.begin(), m_dirtyActiveKeys.end(), keyLess);
+    m_dirtyActiveKeys.erase(std::unique(m_dirtyActiveKeys.begin(), m_dirtyActiveKeys.end()), m_dirtyActiveKeys.end());
+
+    const auto compareViewKey = [](const TerrainBlasView& view, const SubChunkGpuKey& target) {
+        if (view.key.chunkKey != target.chunkKey) {
+            return view.key.chunkKey < target.chunkKey;
+        }
+        return view.key.scy < target.scy;
+    };
+
+    std::vector<TerrainBlasView> insertions;
+    std::vector<size_t> eraseIndices;
+    insertions.reserve(m_dirtyActiveKeys.size());
+    eraseIndices.reserve(m_dirtyActiveKeys.size());
+
+    for (const SubChunkGpuKey& key : m_dirtyActiveKeys) {
+        const auto entryIt = m_entries.find(key);
+        const bool hasActive = entryIt != m_entries.end() && entryIt->second.active.has_value();
+        const auto cachedIt =
+            std::lower_bound(m_cachedActiveViews.begin(), m_cachedActiveViews.end(), key, compareViewKey);
+        const bool present = cachedIt != m_cachedActiveViews.end() && cachedIt->key == key;
+        if (hasActive && present) {
+            *cachedIt = makeActiveView(key, *entryIt->second.active);
+        } else if (hasActive) {
+            insertions.push_back(makeActiveView(key, *entryIt->second.active));
+        } else if (present) {
+            eraseIndices.push_back(static_cast<size_t>(cachedIt - m_cachedActiveViews.begin()));
+        }
+    }
+
+    if (!insertions.empty() || !eraseIndices.empty()) {
+        if (insertions.empty()) {
+            size_t writeIndex = 0u;
+            size_t eraseCursor = 0u;
+            for (size_t readIndex = 0u; readIndex < m_cachedActiveViews.size(); ++readIndex) {
+                if (eraseCursor < eraseIndices.size() && eraseIndices[eraseCursor] == readIndex) {
+                    ++eraseCursor;
+                    continue;
+                }
+                if (writeIndex != readIndex) {
+                    m_cachedActiveViews[writeIndex] = std::move(m_cachedActiveViews[readIndex]);
+                }
+                ++writeIndex;
+            }
+            m_cachedActiveViews.resize(writeIndex);
+        } else {
+            std::vector<TerrainBlasView> merged;
+            merged.reserve(m_cachedActiveViews.size() - eraseIndices.size() + insertions.size());
+            size_t existingIndex = 0u;
+            size_t eraseCursor = 0u;
+            size_t insertIndex = 0u;
+            while (existingIndex < m_cachedActiveViews.size() || insertIndex < insertions.size()) {
+                if (existingIndex < m_cachedActiveViews.size() && eraseCursor < eraseIndices.size() &&
+                    eraseIndices[eraseCursor] == existingIndex) {
+                    ++existingIndex;
+                    ++eraseCursor;
+                    continue;
+                }
+                if (insertIndex >= insertions.size() ||
+                    (existingIndex < m_cachedActiveViews.size() &&
+                     keyLess(m_cachedActiveViews[existingIndex].key, insertions[insertIndex].key))) {
+                    merged.push_back(std::move(m_cachedActiveViews[existingIndex++]));
+                } else {
+                    merged.push_back(std::move(insertions[insertIndex++]));
+                }
+            }
+            m_cachedActiveViews = std::move(merged);
+        }
+    }
+
+    m_dirtyActiveKeys.clear();
+    m_activeViewsDirty = false;
+}
+
+std::optional<TerrainBlasView> TerrainBlasCache::activeView(const SubChunkGpuKey& key) const {
+    const auto entryIt = m_entries.find(key);
+    if (entryIt == m_entries.end() || !entryIt->second.active.has_value()) {
+        return std::nullopt;
+    }
+    return makeActiveView(key, *entryIt->second.active);
+}
+
+const std::vector<TerrainBlasView>& TerrainBlasCache::activeViewsRef() const {
+    syncActiveViewsCache();
+    return m_cachedActiveViews;
+}
+
+std::vector<TerrainBlasView> TerrainBlasCache::activeViews() const {
+    return activeViewsRef();
 }
 
 TerrainBlasStats TerrainBlasCache::stats() const {
     TerrainBlasStats result;
     result.supported = m_supported;
     result.healthy = m_healthy;
+    result.activeBlasCount = m_activeBlasCount;
+    result.pendingBuildCount = m_pendingBuildCount;
+    result.pendingCompactionCount = m_pendingCompactionCount;
+    result.retiredTaskCount = m_retiredTaskCount;
     result.buildsRecordedThisFrame = m_buildsRecordedThisFrame;
     result.compactionsRecordedThisFrame = m_compactionsRecordedThisFrame;
     result.buildPrimitiveCountThisFrame = m_buildPrimitiveCountThisFrame;
@@ -695,12 +977,32 @@ TerrainBlasStats TerrainBlasCache::stats() const {
     result.buildBlasBytesThisFrame = m_buildBlasBytesThisFrame;
     result.compactedBlasBytesThisFrame = m_compactedBlasBytesThisFrame;
     result.dynamicResourceBytesThisFrame = m_dynamicResourceBytesThisFrame;
+    result.activePrimitiveCount = m_activePrimitiveCount;
+    result.activeOpaquePrimitiveCount = m_activeOpaquePrimitiveCount;
+    result.activeCutoutPrimitiveCount = m_activeCutoutPrimitiveCount;
+    result.activeGeometryBytes = m_activeGeometryBytes;
+    result.activePrimitiveMetadataBytes = m_activePrimitiveMetadataBytes;
+    result.activeBlasBytes = m_activeBlasBytes;
     result.scratchPeakBytesThisFrame = m_scratchPeakBytesThisFrame;
     result.opacityMicromapEnabled = m_opacityMicromapEnabled;
     result.opacityMicromapSubdivisionLevel = m_opacityMicromapProfile.subdivisionLevel;
     result.opacityMicromapAlphaTextureHash = m_opacityMicromapSource.alphaTextureHash;
     result.opacityMicromapProfileHash =
         renderer::contracts::terrainOpacityMicromapProfileHash(m_opacityMicromapProfile);
+    result.activeOpacityMicromapCount = m_activeOpacityMicromapCount;
+    result.activeOpacityMicromapBytes = m_activeOpacityMicromapBytes;
+    result.activeOpacityMicromapOpaqueMicroTriangles = m_activeOpacityMicromapCounters.opaque;
+    result.activeOpacityMicromapTransparentMicroTriangles = m_activeOpacityMicromapCounters.transparent;
+    result.activeOpacityMicromapUnknownMicroTriangles = m_activeOpacityMicromapCounters.unknown;
+    if (!m_activeOpacityMicromapSignatures.empty()) {
+        const ActiveOpacityMicromapSignature& signature = m_activeOpacityMicromapSignatures.front().signature;
+        result.opacityMicromapAlphaTextureHash = signature.alphaTextureHash;
+        result.opacityMicromapProfileHash = signature.profileHash;
+        result.opacityMicromapSubdivisionLevel = signature.subdivisionLevel;
+        if (m_activeOpacityMicromapSignatures.size() > 1u) {
+            result.healthy = false;
+        }
+    }
     result.opacityMicromapsBuiltThisFrame = m_opacityMicromapsBuiltThisFrame;
     result.opacityMicromapPrimitivesBuiltThisFrame = m_opacityMicromapPrimitivesBuiltThisFrame;
     result.opacityMicromapInputBytesThisFrame = m_opacityMicromapInputBytesThisFrame;
@@ -712,48 +1014,6 @@ TerrainBlasStats TerrainBlasCache::stats() const {
     result.buildCpuMsThisFrame = m_buildCpuMsThisFrame;
     result.compactionCpuMsThisFrame = m_compactionCpuMsThisFrame;
     result.dynamicResourceCpuMsThisFrame = m_dynamicResourceCpuMsThisFrame;
-    for (const auto& [_, entry] : m_entries) {
-        if (!entry.active.has_value()) {
-            continue;
-        }
-        ++result.activeBlasCount;
-        result.activePrimitiveCount += entry.active->primitiveCount;
-        result.activeOpaquePrimitiveCount += entry.active->opaqueVertexCount / 3u;
-        result.activeCutoutPrimitiveCount += entry.active->cutoutVertexCount / 3u;
-        result.activeGeometryBytes += entry.active->geometryBytes;
-        result.activePrimitiveMetadataBytes += entry.active->primitiveMetadataBytes;
-        result.activeBlasBytes += entry.active->resource->blasBytes();
-        if (entry.active->opacityMicromapBytes != 0u) {
-            if (result.activeOpacityMicromapCount == 0u) {
-                result.opacityMicromapAlphaTextureHash = entry.active->opacityMicromapAlphaTextureHash;
-                result.opacityMicromapProfileHash = entry.active->opacityMicromapProfileHash;
-                result.opacityMicromapSubdivisionLevel = entry.active->opacityMicromapSubdivisionLevel;
-            } else if (result.opacityMicromapAlphaTextureHash != entry.active->opacityMicromapAlphaTextureHash ||
-                       result.opacityMicromapProfileHash != entry.active->opacityMicromapProfileHash ||
-                       result.opacityMicromapSubdivisionLevel != entry.active->opacityMicromapSubdivisionLevel) {
-                result.healthy = false;
-            }
-            ++result.activeOpacityMicromapCount;
-            result.activeOpacityMicromapBytes += entry.active->opacityMicromapBytes;
-            result.activeOpacityMicromapOpaqueMicroTriangles += entry.active->opacityMicromapCounters.opaque;
-            result.activeOpacityMicromapTransparentMicroTriangles += entry.active->opacityMicromapCounters.transparent;
-            result.activeOpacityMicromapUnknownMicroTriangles += entry.active->opacityMicromapCounters.unknown;
-        }
-    }
-    for (const auto& [_, task] : m_tasks) {
-        if (!task.current) {
-            ++result.retiredTaskCount;
-            continue;
-        }
-        switch (task.state) {
-        case TaskState::Queued:
-        case TaskState::BuildRecorded:
-        case TaskState::BuildSubmitted: ++result.pendingBuildCount; break;
-        case TaskState::ReadyToCompact:
-        case TaskState::CompactRecorded:
-        case TaskState::CompactSubmitted: ++result.pendingCompactionCount; break;
-        }
-    }
     return result;
 }
 
@@ -793,7 +1053,7 @@ bool TerrainBlasCache::pollCompletedTasks() {
             if (!taskIsCurrent(task)) {
                 releaseQueryIndex(task);
                 destroyTaskResources(task);
-                taskIt = m_tasks.erase(taskIt);
+                taskIt = eraseTask(taskIt);
                 continue;
             }
 
@@ -808,7 +1068,7 @@ bool TerrainBlasCache::pollCompletedTasks() {
             task.compactedBlasBytes = compactedSize;
             task.submissionToken = {};
             releaseQueryIndex(task);
-            task.state = TaskState::ReadyToCompact;
+            setTaskState(task, TaskState::ReadyToCompact);
             ++taskIt;
             continue;
         }
@@ -816,13 +1076,13 @@ bool TerrainBlasCache::pollCompletedTasks() {
         const auto entryIt = m_entries.find(task.schedule.key);
         if (!taskIsCurrent(task) || entryIt == m_entries.end()) {
             destroyTaskResources(task);
-            taskIt = m_tasks.erase(taskIt);
+            taskIt = eraseTask(taskIt);
             continue;
         }
         if (!promoteTask(task, entryIt->second)) {
             return false;
         }
-        taskIt = m_tasks.erase(taskIt);
+        taskIt = eraseTask(taskIt);
     }
     return true;
 }
@@ -1003,7 +1263,7 @@ bool TerrainBlasCache::recordBuild(PendingTask& task, RhiCommandList& commandLis
         return false;
     }
 
-    task.state = TaskState::BuildRecorded;
+    setTaskState(task, TaskState::BuildRecorded);
     m_recordedBuilds.push_back(task.schedule.requestSequence);
     const GpuTimerSegmentToken dynamicResourceTimer =
         debugService != nullptr
@@ -1127,7 +1387,7 @@ bool TerrainBlasCache::recordCompaction(PendingTask& task, RhiCommandList& comma
         return false;
     }
 
-    task.state = TaskState::CompactRecorded;
+    setTaskState(task, TaskState::CompactRecorded);
     m_recordedCompactions.push_back(task.schedule.requestSequence);
     const GpuTimerSegmentToken compactionTimer =
         debugService != nullptr ? debugService->beginGpuTimer(commandList, GpuTimerPass::TerrainBlasCompaction)
@@ -1172,11 +1432,11 @@ void TerrainBlasCache::retireCurrentTask(Entry& entry) {
         return;
     }
     PendingTask& task = taskIt->second;
-    task.current = false;
+    setTaskCurrent(task, false);
     if (task.state == TaskState::Queued || task.state == TaskState::ReadyToCompact) {
         releaseQueryIndex(task);
         destroyTaskResources(task);
-        m_tasks.erase(taskIt);
+        eraseTask(taskIt);
     }
 }
 
@@ -1229,7 +1489,7 @@ bool TerrainBlasCache::promoteTask(PendingTask& task, Entry& entry) {
     task.micromapStorageBuffer = {};
     task.micromap = {};
 
-    entry.active = std::move(active);
+    setActiveResource(task.schedule.key, entry, std::move(active));
     entry.currentTaskSequence = 0u;
 
     if (task.buildAccelerationStructure.isValid()) {

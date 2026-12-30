@@ -2,7 +2,7 @@
 
 #include "renderer/rhi/RhiDevice.h"
 
-#include <unordered_set>
+#include <algorithm>
 #include <utility>
 
 namespace renderer::rt {
@@ -16,55 +16,102 @@ std::shared_ptr<SceneBlasResource> SceneBlasResource::create(RhiDevice& device,
     if (!accelerationStructure.isValid() || !storageBuffer.isValid() || deviceAddress == 0u || blasBytes == 0u) {
         return nullptr;
     }
-    std::unordered_set<uint64_t> uniqueBuffers;
-    uniqueBuffers.reserve(retainedBuffers.size());
-    std::vector<uint64_t> retainedBufferAddresses;
-    retainedBufferAddresses.reserve(retainedBuffers.size());
+
+    std::array<RetainedBufferEntry, kInlineRetainedBufferCapacity> inlineRetainedBuffers{};
+    uint32_t inlineRetainedBufferCount = 0u;
+    std::vector<RetainedBufferEntry> sortedRetainedBuffers;
+    const bool useInlineLookup = retainedBuffers.size() <= kInlineRetainedBufferCapacity;
+    if (!useInlineLookup) {
+        sortedRetainedBuffers.reserve(retainedBuffers.size());
+    }
+
     for (const RhiBufferHandle buffer : retainedBuffers) {
-        const uint64_t identity = (static_cast<uint64_t>(buffer.generation) << 32u) | buffer.index;
+        const uint64_t identity = packBufferHandle(buffer);
         const uint64_t retainedAddress = device.bufferDeviceAddress(buffer);
         if (!buffer.isValid() ||
             (buffer.index == storageBuffer.index && buffer.generation == storageBuffer.generation) ||
-            !uniqueBuffers.insert(identity).second || retainedAddress == 0u) {
+            retainedAddress == 0u) {
             return nullptr;
         }
-        retainedBufferAddresses.push_back(retainedAddress);
+        if (useInlineLookup) {
+            for (uint32_t index = 0u; index < inlineRetainedBufferCount; ++index) {
+                if (inlineRetainedBuffers[index].packedHandle == identity) {
+                    return nullptr;
+                }
+            }
+            inlineRetainedBuffers[inlineRetainedBufferCount++] = {identity, retainedAddress};
+        } else {
+            sortedRetainedBuffers.push_back({identity, retainedAddress});
+        }
     }
-    std::unordered_set<uint64_t> uniqueMicromaps;
-    uniqueMicromaps.reserve(retainedMicromaps.size());
+
+    if (!useInlineLookup) {
+        std::sort(sortedRetainedBuffers.begin(), sortedRetainedBuffers.end(),
+                  [](const RetainedBufferEntry& left, const RetainedBufferEntry& right) {
+                      return left.packedHandle < right.packedHandle;
+                  });
+        for (std::size_t index = 1u; index < sortedRetainedBuffers.size(); ++index) {
+            if (sortedRetainedBuffers[index].packedHandle == sortedRetainedBuffers[index - 1u].packedHandle) {
+                return nullptr;
+            }
+        }
+    }
+
+    const auto hasRetainedBuffer = [&](const uint64_t packedHandle) {
+        if (useInlineLookup) {
+            for (uint32_t index = 0u; index < inlineRetainedBufferCount; ++index) {
+                if (inlineRetainedBuffers[index].packedHandle == packedHandle) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        const auto it = std::lower_bound(
+            sortedRetainedBuffers.begin(), sortedRetainedBuffers.end(), packedHandle,
+            [](const RetainedBufferEntry& entry, const uint64_t target) { return entry.packedHandle < target; });
+        return it != sortedRetainedBuffers.end() && it->packedHandle == packedHandle;
+    };
+
+    std::vector<uint64_t> seenMicromaps;
+    seenMicromaps.reserve(retainedMicromaps.size());
     for (const RhiMicromapHandle micromap : retainedMicromaps) {
         const uint64_t identity = (static_cast<uint64_t>(micromap.generation) << 32u) | micromap.index;
         RhiMicromapDesc desc;
-        if (!micromap.isValid() || !uniqueMicromaps.insert(identity).second ||
+        if (!micromap.isValid() ||
+            std::find(seenMicromaps.begin(), seenMicromaps.end(), identity) != seenMicromaps.end() ||
             !device.getMicromapDesc(micromap, desc)) {
             return nullptr;
         }
-        const uint64_t backingIdentity = (static_cast<uint64_t>(desc.buffer.generation) << 32u) | desc.buffer.index;
-        if (uniqueBuffers.find(backingIdentity) == uniqueBuffers.end()) {
+        seenMicromaps.push_back(identity);
+        if (!hasRetainedBuffer(packBufferHandle(desc.buffer))) {
             return nullptr;
         }
     }
+
     return std::shared_ptr<SceneBlasResource>(new SceneBlasResource(
         device, accelerationStructure, storageBuffer, deviceAddress, blasBytes, std::move(retainedBuffers),
-        std::move(retainedBufferAddresses), std::move(retainedMicromaps)));
+        inlineRetainedBuffers, inlineRetainedBufferCount, std::move(sortedRetainedBuffers),
+        std::move(retainedMicromaps)));
 }
 
-SceneBlasResource::SceneBlasResource(RhiDevice& device, const RhiAccelerationStructureHandle accelerationStructure,
-                                     const RhiBufferHandle storageBuffer, const uint64_t deviceAddress,
-                                     const uint64_t blasBytes, std::vector<RhiBufferHandle> retainedBuffers,
-                                     std::vector<uint64_t> retainedBufferAddresses,
-                                     std::vector<RhiMicromapHandle> retainedMicromaps)
+SceneBlasResource::SceneBlasResource(
+    RhiDevice& device, const RhiAccelerationStructureHandle accelerationStructure, const RhiBufferHandle storageBuffer,
+    const uint64_t deviceAddress, const uint64_t blasBytes, std::vector<RhiBufferHandle> retainedBuffers,
+    const std::array<RetainedBufferEntry, kInlineRetainedBufferCapacity> inlineRetainedBuffers,
+    const uint32_t inlineRetainedBufferCount, std::vector<RetainedBufferEntry> sortedRetainedBuffers,
+    std::vector<RhiMicromapHandle> retainedMicromaps)
     : m_device(&device), m_accelerationStructure(accelerationStructure), m_storageBuffer(storageBuffer),
-      m_deviceAddress(deviceAddress), m_blasBytes(blasBytes), m_retainedBuffers(std::move(retainedBuffers)),
-      m_retainedBufferAddresses(std::move(retainedBufferAddresses)), m_retainedMicromaps(std::move(retainedMicromaps)) {
+      m_deviceAddress(deviceAddress), m_blasBytes(blasBytes), m_inlineRetainedBufferCount(inlineRetainedBufferCount),
+      m_inlineRetainedBuffers(inlineRetainedBuffers), m_sortedRetainedBuffers(std::move(sortedRetainedBuffers)),
+      m_retainedBuffers(std::move(retainedBuffers)), m_retainedMicromaps(std::move(retainedMicromaps)) {
 }
 
-std::optional<uint64_t> SceneBlasResource::retainedBufferDeviceAddress(const RhiBufferHandle buffer) const {
-    for (std::size_t index = 0u; index < m_retainedBuffers.size(); ++index) {
-        const RhiBufferHandle retained = m_retainedBuffers[index];
-        if (retained.index == buffer.index && retained.generation == buffer.generation) {
-            return m_retainedBufferAddresses[index];
-        }
+std::optional<uint64_t> SceneBlasResource::findOverflowRetainedBufferAddress(const uint64_t packedHandle) const {
+    const auto it = std::lower_bound(
+        m_sortedRetainedBuffers.begin(), m_sortedRetainedBuffers.end(), packedHandle,
+        [](const RetainedBufferEntry& entry, const uint64_t target) { return entry.packedHandle < target; });
+    if (it != m_sortedRetainedBuffers.end() && it->packedHandle == packedHandle) {
+        return it->deviceAddress;
     }
     return std::nullopt;
 }

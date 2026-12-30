@@ -233,7 +233,12 @@ public:
     [[nodiscard]] bool healthy() const { return m_healthy; }
     [[nodiscard]] bool isSettled() const;
     [[nodiscard]] const std::string& lastError() const { return m_lastError; }
+    /// Monotonic revision incremented whenever the active BLAS set or any active generation changes.
+    [[nodiscard]] uint64_t activeRevision() const { return m_activeRevision; }
     [[nodiscard]] std::optional<TerrainBlasView> activeView(const SubChunkGpuKey& key) const;
+    /// Returns the cached active BLAS views ordered by chunk identity and vertical section without copying.
+    /// The returned reference remains valid until the next mutating cache call.
+    [[nodiscard]] const std::vector<TerrainBlasView>& activeViewsRef() const;
     /// Enumerates active BLAS generations ordered by chunk identity and vertical section.
     /// @return Stable views that retain every referenced BLAS and geometry buffer lifetime.
     [[nodiscard]] std::vector<TerrainBlasView> activeViews() const;
@@ -315,8 +320,42 @@ private:
         RhiSubmissionToken completionToken;
     };
 
+    enum class TaskStatsBucket : uint8_t { Retired, PendingBuild, PendingCompaction };
+
+    struct ActiveOpacityMicromapSignature {
+        uint64_t alphaTextureHash = 0u;
+        uint64_t profileHash = 0u;
+        uint32_t subdivisionLevel = 0u;
+
+        [[nodiscard]] bool operator==(const ActiveOpacityMicromapSignature& other) const {
+            return alphaTextureHash == other.alphaTextureHash && profileHash == other.profileHash &&
+                   subdivisionLevel == other.subdivisionLevel;
+        }
+    };
+
+    struct ActiveOpacityMicromapSignatureCount {
+        ActiveOpacityMicromapSignature signature;
+        uint32_t count = 0u;
+    };
+
     static constexpr uint32_t kCompactedSizeQueryCapacity = 128u;
     static constexpr uint32_t kInvalidQueryIndex = std::numeric_limits<uint32_t>::max();
+    static constexpr size_t kIncrementalActiveViewDirtyLimit = 64u;
+
+    [[nodiscard]] static TerrainBlasView makeActiveView(const SubChunkGpuKey& key, const ActiveResource& active);
+    [[nodiscard]] static TaskStatsBucket classifyTaskBucket(bool current, TaskState state);
+    void incrementTaskBucket(TaskStatsBucket bucket);
+    void decrementTaskBucket(TaskStatsBucket bucket);
+    void setTaskState(PendingTask& task, TaskState newState);
+    void setTaskCurrent(PendingTask& task, bool current);
+    void insertTask(uint64_t sequence, PendingTask&& task);
+    std::map<uint64_t, PendingTask>::iterator eraseTask(std::map<uint64_t, PendingTask>::iterator taskIt);
+    void addActiveResourceStats(const ActiveResource& active);
+    void removeActiveResourceStats(const ActiveResource& active);
+    void clearActiveResource(const SubChunkGpuKey& key, Entry& entry);
+    void setActiveResource(const SubChunkGpuKey& key, Entry& entry, ActiveResource&& active);
+    void markActiveViewsDirty(const SubChunkGpuKey& key);
+    void syncActiveViewsCache() const;
 
     [[nodiscard]] bool pollCompletedTasks();
     [[nodiscard]] bool recordBuild(PendingTask& task, RhiCommandList& commandList, RenderDebugService* debugService);
@@ -345,12 +384,31 @@ private:
     renderer::contracts::TerrainOpacityMicromapProfile m_opacityMicromapProfile;
     bool m_opacityMicromapEnabled = false;
     uint64_t m_nextRequestSequence = 1u;
+    uint64_t m_activeRevision = 1u;
     std::unordered_map<SubChunkGpuKey, Entry, SubChunkGpuKeyHash> m_entries;
     std::map<uint64_t, PendingTask> m_tasks;
     std::vector<uint32_t> m_freeQueryIndices;
     std::vector<QuarantinedQuery> m_quarantinedQueries;
     std::vector<uint64_t> m_recordedBuilds;
     std::vector<uint64_t> m_recordedCompactions;
+    uint32_t m_activeBlasCount = 0u;
+    uint32_t m_pendingBuildCount = 0u;
+    uint32_t m_pendingCompactionCount = 0u;
+    uint32_t m_retiredTaskCount = 0u;
+    uint64_t m_activePrimitiveCount = 0u;
+    uint64_t m_activeOpaquePrimitiveCount = 0u;
+    uint64_t m_activeCutoutPrimitiveCount = 0u;
+    uint64_t m_activeGeometryBytes = 0u;
+    uint64_t m_activePrimitiveMetadataBytes = 0u;
+    uint64_t m_activeBlasBytes = 0u;
+    uint32_t m_activeOpacityMicromapCount = 0u;
+    uint64_t m_activeOpacityMicromapBytes = 0u;
+    renderer::contracts::TerrainOpacityMicromapCounters m_activeOpacityMicromapCounters;
+    std::vector<ActiveOpacityMicromapSignatureCount> m_activeOpacityMicromapSignatures;
+    mutable std::vector<TerrainBlasView> m_cachedActiveViews;
+    mutable std::vector<SubChunkGpuKey> m_dirtyActiveKeys;
+    mutable bool m_activeViewsDirty = false;
+    mutable bool m_activeViewsFullRebuild = false;
     uint32_t m_buildsRecordedThisFrame = 0u;
     uint32_t m_compactionsRecordedThisFrame = 0u;
     uint64_t m_buildPrimitiveCountThisFrame = 0u;

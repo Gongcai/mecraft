@@ -3,6 +3,7 @@
 
 #include "renderer/rhi/RhiHandles.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -42,23 +43,55 @@ public:
     [[nodiscard]] const std::vector<RhiMicromapHandle>& retainedMicromaps() const { return m_retainedMicromaps; }
 
     /// Resolves the immutable device address captured for one retained geometry buffer.
+    /// Uses inline storage for small buffer sets (all terrain BLAS instances) and binary search for overflow sets.
     /// @param buffer Exact handle whose lifetime is owned by this shared BLAS resource.
     /// @return Non-zero creation-time address, or no value when the handle is not retained.
-    [[nodiscard]] std::optional<uint64_t> retainedBufferDeviceAddress(RhiBufferHandle buffer) const;
+    [[nodiscard]] std::optional<uint64_t> retainedBufferDeviceAddress(const RhiBufferHandle buffer) const {
+        if (!buffer.isValid()) {
+            return std::nullopt;
+        }
+        const uint64_t packed = packBufferHandle(buffer);
+        for (uint32_t index = 0u; index < m_inlineRetainedBufferCount; ++index) {
+            if (m_inlineRetainedBuffers[index].packedHandle == packed) {
+                return m_inlineRetainedBuffers[index].deviceAddress;
+            }
+        }
+        if (!m_sortedRetainedBuffers.empty()) {
+            return findOverflowRetainedBufferAddress(packed);
+        }
+        return std::nullopt;
+    }
 
 private:
+    struct RetainedBufferEntry {
+        uint64_t packedHandle = 0u;
+        uint64_t deviceAddress = 0u;
+    };
+
+    static constexpr std::size_t kInlineRetainedBufferCapacity = 4u;
+
+    [[nodiscard]] static constexpr uint64_t packBufferHandle(const RhiBufferHandle buffer) {
+        return (static_cast<uint64_t>(buffer.generation) << 32u) | buffer.index;
+    }
+
     SceneBlasResource(RhiDevice& device, RhiAccelerationStructureHandle accelerationStructure,
                       RhiBufferHandle storageBuffer, uint64_t deviceAddress, uint64_t blasBytes,
-                      std::vector<RhiBufferHandle> retainedBuffers, std::vector<uint64_t> retainedBufferAddresses,
+                      std::vector<RhiBufferHandle> retainedBuffers,
+                      std::array<RetainedBufferEntry, kInlineRetainedBufferCapacity> inlineRetainedBuffers,
+                      uint32_t inlineRetainedBufferCount, std::vector<RetainedBufferEntry> sortedRetainedBuffers,
                       std::vector<RhiMicromapHandle> retainedMicromaps);
+
+    [[nodiscard]] std::optional<uint64_t> findOverflowRetainedBufferAddress(uint64_t packedHandle) const;
 
     RhiDevice* m_device = nullptr;
     RhiAccelerationStructureHandle m_accelerationStructure;
     RhiBufferHandle m_storageBuffer;
     uint64_t m_deviceAddress = 0u;
     uint64_t m_blasBytes = 0u;
+    uint32_t m_inlineRetainedBufferCount = 0u;
+    std::array<RetainedBufferEntry, kInlineRetainedBufferCapacity> m_inlineRetainedBuffers{};
+    std::vector<RetainedBufferEntry> m_sortedRetainedBuffers;
     std::vector<RhiBufferHandle> m_retainedBuffers;
-    std::vector<uint64_t> m_retainedBufferAddresses;
     std::vector<RhiMicromapHandle> m_retainedMicromaps;
 };
 

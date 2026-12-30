@@ -224,15 +224,23 @@ public:
     void copyBlocksTo(std::array<BlockStateId, BLOCK_COUNT>& out) const;
 
     // --- Fluid layer access (for waterlogged blocks) ---
+    /// Returns true if any voxel in the separate fluid layer holds a non-null state.
+    [[nodiscard]] bool hasFluidLayer() const { return m_nonEmptyFluidLayerCount != 0u; }
     [[nodiscard]] BlockStateId getFluidLayer(int x, int y, int z) const;
     // Read a fluid layer when the caller has already validated local coordinates.
     [[nodiscard]] BlockStateId getFluidLayerUnchecked(int x, int y, int z) const {
+        if (m_nonEmptyFluidLayerCount == 0u) {
+            return NULL_BLOCK_STATE;
+        }
         const std::size_t index = static_cast<std::size_t>(x) + static_cast<std::size_t>(z) * SIZE +
                                   static_cast<std::size_t>(y) * SIZE * SIZE;
         const uint32_t paletteIndex = m_fluidData.getUnchecked(index);
         return m_fluidPalette.getStateIdUnchecked(paletteIndex);
     }
     void setFluidLayer(int x, int y, int z, BlockStateId stateId);
+    /// Bulk-copies all 4096 separate fluid-layer states into out in SubChunk::toIndex order.
+    /// @param out Destination array receiving every voxel's fluid-layer state.
+    void copyFluidLayerTo(std::array<BlockStateId, BLOCK_COUNT>& out) const;
 
     void optimizePalette();
 
@@ -289,6 +297,7 @@ private:
     Palette m_fluidPalette;
     BitPackedArray m_fluidData;
     std::unordered_map<BlockStateId, uint32_t> m_fluidCounts;
+    uint32_t m_nonEmptyFluidLayerCount = 0;
 
     SubChunkType m_type = SubChunkType::Air;
     bool m_dirty = true;

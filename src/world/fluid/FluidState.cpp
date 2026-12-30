@@ -1,12 +1,26 @@
 #include "FluidState.h"
 
 #include <algorithm>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 #include "../block/Block.h"
 #include "FluidRegistry.h"
 #include "../block/PropIndices.h"
 
 namespace {
+
+struct OwnedDecodeTable {
+    std::vector<DecodedFluid> decoded;
+    std::vector<float> surfaceHeights;
+    FluidState::detail::DecodeTable view{};
+};
+
+std::mutex g_decodeTableMutex;
+// Retains previously published tables until process shutdown so concurrent
+// lock-free readers holding an older view pointer never access freed memory.
+std::vector<std::unique_ptr<OwnedDecodeTable>> g_publishedDecodeTables;
 
 uint8_t clampFluidLevel(const FluidDesc& desc, const uint8_t level) {
     return static_cast<uint8_t>(std::min<uint8_t>(level, desc.maxLevel));
@@ -26,11 +40,10 @@ uint16_t resolveLevelValue(const uint8_t level, const FluidDesc& desc) {
     }
 }
 
-} // namespace
-
-namespace FluidState {
-
-DecodedFluid decode(const BlockStateId id) {
+/// Computes decoded fluid properties directly from BlockStateRegistry and FluidRegistry.
+/// @param id Concrete block state identifier.
+/// @return Decoded fluid attributes for populating the flat lookup table.
+DecodedFluid computeDecodedFluidUncached(const BlockStateId id) {
     const FluidKind kind = FluidRegistry::kindForBlock(BlockStateRegistry::getBlockId(id));
     if (kind == FluidKind::None) {
         return {};
@@ -66,6 +79,100 @@ DecodedFluid decode(const BlockStateId id) {
     return fluid;
 }
 
+/// Computes the surface height corresponding to an already-decoded fluid state.
+/// @param fluid Pre-decoded fluid attributes.
+/// @return Surface height in [0, 1], or 0.0f for non-fluid entries.
+float computeSurfaceHeightFromDecoded(const DecodedFluid& fluid) {
+    if (fluid.kind == FluidKind::None) {
+        return 0.0f;
+    }
+
+    const FluidDesc& desc = FluidRegistry::get(fluid.kind);
+    if (fluid.falling && fluid.level == 0) {
+        return 1.0f;
+    }
+
+    return 1.0f - static_cast<float>(fluid.level) / static_cast<float>(desc.maxLevel + 1);
+}
+
+/// Builds and publishes a new immutable decode table covering stateCount entries.
+/// Caller must hold g_decodeTableMutex and have ensured FluidRegistry is initialized.
+/// @param stateCount Number of registered block states to cover.
+/// @return Pointer to the newly published DecodeTable view.
+const FluidState::detail::DecodeTable* buildAndPublishDecodeTableLocked(const std::size_t stateCount) {
+    auto owned = std::make_unique<OwnedDecodeTable>();
+    owned->decoded.resize(stateCount);
+    owned->surfaceHeights.resize(stateCount, 0.0f);
+
+    for (std::size_t index = 1; index < stateCount; ++index) {
+        const DecodedFluid fluid = computeDecodedFluidUncached(BlockStateId::fromRegistryIndex(index));
+        owned->decoded[index] = fluid;
+        owned->surfaceHeights[index] = computeSurfaceHeightFromDecoded(fluid);
+    }
+
+    owned->view.decoded = owned->decoded.data();
+    owned->view.surfaceHeights = owned->surfaceHeights.data();
+    owned->view.count = stateCount;
+
+    const FluidState::detail::DecodeTable* publishedView = &owned->view;
+    g_publishedDecodeTables.push_back(std::move(owned));
+    FluidState::detail::g_decodeTable.store(publishedView, std::memory_order_release);
+    return publishedView;
+}
+
+/// Ensures the published decode table covers the current BlockStateRegistry state count.
+/// @return Active DecodeTable view, or nullptr if FluidRegistry cannot initialize.
+const FluidState::detail::DecodeTable* ensureDecodeTableCurrent() {
+    if (!FluidRegistry::ensureInitialized()) {
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(g_decodeTableMutex);
+    const std::size_t stateCount = BlockStateRegistry::getStateCount();
+    const FluidState::detail::DecodeTable* current = FluidState::detail::g_decodeTable.load(std::memory_order_relaxed);
+    if (current != nullptr && current->count >= stateCount) {
+        return current;
+    }
+    return buildAndPublishDecodeTableLocked(stateCount);
+}
+
+} // namespace
+
+namespace FluidState {
+
+namespace detail {
+
+std::atomic<const DecodeTable*> g_decodeTable{nullptr};
+
+DecodedFluid decodeSlow(const BlockStateId id) {
+    const DecodeTable* table = ensureDecodeTableCurrent();
+    const std::size_t index = id.registryIndex();
+    if (table != nullptr && index < table->count) {
+        return table->decoded[index];
+    }
+    return {};
+}
+
+float surfaceHeightSlow(const BlockStateId id) {
+    const DecodeTable* table = ensureDecodeTableCurrent();
+    const std::size_t index = id.registryIndex();
+    if (table != nullptr && index < table->count) {
+        return table->surfaceHeights[index];
+    }
+    return 0.0f;
+}
+
+} // namespace detail
+
+void rebuildDecodeTable() {
+    if (!FluidRegistry::ensureInitialized()) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_decodeTableMutex);
+    buildAndPublishDecodeTableLocked(BlockStateRegistry::getStateCount());
+}
+
 BlockStateId encode(const DecodedFluid& fluid) {
     if (fluid.kind == FluidKind::None) {
         return NULL_BLOCK_STATE;
@@ -85,40 +192,6 @@ BlockStateId encode(const DecodedFluid& fluid) {
     state = BlockStateRegistry::withProperty(state, PropIndices::FALLING,
                                              fluid.falling ? PropIndices::FALLING_TRUE : PropIndices::FALLING_FALSE);
     return state;
-}
-
-bool isFluidOf(const BlockStateId id, const FluidKind kind) {
-    return decode(id).kind == kind;
-}
-
-bool isWater(const BlockStateId id) {
-    return isFluidOf(id, FluidKind::Water);
-}
-
-bool isFalling(const BlockStateId id) {
-    return decode(id).falling;
-}
-
-uint8_t level(const BlockStateId id) {
-    return decode(id).level;
-}
-
-bool isSource(const BlockStateId id) {
-    return decode(id).isSource;
-}
-
-float surfaceHeight(const BlockStateId id) {
-    const DecodedFluid fluid = decode(id);
-    if (fluid.kind == FluidKind::None) {
-        return 0.0f;
-    }
-
-    const FluidDesc& desc = FluidRegistry::get(fluid.kind);
-    if (fluid.falling && fluid.level == 0) {
-        return 1.0f;
-    }
-
-    return 1.0f - static_cast<float>(fluid.level) / static_cast<float>(desc.maxLevel + 1);
 }
 
 BlockStateId makeWater(const uint8_t requestedLevel, const bool falling) {
@@ -141,21 +214,6 @@ bool canCoexist(const FluidDesc& desc, const BlockStateId occupant) {
 
 bool canWaterReplace(const BlockStateId id) {
     return canReplace(FluidRegistry::get(FluidKind::Water), id);
-}
-
-bool isSameWater(const BlockStateId a, const BlockStateId b) {
-    return isFluidOf(a, FluidKind::Water) && isFluidOf(b, FluidKind::Water);
-}
-
-BlockStateId getFluidState(const BlockStateId cellState) {
-    return decode(cellState).kind == FluidKind::None ? NULL_BLOCK_STATE : cellState;
-}
-
-FluidCellView getCombinedCell(const BlockStateId cellState) {
-    if (decode(cellState).kind != FluidKind::None) {
-        return FluidCellView{NULL_BLOCK_STATE, cellState};
-    }
-    return FluidCellView{cellState, NULL_BLOCK_STATE};
 }
 
 } // namespace FluidState
